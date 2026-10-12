@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MiraDesk</title>
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Instrument+Sans:wght@400;500;600&family=Martian+Mono:wght@300;400;500&display=swap">
+  <link rel="stylesheet" href="/ui/static/app.css">
+  <script src="/ui/static/vendor/plotly-4.1.1.min.js" defer></script>
+  <script type="module" src="/ui/static/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" title="MiraDesk">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><path d="M12 48V16l20 18 20-18v32" /></svg>
+      <span class="brand-name">Mira<em>Desk</em></span>
+    </a>
+    <div class="dash-switch">
+      <select id="dash-select" aria-label="Dashboard"></select>
+      <button class="icon-btn" id="dash-menu-btn" title="Dashboard actions" aria-haspopup="menu">⋯</button>
+      <div class="menu" id="dash-menu" role="menu" hidden>
+        <button role="menuitem" data-act="new">New dashboard</button>
+        <button role="menuitem" data-act="rename">Rename dashboard</button>
+        <button role="menuitem" data-act="add-tab">Add tab</button>
+        <button role="menuitem" data-act="rename-tab">Rename tab</button>
+        <button role="menuitem" data-act="delete-tab">Delete tab</button>
+        <hr>
+        <button role="menuitem" data-act="reset">Reset to the default app</button>
+        <button role="menuitem" data-act="delete" class="danger">Delete dashboard</button>
+      </div>
+    </div>
+    <nav class="tabs" id="tabs" role="tablist" aria-label="Dashboard tabs"></nav>
+    <div class="top-actions">
+      <span class="save-state" id="save-state" aria-live="polite"></span>
+      <button class="btn" id="add-widget-btn">＋ Widget</button>
+      <button class="btn accent" id="chat-toggle" aria-pressed="true">Agent</button>
+    </div>
+  </header>
+
+  <div class="ticker" aria-label="Market ticker"><div class="ticker-track" id="ticker"></div></div>
+
+  <main class="workspace" id="workspace">
+    <section class="board" id="board" aria-label="Dashboard"></section>
+    <div class="dock-resizer" id="dock-resizer" title="Drag to resize" aria-hidden="true"></div>
+    <aside class="dock" id="dock" aria-label="Miramarket Research agent">
+      <div class="dock-head">
+        <div class="dock-title">
+          <span class="pulse" id="agent-pulse"></span>
+          <span>Miramarket Research</span>
+        </div>
+        <div class="dock-controls">
+          <select id="model-select" aria-label="Model" title="Model"></select>
+          <label class="toggle" title="Investigate from several angles and save a full report">
+            <input type="checkbox" id="deep-toggle"><span>Deep</span>
+          </label>
+          <button class="icon-btn" id="new-chat" title="New chat">⟲</button>
+        </div>
+      </div>
+      <div class="thread" id="thread" aria-live="polite"></div>
+      <div class="chips" id="chips"></div>
+      <div class="attached" id="attached"></div>
+      <form class="composer" id="composer">
+        <textarea id="prompt" rows="2" placeholder="Ask about markets, sentiment, or build a strategy…  (Enter to send, Shift+Enter for a new line)"></textarea>
+        <button class="send" id="send" type="submit" title="Send">↵</button>
+      </form>
+    </aside>
+  </main>
+
+  <dialog class="library" id="library">
+    <form method="dialog" class="lib-head">
+      <h2>Add widget</h2>
+      <input type="search" id="lib-search" placeholder="Search widgets — funding, polymarket, sentiment, CPI, filings…" autocomplete="off">
+      <div class="lib-sources" id="lib-sources"></div>
+      <button class="icon-btn" value="close" title="Close">✕</button>
+    </form>
+    <div class="lib-list" id="lib-list"></div>
+  </dialog>
+
+  <dialog class="keydlg" id="keydlg">
+    <form method="dialog">
+      <h2>API key required</h2>
+      <p>This server is protected with <code>MMR_API_KEYS</code>. Enter a key to continue; it is stored in this browser only.</p>
+      <input type="password" id="key-input" autocomplete="off" required>
+      <button class="btn accent" value="ok">Unlock</button>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

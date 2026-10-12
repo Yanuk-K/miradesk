@@ -1,0 +1,578 @@
+// Package polymarket reads Polymarket market data: Gamma (discovery and
+// metadata), CLOB (books and price history) and the data API (trades,
+// holders) plus event comments for crowd sentiment.
+package polymarket
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Yanuk-K/miradesk/internal/httpx"
+	"github.com/Yanuk-K/miradesk/internal/venues"
+)
+
+const (
+	GammaURL = "https://gamma-api.polymarket.com"
+	ClobURL  = "https://clob.polymarket.com"
+	DataURL  = "https://data-api.polymarket.com"
+)
+
+// Category tag ids used by Gamma (mirrors Miramarket's categories.ts).
+var Categories = map[string]int{
+	"politics": 2, "sports": 1, "crypto": 21, "finance": 120, "tech": 1401,
+	"pop-culture": 596, "geopolitics": 100265, "economy": 100328, "weather": 84, "elections": 144,
+}
+
+type Client struct{ h *httpx.Client }
+
+func New(h *httpx.Client) *Client { return &Client{h: h} }
+
+type gammaEvent struct {
+	ID       string        `json:"id"`
+	Title    string        `json:"title"`
+	Slug     string        `json:"slug"`
+	EndDate  string        `json:"endDate"`
+	Closed   bool          `json:"closed"`
+	Volume24 venues.Num    `json:"volume24hr"`
+	Volume   venues.Num    `json:"volume"`
+	Liquid   venues.Num    `json:"liquidity"`
+	OI       venues.Num    `json:"openInterest"`
+	Comments int           `json:"commentCount"`
+	Markets  []gammaMarket `json:"markets"`
+	Tags     []struct {
+		Label string `json:"label"`
+		Slug  string `json:"slug"`
+	} `json:"tags"`
+}
+
+type gammaMarket struct {
+	ID             string         `json:"id"`
+	Question       string         `json:"question"`
+	ConditionID    string         `json:"conditionId"`
+	Slug           string         `json:"slug"`
+	Description    string         `json:"description"`
+	EndDate        string         `json:"endDate"`
+	Outcomes       venues.StrList `json:"outcomes"`
+	OutcomePrices  venues.StrList `json:"outcomePrices"`
+	ClobTokenIDs   venues.StrList `json:"clobTokenIds"`
+	Volume         venues.Num     `json:"volumeNum"`
+	Volume24h      venues.Num     `json:"volume24hr"`
+	Volume1wk      venues.Num     `json:"volume1wk"`
+	Liquidity      venues.Num     `json:"liquidityNum"`
+	BestBid        venues.Num     `json:"bestBid"`
+	BestAsk        venues.Num     `json:"bestAsk"`
+	Spread         venues.Num     `json:"spread"`
+	LastTrade      venues.Num     `json:"lastTradePrice"`
+	OneHourChange  venues.Num     `json:"oneHourPriceChange"`
+	OneDayChange   venues.Num     `json:"oneDayPriceChange"`
+	OneWeekChange  venues.Num     `json:"oneWeekPriceChange"`
+	Active         bool           `json:"active"`
+	Closed         bool           `json:"closed"`
+	AcceptOrders   bool           `json:"acceptingOrders"`
+	NegRisk        bool           `json:"negRisk"`
+	GroupItemTitle string         `json:"groupItemTitle"`
+	OrderMinSize   venues.Num     `json:"orderMinSize"`
+	TickSize       venues.Num     `json:"orderPriceMinTickSize"`
+	Events         []gammaEvent   `json:"events"`
+}
+
+// Market is the normalized view used by tools, widgets and backtests.
+type Market struct {
+	ID            string    `json:"id"`
+	Question      string    `json:"question"`
+	ConditionID   string    `json:"condition_id"`
+	Slug          string    `json:"slug"`
+	EventID       string    `json:"event_id,omitempty"`
+	EventTitle    string    `json:"event_title,omitempty"`
+	EventSlug     string    `json:"event_slug,omitempty"`
+	GroupItem     string    `json:"group_item,omitempty"`
+	Outcomes      []string  `json:"outcomes"`
+	Prices        []float64 `json:"prices"`
+	TokenIDs      []string  `json:"token_ids"`
+	YesPrice      float64   `json:"yes_price"`
+	BestBid       float64   `json:"best_bid"`
+	BestAsk       float64   `json:"best_ask"`
+	Spread        float64   `json:"spread"`
+	LastTrade     float64   `json:"last_trade"`
+	Change1h      float64   `json:"change_1h"`
+	Change1d      float64   `json:"change_1d"`
+	Change1w      float64   `json:"change_1w"`
+	Volume        float64   `json:"volume"`
+	Volume24h     float64   `json:"volume_24h"`
+	Liquidity     float64   `json:"liquidity"`
+	EndDate       string    `json:"end_date"`
+	Active        bool      `json:"active"`
+	Closed        bool      `json:"closed"`
+	NegRisk       bool      `json:"neg_risk"`
+	MinOrderSize  float64   `json:"min_order_size,omitempty"`
+	TickSize      float64   `json:"tick_size,omitempty"`
+	Description   string    `json:"description,omitempty"`
+	URL           string    `json:"url"`
+	EventComments int       `json:"event_comment_count,omitempty"`
+}
+
+func normalize(m gammaMarket, ev *gammaEvent) Market {
+	out := Market{
+		ID: m.ID, Question: m.Question, ConditionID: m.ConditionID, Slug: m.Slug,
+		GroupItem: m.GroupItemTitle, Outcomes: m.Outcomes, TokenIDs: m.ClobTokenIDs,
+		BestBid: m.BestBid.F(), BestAsk: m.BestAsk.F(), Spread: m.Spread.F(), LastTrade: m.LastTrade.F(),
+		Change1h: m.OneHourChange.F(), Change1d: m.OneDayChange.F(), Change1w: m.OneWeekChange.F(),
+		Volume: m.Volume.F(), Volume24h: m.Volume24h.F(), Liquidity: m.Liquidity.F(),
+		EndDate: m.EndDate, Active: m.Active, Closed: m.Closed, NegRisk: m.NegRisk,
+		MinOrderSize: m.OrderMinSize.F(), TickSize: m.TickSize.F(), Description: m.Description,
+	}
+	for _, p := range m.OutcomePrices {
+		out.Prices = append(out.Prices, venues.ParseF(p))
+	}
+	if len(out.Prices) > 0 {
+		out.YesPrice = out.Prices[0]
+	}
+	if ev == nil && len(m.Events) > 0 {
+		ev = &m.Events[0]
+	}
+	if ev != nil {
+		out.EventID, out.EventTitle, out.EventSlug, out.EventComments = ev.ID, ev.Title, ev.Slug, ev.Comments
+		if ev.Closed {
+			out.Closed = true
+		}
+	}
+	slug := out.EventSlug
+	if slug == "" {
+		slug = out.Slug
+	}
+	out.URL = "https://polymarket.com/event/" + slug
+	return out
+}
+
+func (c *Client) gamma(ctx context.Context, path string, q url.Values, ttl time.Duration, out any) error {
+	return c.h.JSON(ctx, httpx.Req{URL: GammaURL + path, Query: q, TTL: ttl}, out)
+}
+
+// Search runs Gamma's public search and returns open markets ranked by a
+// relevance + liquidity score.
+func (c *Client) Search(ctx context.Context, query string, limit int, includeClosed bool) ([]Market, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	q := url.Values{"q": {query}, "limit_per_type": {strconv.Itoa(max(limit, 10))}}
+	if !includeClosed {
+		q.Set("events_status", "active")
+	}
+	var res struct {
+		Events []gammaEvent `json:"events"`
+	}
+	if err := c.gamma(ctx, "/public-search", q, 60*time.Second, &res); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	var out []Market
+	seen := map[string]bool{}
+	for i := range res.Events {
+		ev := &res.Events[i]
+		for _, m := range ev.Markets {
+			mk := normalize(m, ev)
+			if seen[mk.ID] {
+				continue
+			}
+			seen[mk.ID] = true
+			if !includeClosed && (mk.Closed || pastEnd(mk.EndDate, now)) {
+				continue
+			}
+			out = append(out, mk)
+		}
+	}
+	// Event payloads from public-search omit some market stats; hydrate.
+	if len(out) > 0 {
+		ids := make([]string, 0, len(out))
+		for _, m := range out {
+			ids = append(ids, m.ID)
+		}
+		if full, err := c.MarketsByID(ctx, ids); err == nil && len(full) > 0 {
+			byID := map[string]Market{}
+			for _, m := range full {
+				byID[m.ID] = m
+			}
+			for i, m := range out {
+				if f, ok := byID[m.ID]; ok {
+					if f.EventTitle == "" {
+						f.EventID, f.EventTitle, f.EventSlug, f.URL = m.EventID, m.EventTitle, m.EventSlug, m.URL
+					}
+					out[i] = f
+				}
+			}
+		}
+	}
+	terms := strings.Fields(strings.ToLower(query))
+	score := func(m Market) float64 {
+		text := strings.ToLower(m.Question + " " + m.EventTitle + " " + m.GroupItem)
+		s := 0.0
+		for _, t := range terms {
+			if strings.Contains(text, t) {
+				s += 14
+			}
+		}
+		return s + min(60, m.Liquidity/20000) + min(40, m.Volume24h/25000)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return score(out[i]) > score(out[j]) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func pastEnd(end string, now time.Time) bool {
+	if end == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, end)
+	return err == nil && t.Before(now.Add(-time.Hour))
+}
+
+// Top lists open markets ordered by a Gamma field (volume24hr, liquidity,
+// endDate, ...), optionally filtered to a category.
+func (c *Client) Top(ctx context.Context, category, order string, limit int) ([]Market, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if order == "" {
+		order = "volume24hr"
+	}
+	q := url.Values{
+		"limit": {strconv.Itoa(limit)}, "active": {"true"}, "closed": {"false"},
+		"order": {order}, "ascending": {strconv.FormatBool(order == "endDate")},
+	}
+	if order == "endDate" {
+		q.Set("end_date_min", time.Now().UTC().Format(time.RFC3339))
+	}
+	if id, ok := Categories[strings.ToLower(category)]; ok {
+		q.Set("tag_id", strconv.Itoa(id))
+		q.Set("related_tags", "true")
+	}
+	var ms []gammaMarket
+	if err := c.gamma(ctx, "/markets", q, 30*time.Second, &ms); err != nil {
+		return nil, err
+	}
+	out := make([]Market, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, normalize(m, nil))
+	}
+	return out, nil
+}
+
+func (c *Client) MarketsByID(ctx context.Context, ids []string) ([]Market, error) {
+	q := url.Values{}
+	for _, id := range ids {
+		q.Add("id", id)
+	}
+	q.Set("limit", strconv.Itoa(len(ids)))
+	var ms []gammaMarket
+	if err := c.gamma(ctx, "/markets", q, 30*time.Second, &ms); err != nil {
+		return nil, err
+	}
+	out := make([]Market, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, normalize(m, nil))
+	}
+	return out, nil
+}
+
+// Resolve accepts a Gamma market id, a market or event slug, a condition id
+// (0x…), a CLOB token id or a polymarket.com URL.
+func (c *Client) Resolve(ctx context.Context, ref string) (*Market, error) {
+	ref = strings.TrimSpace(ref)
+	if strings.Contains(ref, "polymarket.com/") {
+		u, err := url.Parse(ref)
+		if err == nil {
+			parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+			ref = parts[len(parts)-1]
+		}
+	}
+	var ms []gammaMarket
+	var q url.Values
+	switch {
+	case strings.HasPrefix(ref, "0x") && len(ref) == 66:
+		q = url.Values{"condition_ids": {ref}}
+	case isDigits(ref) && len(ref) > 20:
+		q = url.Values{"clob_token_ids": {ref}}
+	case isDigits(ref):
+		q = url.Values{"id": {ref}}
+	default:
+		q = url.Values{"slug": {ref}}
+	}
+	if err := c.gamma(ctx, "/markets", q, 30*time.Second, &ms); err != nil {
+		return nil, err
+	}
+	if len(ms) == 0 && q.Has("slug") {
+		// Might be an event slug: return its highest-volume open market.
+		var evs []gammaEvent
+		if err := c.gamma(ctx, "/events", url.Values{"slug": {ref}}, 30*time.Second, &evs); err == nil && len(evs) > 0 {
+			ev := &evs[0]
+			sort.SliceStable(ev.Markets, func(i, j int) bool { return ev.Markets[i].Volume.F() > ev.Markets[j].Volume.F() })
+			for _, m := range ev.Markets {
+				if !m.Closed {
+					mk := normalize(m, ev)
+					return &mk, nil
+				}
+			}
+			if len(ev.Markets) > 0 {
+				mk := normalize(ev.Markets[0], ev)
+				return &mk, nil
+			}
+		}
+	}
+	if len(ms) == 0 {
+		return nil, fmt.Errorf("polymarket market %q not found", ref)
+	}
+	mk := normalize(ms[0], nil)
+	return &mk, nil
+}
+
+// EventMarkets returns every market of an event (by id or slug).
+func (c *Client) EventMarkets(ctx context.Context, ref string) ([]Market, error) {
+	q := url.Values{"slug": {ref}}
+	if isDigits(ref) {
+		q = url.Values{"id": {ref}}
+	}
+	var evs []gammaEvent
+	if err := c.gamma(ctx, "/events", q, 30*time.Second, &evs); err != nil {
+		return nil, err
+	}
+	if len(evs) == 0 {
+		return nil, fmt.Errorf("event %q not found", ref)
+	}
+	out := []Market{}
+	for _, m := range evs[0].Markets {
+		out = append(out, normalize(m, &evs[0]))
+	}
+	return out, nil
+}
+
+type PricePoint struct {
+	T int64   `json:"t"`
+	P float64 `json:"p"`
+}
+
+// History returns the CLOB price history of one outcome token. interval is
+// one of 1h, 6h, 1d, 1w, 1m, max; fidelity is the bucket size in minutes.
+func (c *Client) History(ctx context.Context, tokenID, interval string, fidelity int) ([]PricePoint, error) {
+	if interval == "" {
+		interval = "1w"
+	}
+	if fidelity <= 0 {
+		fidelity = map[string]int{"1h": 1, "6h": 5, "1d": 15, "1w": 60, "1m": 180, "max": 720}[interval]
+		if fidelity == 0 {
+			fidelity = 60
+		}
+	}
+	var res struct {
+		History []PricePoint `json:"history"`
+	}
+	q := url.Values{"market": {tokenID}, "interval": {interval}, "fidelity": {strconv.Itoa(fidelity)}}
+	if err := c.h.JSON(ctx, httpx.Req{URL: ClobURL + "/prices-history", Query: q, TTL: 60 * time.Second}, &res); err != nil {
+		return nil, err
+	}
+	return res.History, nil
+}
+
+// HistoryRange fetches [start,end] (unix seconds) at fidelity minutes.
+func (c *Client) HistoryRange(ctx context.Context, tokenID string, start, end int64, fidelity int) ([]PricePoint, error) {
+	var res struct {
+		History []PricePoint `json:"history"`
+	}
+	q := url.Values{"market": {tokenID}, "startTs": {strconv.FormatInt(start, 10)}, "endTs": {strconv.FormatInt(end, 10)}, "fidelity": {strconv.Itoa(max(fidelity, 1))}}
+	if err := c.h.JSON(ctx, httpx.Req{URL: ClobURL + "/prices-history", Query: q, TTL: 5 * time.Minute}, &res); err != nil {
+		return nil, err
+	}
+	return res.History, nil
+}
+
+type Level struct {
+	Price float64 `json:"price"`
+	Size  float64 `json:"size"`
+}
+
+type Book struct {
+	TokenID string  `json:"token_id"`
+	Bids    []Level `json:"bids"`
+	Asks    []Level `json:"asks"`
+	BestBid float64 `json:"best_bid"`
+	BestAsk float64 `json:"best_ask"`
+	Mid     float64 `json:"mid"`
+	Spread  float64 `json:"spread"`
+	BidUSD  float64 `json:"bid_depth_usd"`
+	AskUSD  float64 `json:"ask_depth_usd"`
+}
+
+func (c *Client) Book(ctx context.Context, tokenID string) (*Book, error) {
+	var raw struct {
+		Bids []struct{ Price, Size venues.Num } `json:"bids"`
+		Asks []struct{ Price, Size venues.Num } `json:"asks"`
+	}
+	if err := c.h.JSON(ctx, httpx.Req{URL: ClobURL + "/book", Query: url.Values{"token_id": {tokenID}}, TTL: 5 * time.Second}, &raw); err != nil {
+		return nil, err
+	}
+	b := &Book{TokenID: tokenID}
+	for _, l := range raw.Bids {
+		b.Bids = append(b.Bids, Level{l.Price.F(), l.Size.F()})
+		b.BidUSD += l.Price.F() * l.Size.F()
+	}
+	for _, l := range raw.Asks {
+		b.Asks = append(b.Asks, Level{l.Price.F(), l.Size.F()})
+		b.AskUSD += l.Price.F() * l.Size.F()
+	}
+	// Level order is not guaranteed: sort bids desc, asks asc.
+	sort.Slice(b.Bids, func(i, j int) bool { return b.Bids[i].Price > b.Bids[j].Price })
+	sort.Slice(b.Asks, func(i, j int) bool { return b.Asks[i].Price < b.Asks[j].Price })
+	if len(b.Bids) > 0 {
+		b.BestBid = b.Bids[0].Price
+	}
+	if len(b.Asks) > 0 {
+		b.BestAsk = b.Asks[0].Price
+	}
+	if b.BestBid > 0 && b.BestAsk > 0 {
+		b.Mid = (b.BestBid + b.BestAsk) / 2
+		b.Spread = b.BestAsk - b.BestBid
+	}
+	return b, nil
+}
+
+type Trade struct {
+	Time    int64   `json:"time"`
+	Side    string  `json:"side"`
+	Outcome string  `json:"outcome"`
+	Price   float64 `json:"price"`
+	Size    float64 `json:"size"`
+	USD     float64 `json:"usd"`
+	Trader  string  `json:"trader"`
+}
+
+func (c *Client) Trades(ctx context.Context, conditionID string, limit int) ([]Trade, error) {
+	var raw []struct {
+		Timestamp   int64      `json:"timestamp"`
+		Side        string     `json:"side"`
+		Outcome     string     `json:"outcome"`
+		Price       venues.Num `json:"price"`
+		Size        venues.Num `json:"size"`
+		ProxyWallet string     `json:"proxyWallet"`
+		Pseudonym   string     `json:"pseudonym"`
+	}
+	q := url.Values{"market": {conditionID}, "limit": {strconv.Itoa(max(limit, 1))}, "takerOnly": {"true"}}
+	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/trades", Query: q, TTL: 15 * time.Second}, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]Trade, 0, len(raw))
+	for _, t := range raw {
+		who := t.Pseudonym
+		if who == "" {
+			who = t.ProxyWallet
+		}
+		out = append(out, Trade{Time: t.Timestamp, Side: t.Side, Outcome: t.Outcome, Price: t.Price.F(), Size: t.Size.F(), USD: t.Price.F() * t.Size.F(), Trader: who})
+	}
+	return out, nil
+}
+
+type Holder struct {
+	Outcome string  `json:"outcome"`
+	Name    string  `json:"name"`
+	Wallet  string  `json:"wallet"`
+	Amount  float64 `json:"amount"`
+}
+
+func (c *Client) Holders(ctx context.Context, conditionID string, limit int) ([]Holder, error) {
+	var raw []struct {
+		Token   string `json:"token"`
+		Holders []struct {
+			ProxyWallet  string     `json:"proxyWallet"`
+			Name         string     `json:"name"`
+			Pseudonym    string     `json:"pseudonym"`
+			Amount       venues.Num `json:"amount"`
+			OutcomeIndex int        `json:"outcomeIndex"`
+		} `json:"holders"`
+	}
+	q := url.Values{"market": {conditionID}, "limit": {strconv.Itoa(max(limit, 1))}}
+	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/holders", Query: q, TTL: 60 * time.Second}, &raw); err != nil {
+		return nil, err
+	}
+	var out []Holder
+	for _, grp := range raw {
+		for _, h := range grp.Holders {
+			name := h.Name
+			if name == "" {
+				name = h.Pseudonym
+			}
+			out = append(out, Holder{Outcome: strconv.Itoa(h.OutcomeIndex), Name: name, Wallet: h.ProxyWallet, Amount: h.Amount.F()})
+		}
+	}
+	return out, nil
+}
+
+type Comment struct {
+	Time   string `json:"time"`
+	Author string `json:"author"`
+	Body   string `json:"body"`
+	Likes  int    `json:"likes"`
+	// Positions the commenter holds in this event, when Gamma reports them.
+	Position string `json:"position,omitempty"`
+}
+
+// Comments returns recent comments on an event (Polymarket's crowd chatter).
+func (c *Client) Comments(ctx context.Context, eventID string, limit int) ([]Comment, error) {
+	var raw []struct {
+		Body        string `json:"body"`
+		CreatedAt   string `json:"createdAt"`
+		ReactionCnt int    `json:"reactionCount"`
+		UserAddress string `json:"userAddress"`
+		Profile     struct {
+			Name      string `json:"name"`
+			Pseudonym string `json:"pseudonym"`
+			Positions []struct {
+				TokenID      string     `json:"tokenId"`
+				PositionSize venues.Num `json:"positionSize"`
+			} `json:"positions"`
+		} `json:"profile"`
+	}
+	q := url.Values{
+		"parent_entity_type": {"Event"}, "parent_entity_id": {eventID},
+		"limit": {strconv.Itoa(max(limit, 1))}, "order": {"createdAt"}, "ascending": {"false"},
+		"get_positions": {"true"},
+	}
+	if err := c.gamma(ctx, "/comments", q, 60*time.Second, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]Comment, 0, len(raw))
+	for _, r := range raw {
+		name := r.Profile.Name
+		if name == "" {
+			name = r.Profile.Pseudonym
+		}
+		if name == "" && len(r.UserAddress) > 10 {
+			name = r.UserAddress[:10]
+		}
+		cm := Comment{Time: r.CreatedAt, Author: name, Body: r.Body, Likes: r.ReactionCnt}
+		if n := len(r.Profile.Positions); n > 0 {
+			cm.Position = fmt.Sprintf("%d position(s)", n)
+		}
+		out = append(out, cm)
+		if len(out) == max(limit, 1) { // Gamma does not always honour limit
+			break
+		}
+	}
+	return out, nil
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}

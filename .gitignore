@@ -1,0 +1,9 @@
+/bin/
+/data/
+.env
+*.db
+*.db-shm
+*.db-wal
+
+# local Claude Code state
+.claude/

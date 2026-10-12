@@ -1,0 +1,607 @@
+package strategy
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/Yanuk-K/miradesk/internal/venues/basestocks"
+)
+
+var perpIDRe = regexp.MustCompile(`^hl:[A-Za-z0-9]{1,16}$`)
+
+var executableActions = map[string]bool{ActBuy: true, ActSell: true, ActHold: true, ActToWallet: true}
+var executableVenues = map[string]bool{VenuePolymarket: true, VenueBaseStocks: true, VenueHyperliquid: true}
+
+type Report struct {
+	Valid    bool     `json:"valid"`
+	Errors   []string `json:"errors"`
+	Warnings []string `json:"warnings"`
+}
+
+// Parse decodes raw JSON with the same shape guard Miramarket applies.
+func Parse(raw []byte) (*Strategy, error) {
+	var shape map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &shape); err != nil {
+		return nil, fmt.Errorf("strategy shape: expected a JSON object: %w", err)
+	}
+	for _, k := range []string{"nodes", "edges", "decision_groups"} {
+		v, ok := shape[k]
+		if !ok || len(v) == 0 || v[0] != '[' {
+			return nil, fmt.Errorf("strategy shape: %s must be an array", k)
+		}
+	}
+	var s Strategy
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return nil, fmt.Errorf("strategy shape: %w", err)
+	}
+	return &s, nil
+}
+
+func stockByAddress(addr string) (basestocks.Token, bool) {
+	for _, t := range basestocks.Catalog {
+		if strings.EqualFold(t.Address, addr) {
+			return t, true
+		}
+	}
+	return basestocks.Token{}, false
+}
+
+// Validate applies Miramarket's validateConditionalActionStrategy rules
+// (errors) and extra runtime-behaviour lint (warnings / errors for known
+// footguns that the server accepts but executes wrongly).
+func Validate(s *Strategy) Report {
+	var errs, warns []string
+	e := func(f string, a ...any) { errs = append(errs, fmt.Sprintf(f, a...)) }
+	w := func(f string, a ...any) { warns = append(warns, fmt.Sprintf(f, a...)) }
+
+	if strings.TrimSpace(s.Version) == "" {
+		e("version must be a non-empty string.")
+	}
+	if strings.TrimSpace(s.StrategyID) == "" {
+		e("strategy_id must be a non-empty string.")
+	}
+	if !(s.PrincipalUSD > 0) || math.IsInf(s.PrincipalUSD, 0) {
+		e("initial_principal_usd must be > 0.")
+	}
+	if len(s.Nodes) > 0 && strings.TrimSpace(s.RootNodeID) == "" {
+		e("root_node_id must be a non-empty string when nodes are present.")
+	}
+	if len(s.Nodes) > 500 {
+		e("strategy has %d nodes; Miramarket imports at most 500.", len(s.Nodes))
+	}
+	nodes := map[string]*Node{}
+	for i := range s.Nodes {
+		n := &s.Nodes[i]
+		if _, dup := nodes[n.NodeID]; dup {
+			e("Duplicate node_id: %s.", n.NodeID)
+		}
+		nodes[n.NodeID] = n
+	}
+	seenEdge := map[string]bool{}
+	for _, ed := range s.Edges {
+		if ed.EdgeID == "" {
+			continue
+		}
+		if seenEdge[ed.EdgeID] {
+			e("Duplicate edge_id: %s.", ed.EdgeID)
+		}
+		seenEdge[ed.EdgeID] = true
+	}
+
+	for i := range s.Nodes {
+		n := &s.Nodes[i]
+		if n.Level < 0 {
+			e("Node %s has invalid level %d.", n.NodeID, n.Level)
+		}
+		switch n.Type {
+		case "CONDITION":
+			if n.Condition == nil {
+				e("Condition %s is missing its condition spec.", n.NodeID)
+				continue
+			}
+			validateConjunct(n.NodeID, n.Condition, "base condition", e, w)
+			if v := n.Condition.Watch.Venue; v != "" && !executableVenues[v] {
+				e("Condition %s uses venue %q which is not supported by the server. Supported: POLYMARKET, BASE_STOCKS, HYPERLIQUID.", n.NodeID, v)
+			}
+			seen := map[string]bool{conjKey(n.Condition): true}
+			for j := range n.Condition.Conjuncts {
+				c := &n.Condition.Conjuncts[j]
+				validateConjunct(n.NodeID, c, fmt.Sprintf("AND clause #%d", j+1), e, w)
+				if k := conjKey(c); seen[k] {
+					e("Condition %s has duplicate AND clause #%d.", n.NodeID, j+1)
+				} else {
+					seen[k] = true
+				}
+			}
+			if len(n.Condition.Conjuncts) > 0 {
+				w("Condition %s has AND clauses (conjuncts); Miramarket validates them but drops them at import, so only the base condition is enforced at runtime.", n.NodeID)
+			}
+			if n.Condition.Stabilizer != nil {
+				w("Condition %s sets stabilizers; they are dropped at import (no hysteresis/cooldown at runtime).", n.NodeID)
+			}
+		case "ACTION", "MARKET":
+			if n.Action == nil {
+				e("Action %s is missing its action spec.", n.NodeID)
+				continue
+			}
+			validateAction(n, e, w)
+		default:
+			e("Node %s has unknown type %q (expected CONDITION or ACTION).", n.NodeID, n.Type)
+		}
+	}
+
+	for _, ed := range s.Edges {
+		from, to := nodes[ed.FromNodeID], nodes[ed.ToNodeID]
+		if from == nil || to == nil {
+			e("Edge %s references missing node(s).", ed.EdgeID)
+			continue
+		}
+		if from.Type != "ACTION" || to.Type != "CONDITION" {
+			e("Edge %s must be ACTION -> CONDITION.", ed.EdgeID)
+		}
+		if to.Level != from.Level+1 {
+			e("Edge %s violates level increment rule (%s L%d -> %s L%d).", ed.EdgeID, from.NodeID, from.Level, to.NodeID, to.Level)
+		}
+	}
+
+	groupCount := map[string]int{}
+	for i := range s.DecisionGroups {
+		g := &s.DecisionGroups[i]
+		validateGroup(g, nodes, e)
+		groupCount[g.ConditionNodeID]++
+		if len(g.PriorityOrder) > 0 {
+			set := map[string]bool{}
+			for _, a := range g.ActionNodeIDs {
+				set[a] = true
+			}
+			for _, r := range g.PriorityOrder {
+				if !set[r] {
+					e("Decision group %s priority_order references unknown action node %q.", g.GroupID, r)
+				}
+			}
+		}
+	}
+	hasCond := false
+	for _, n := range s.Nodes {
+		if n.Type != "CONDITION" {
+			continue
+		}
+		hasCond = true
+		switch c := groupCount[n.NodeID]; {
+		case c == 0:
+			e("Condition %s is not in any decision group (it would have no actions).", n.NodeID)
+		case c > 1:
+			e("Condition %s appears in %d decision groups; expected one.", n.NodeID, c)
+		}
+	}
+	if hasCond && len(s.DecisionGroups) == 0 {
+		e("Strategy has CONDITION nodes but no decision_groups.")
+	}
+
+	topology(s, nodes, e)
+	lintRuntime(s, nodes, w, e)
+
+	if errs == nil {
+		errs = []string{}
+	}
+	if warns == nil {
+		warns = []string{}
+	}
+	return Report{Valid: len(errs) == 0, Errors: errs, Warnings: warns}
+}
+
+func conjKey(c *Condition) string {
+	tv := ""
+	if c.Timing != nil {
+		tv = c.Timing.Mode + fmt.Sprint(c.Timing.SecondsBeforeClose) + c.Timing.AbsoluteTimeISO
+	}
+	return strings.Join([]string{c.Signal, c.Trigger, fmt.Sprint(c.Threshold), c.Watch.MarketID, c.Watch.OutcomeToken, tv}, "|")
+}
+
+func validateConjunct(id string, c *Condition, label string, e, w func(string, ...any)) {
+	isTime := c.Signal == SigTime || c.Signal == SigResolution
+	switch c.Signal {
+	case SigProbability, SigPriceUSD, SigTime, SigResolution:
+	case SigROI, SigPNL:
+		e("Condition %s %s uses %s: Miramarket stores it but the runtime compares the raw threshold as cents, so it fires at the wrong level. Use an absolute IMPLIED_PROBABILITY (0-1) or PRICE_USD threshold instead.", id, label, c.Signal)
+	default:
+		e("Condition %s %s has unknown signal %q.", id, label, c.Signal)
+	}
+	if !isTime && c.Trigger != "CROSS_ABOVE" && c.Trigger != "CROSS_BELOW" {
+		e("Condition %s %s trigger must be CROSS_ABOVE or CROSS_BELOW.", id, label)
+	}
+	if c.Signal == SigTime {
+		switch {
+		case c.Timing == nil:
+			e("Condition %s %s TIME signal requires timing.", id, label)
+		case c.Timing.Mode == "BEFORE_CLOSE":
+			if c.Timing.SecondsBeforeClose <= 0 {
+				e("Condition %s %s TIME BEFORE_CLOSE requires seconds_before_close > 0.", id, label)
+			}
+			if c.Watch.Venue != VenuePolymarket {
+				e("Condition %s %s BEFORE_CLOSE timing needs a POLYMARKET watch (close time comes from Gamma).", id, label)
+			}
+		case c.Timing.Mode == "ABSOLUTE_TIME":
+			t, err := time.Parse(time.RFC3339, c.Timing.AbsoluteTimeISO)
+			if c.Timing.AbsoluteTimeISO == "" {
+				e("Condition %s %s TIME ABSOLUTE_TIME requires absolute_trigger_time_iso.", id, label)
+			} else if err != nil || !t.After(time.Now()) {
+				e("Condition %s %s TIME ABSOLUTE_TIME absolute_trigger_time_iso must be a future RFC3339 time.", id, label)
+			}
+		default:
+			e("Condition %s %s timing.mode must be BEFORE_CLOSE or ABSOLUTE_TIME.", id, label)
+		}
+	} else if c.Timing != nil {
+		e("Condition %s %s timing is only valid for TIME conditions.", id, label)
+	}
+	if !isTime && strings.TrimSpace(c.Watch.TokenID) == "" {
+		e("Condition %s %s price signal requires watch.token_id.", id, label)
+	}
+	v := c.Watch.Venue
+	isStock, isPerp := v == VenueBaseStocks, v == VenueHyperliquid
+	if (isStock || isPerp) && !isTime && c.Signal != SigPriceUSD {
+		e("Condition %s %s watches %s with %s; stocks and perps only support PRICE_USD.", id, label, v, c.Signal)
+	} else if !(isStock || isPerp) && c.Signal == SigPriceUSD {
+		e("Condition %s %s uses PRICE_USD on %s; PRICE_USD is only for BASE_STOCKS and HYPERLIQUID.", id, label, v)
+	}
+	if c.Signal == SigPriceUSD && !(c.Threshold > 0) {
+		e("Condition %s %s PRICE_USD threshold must be a positive dollar amount.", id, label)
+	}
+	if c.Signal == SigProbability && (c.Threshold <= 0 || c.Threshold >= 1) {
+		e("Condition %s %s IMPLIED_PROBABILITY threshold must be strictly between 0 and 1 (got %g).", id, label, c.Threshold)
+	}
+	if isStock && c.Watch.TokenID != "" {
+		if _, ok := stockByAddress(c.Watch.TokenID); !ok {
+			e("Condition %s %s watches unknown tokenized stock %s (not in the Base B20 registry).", id, label, c.Watch.TokenID)
+		}
+	}
+	if isPerp {
+		if c.Watch.MarketID != "" && !perpIDRe.MatchString(c.Watch.MarketID) {
+			e("Condition %s %s market_id %q must look like hl:<COIN>.", id, label, c.Watch.MarketID)
+		}
+		if c.Watch.TokenID != "" && !perpIDRe.MatchString(c.Watch.TokenID) {
+			e("Condition %s %s token_id %q must look like hl:<COIN>.", id, label, c.Watch.TokenID)
+		}
+		if o := strings.ToUpper(c.Watch.OutcomeToken); o != "" && o != "LONG" && o != "SHORT" {
+			e("Condition %s %s perp outcome_token must be LONG or SHORT.", id, label)
+		}
+	}
+	if (isStock || isPerp) && c.Signal == SigResolution {
+		e("Condition %s %s uses TIME_TO_RESOLUTION_SECONDS on a %s market, which never resolves.", id, label, v)
+	}
+	if c.Watch.Venue == VenuePolymarket && c.Watch.MarketID != "" && !isDigits(c.Watch.MarketID) {
+		w("Condition %s %s Polymarket market_id %q is not a Gamma numeric id; resolution and BEFORE_CLOSE lookups use Gamma /markets/{id}.", id, label, c.Watch.MarketID)
+	}
+}
+
+func validateAction(n *Node, e, w func(string, ...any)) {
+	a := n.Action
+	if !executableActions[a.ActionType] {
+		e("Action %s has action_type %q which is not executable on the server. Supported: BUY_MARKET_OUTCOME, SELL_MARKET_OUTCOME, HOLD, MOVE_TO_WALLET.", n.NodeID, a.ActionType)
+	}
+	v := a.Target.Venue
+	if v != "" && !executableVenues[v] {
+		e("Action %s uses venue %q which is not supported. Supported: POLYMARKET, BASE_STOCKS, HYPERLIQUID.", n.NodeID, v)
+	}
+	needsToken := a.ActionType == ActBuy || a.ActionType == ActSell || (a.ActionType == ActHold && a.Target.Market != nil)
+	if needsToken && (a.Target.Market == nil || strings.TrimSpace(a.Target.Market.TokenID) == "") {
+		e("Action %s requires target.market.token_id.", n.NodeID)
+	}
+	if (a.ActionType == ActBuy || a.ActionType == ActSell) && v == "" {
+		e("Action %s needs target.venue.", n.NodeID)
+	}
+	m := a.Target.Market
+	if v == VenueHyperliquid && m != nil {
+		if m.MarketID != "" && !perpIDRe.MatchString(m.MarketID) {
+			e("Action %s market_id %q must look like hl:<COIN>.", n.NodeID, m.MarketID)
+		}
+		if m.TokenID != "" && !perpIDRe.MatchString(m.TokenID) {
+			e("Action %s token_id %q must look like hl:<COIN>.", n.NodeID, m.TokenID)
+		}
+		if o := strings.ToUpper(m.OutcomeToken); o != "LONG" && o != "SHORT" {
+			e("Action %s perp outcome_token must be LONG or SHORT.", n.NodeID)
+		}
+	}
+	if v == VenueBaseStocks && m != nil {
+		t, ok := stockByAddress(m.TokenID)
+		switch {
+		case !ok:
+			e("Action %s targets unknown tokenized stock %s.", n.NodeID, m.TokenID)
+		case t.Pool == "" && a.ActionType == ActBuy:
+			e("Action %s buys %s, which has no Aerodrome pool and is not tradable on Miramarket.", n.NodeID, t.Symbol)
+		}
+		if !strings.EqualFold(m.OutcomeToken, "LONG") {
+			e("Action %s stock outcome_token must be LONG.", n.NodeID)
+		}
+	}
+	if v == VenuePolymarket && m != nil && m.MarketID != "" && !isDigits(m.MarketID) {
+		w("Action %s Polymarket market_id %q is not a Gamma numeric id.", n.NodeID, m.MarketID)
+	}
+	if a.Target.Leverage != 0 {
+		if v != VenueHyperliquid {
+			e("Action %s sets leverage, which only a HYPERLIQUID target accepts.", n.NodeID)
+		} else if a.Target.Leverage < 1 || a.Target.Leverage > 50 {
+			e("Action %s has leverage %d; it must be an integer from 1 to 50.", n.NodeID, a.Target.Leverage)
+		}
+	}
+	if a.AllocationPct != nil && (*a.AllocationPct < 0 || *a.AllocationPct > 100) {
+		e("Action %s allocation_pct must be within 0..100.", n.NodeID)
+	}
+	if a.RiskGuards != nil {
+		w("Action %s sets risk_guards; they are dropped at import.", n.NodeID)
+	}
+}
+
+func validateGroup(g *DecisionGroup, nodes map[string]*Node, e func(string, ...any)) {
+	c := nodes[g.ConditionNodeID]
+	if c == nil {
+		e("Decision group %s condition node is missing.", g.GroupID)
+		return
+	}
+	if c.Type != "CONDITION" {
+		e("Decision group %s condition node is not CONDITION.", g.GroupID)
+	}
+	if c.Level != g.Level {
+		e("Decision group %s level mismatches condition level.", g.GroupID)
+	}
+	if g.Mode != "SINGLE" && g.Mode != "SPLIT_100" {
+		e("Decision group %s mode must be SINGLE or SPLIT_100.", g.GroupID)
+	}
+	if len(g.ActionNodeIDs) == 0 {
+		e("Decision group %s has no actions.", g.GroupID)
+		return
+	}
+	total := 0.0
+	for _, id := range g.ActionNodeIDs {
+		a := nodes[id]
+		if a == nil {
+			e("Decision group %s action node %s is missing.", g.GroupID, id)
+			continue
+		}
+		if a.Type != "ACTION" && a.Type != "MARKET" {
+			e("Decision group %s includes non-ACTION node %s.", g.GroupID, id)
+		}
+		if a.Level != g.Level {
+			e("Decision group %s action node %s has wrong level.", g.GroupID, id)
+		}
+		if g.Mode == "SPLIT_100" {
+			if a.Action == nil || a.Action.AllocationPct == nil {
+				e("Decision group %s requires allocation_pct on %s.", g.GroupID, id)
+			} else {
+				total += *a.Action.AllocationPct
+			}
+		}
+		if g.Mode == "SINGLE" && len(g.ActionNodeIDs) == 1 && a.Action != nil && a.Action.AllocationPct != nil && math.Abs(*a.Action.AllocationPct-100) > 1e-6 {
+			e("Decision group %s is SINGLE mode but %s has allocation_pct %g, not 100.", g.GroupID, id, *a.Action.AllocationPct)
+		}
+	}
+	if g.Mode == "SINGLE" && len(g.ActionNodeIDs) > 1 {
+		e("Decision group %s is SINGLE mode with %d actions; use SPLIT_100 to run several actions.", g.GroupID, len(g.ActionNodeIDs))
+	}
+	if g.Mode == "SPLIT_100" && math.Abs(total-100) > 1e-6 {
+		e("Decision group %s split allocation is %g, expected 100.", g.GroupID, total)
+	}
+}
+
+// adjacency follows the runtime semantics: ACTION -next-> CONDITION (edges),
+// CONDITION -met-> ACTION (decision groups).
+func adjacency(s *Strategy) map[string][]string {
+	adj := map[string][]string{}
+	for _, n := range s.Nodes {
+		adj[n.NodeID] = nil
+	}
+	for _, ed := range s.Edges {
+		adj[ed.FromNodeID] = append(adj[ed.FromNodeID], ed.ToNodeID)
+	}
+	for _, g := range s.DecisionGroups {
+		adj[g.ConditionNodeID] = append(adj[g.ConditionNodeID], g.ActionNodeIDs...)
+	}
+	return adj
+}
+
+func topology(s *Strategy, nodes map[string]*Node, e func(string, ...any)) {
+	if len(s.Nodes) == 0 {
+		e("Strategy has no nodes.")
+		return
+	}
+	if nodes[s.RootNodeID] == nil {
+		e("root_node_id %q does not exist.", s.RootNodeID)
+		return
+	}
+	adj := adjacency(s)
+	for _, ed := range s.Edges {
+		if ed.ToNodeID == s.RootNodeID {
+			e("Root node %s must not have incoming edges.", s.RootNodeID)
+		}
+	}
+	for _, g := range s.DecisionGroups {
+		for _, a := range g.ActionNodeIDs {
+			if a == s.RootNodeID {
+				e("Root node %s must not be an action of a decision group.", s.RootNodeID)
+			}
+		}
+	}
+	seen := map[string]bool{}
+	stack := []string{s.RootNodeID}
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		stack = append(stack, adj[id]...)
+	}
+	var unreachable []string
+	for _, n := range s.Nodes {
+		if !seen[n.NodeID] {
+			unreachable = append(unreachable, n.NodeID)
+		}
+	}
+	if len(unreachable) > 0 {
+		e("Nodes unreachable from root: %s.", strings.Join(unreachable, ", "))
+	}
+	// cycle check
+	const (
+		white = iota
+		grey
+		black
+	)
+	color := map[string]int{}
+	var dfs func(string) bool
+	dfs = func(id string) bool {
+		color[id] = grey
+		for _, nx := range adj[id] {
+			if color[nx] == grey || (color[nx] == white && dfs(nx)) {
+				return true
+			}
+		}
+		color[id] = black
+		return false
+	}
+	for id := range adj {
+		if color[id] == white && dfs(id) {
+			e("Graph contains a cycle.")
+			return
+		}
+	}
+}
+
+// lintRuntime flags graphs the server accepts but that execute unexpectedly.
+func lintRuntime(s *Strategy, nodes map[string]*Node, w, e func(string, ...any)) {
+	inGroup := map[string]*DecisionGroup{}
+	for i := range s.DecisionGroups {
+		for _, a := range s.DecisionGroups[i].ActionNodeIDs {
+			inGroup[a] = &s.DecisionGroups[i]
+		}
+	}
+	for _, n := range s.Nodes {
+		if n.Type != "ACTION" || n.Action == nil {
+			continue
+		}
+		a := n.Action
+		if a.AllocationPct == nil && n.NodeID != s.RootNodeID {
+			e("Action %s has no allocation_pct; Miramarket computes $0 capital for it. Set allocation_pct (100 for a lone action).", n.NodeID)
+		}
+		if a.ActionType == ActBuy {
+			for _, nx := range s.Next(n.NodeID) {
+				if g := s.GroupFor(nx); g != nil {
+					for _, ai := range g.ActionNodeIDs {
+						if an := nodes[ai]; an != nil && an.Action != nil && an.Action.ActionType == ActBuy {
+							w("Action %s (BUY) hands $0 to its next stage, so BUY %s after condition %s will have no capital. Chain new entries from a HOLD instead.", n.NodeID, ai, nx)
+						}
+					}
+				}
+			}
+		}
+		if a.ActionType == ActToWallet && len(s.Next(n.NodeID)) > 0 {
+			w("Action %s (MOVE_TO_WALLET) has follow-up conditions; capital moved to the wallet is not re-deployed.", n.NodeID)
+		}
+		if a.ActionType == ActBuy && a.Target.Venue == VenueHyperliquid && a.Target.Leverage == 0 {
+			w("Action %s opens a Hyperliquid position without leverage (defaults to 1x).", n.NodeID)
+		}
+	}
+	// Positions without any exit are closed only when the strategy finishes.
+	for _, n := range s.Nodes {
+		if n.Type == "ACTION" && n.Action != nil && n.Action.ActionType == ActBuy && len(s.Next(n.NodeID)) == 0 {
+			w("Action %s opens a position with no exit conditions; it is only closed/settled when the strategy finishes (Polymarket: at resolution).", n.NodeID)
+		}
+	}
+	// Minimum order sizes (runtime skips undersized buys).
+	for _, f := range EstimateCapital(s) {
+		n := nodes[f.NodeID]
+		if n == nil || n.Action == nil || n.Action.ActionType != ActBuy {
+			continue
+		}
+		switch n.Action.Target.Venue {
+		case VenuePolymarket:
+			px := 0.0
+			if n.Action.Target.Market != nil {
+				px = n.Action.Target.Market.CurrentPrice
+			}
+			if f.CapitalUSD < 1 {
+				w("BUY %s receives ~$%.2f; Polymarket buys under $1 are skipped.", n.NodeID, f.CapitalUSD)
+			} else if px > 0 && f.CapitalUSD/px < 5 {
+				w("BUY %s receives ~$%.2f at %.3f = %.1f shares; Polymarket requires at least 5 shares.", n.NodeID, f.CapitalUSD, px, f.CapitalUSD/px)
+			}
+		case VenueHyperliquid:
+			lev := max(n.Action.Target.Leverage, 1)
+			if f.CapitalUSD*float64(lev) < 10 {
+				w("BUY %s notional ~$%.2f (margin $%.2f x %dx) is under Hyperliquid's $10 minimum.", n.NodeID, f.CapitalUSD*float64(lev), f.CapitalUSD, lev)
+			}
+		}
+	}
+}
+
+// CapitalFlow is the static estimate of capital reaching an action.
+type CapitalFlow struct {
+	NodeID     string  `json:"node_id"`
+	CapitalUSD float64 `json:"capital_usd"`
+}
+
+// EstimateCapital walks the graph assuming every condition fires, applying
+// Miramarket's capital threading (BUY forwards $0 unless the next action is
+// a SELL; HOLD passes capital through).
+func EstimateCapital(s *Strategy) []CapitalFlow {
+	nodes := s.NodeMap()
+	var out []CapitalFlow
+	var visitAction func(id string, capital float64, depth int)
+	var visitCond func(id string, capital float64, depth int)
+	visitCond = func(id string, capital float64, depth int) {
+		g := s.GroupFor(id)
+		if g == nil || depth > 64 {
+			return
+		}
+		for _, aid := range g.ActionNodeIDs {
+			an := nodes[aid]
+			if an == nil || an.Action == nil {
+				continue
+			}
+			share := an.Action.Alloc() / 100
+			if g.Mode == "SINGLE" && an.Action.AllocationPct == nil {
+				share = 0
+			}
+			visitAction(aid, capital*share, depth+1)
+		}
+	}
+	visitAction = func(id string, capital float64, depth int) {
+		n := nodes[id]
+		if n == nil || n.Action == nil || depth > 64 {
+			return
+		}
+		out = append(out, CapitalFlow{NodeID: id, CapitalUSD: capital})
+		fwd := capital
+		if n.Action.ActionType == ActBuy {
+			fwd = 0
+		}
+		for _, c := range s.Next(id) {
+			visitCond(c, fwd, depth+1)
+		}
+	}
+	root := nodes[s.RootNodeID]
+	if root == nil {
+		return nil
+	}
+	if root.Type == "ACTION" {
+		visitAction(root.NodeID, s.PrincipalUSD, 0)
+	} else {
+		visitCond(root.NodeID, s.PrincipalUSD, 0)
+	}
+	return out
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}

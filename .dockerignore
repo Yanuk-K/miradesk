@@ -1,0 +1,6 @@
+.git
+.claude
+.env
+bin/
+data/
+*.db

@@ -1,0 +1,375 @@
+package agent
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Yanuk-K/miradesk/internal/miramarket"
+	"github.com/Yanuk-K/miradesk/internal/protocol"
+	"github.com/Yanuk-K/miradesk/internal/store"
+	"github.com/Yanuk-K/miradesk/internal/strategy"
+)
+
+func miscTools() []*Tool {
+	return []*Tool{
+		{
+			Name: "report_save", Label: "Saving research report",
+			Description: "Save a markdown research report (thesis, evidence with links, data, risks, strategy ids, backtest results). Saved reports appear in the 'Research Reports' widget. Use for deep-research answers or when the user asks for a report.",
+			Schema:      schema([]string{"title", "markdown"}, map[string]string{"title": "string|Report title", "markdown": "string|Full report in Markdown", "tags": "string|Comma-separated tags"}),
+			Handler:     reportSave, MaxChars: 2000,
+		},
+		{
+			Name: "report_get", Label: "Loading reports",
+			Description: "Without id: list saved reports. With id: the full markdown of a report.",
+			Schema:      schema(nil, map[string]string{"id": "string|Report id (rpt_…)"}),
+			Handler:     reportGet, MaxChars: 30000,
+		},
+		{
+			Name: "watchlist", Label: "Updating watchlist",
+			Description: "Manage subjects tracked by the background sentiment scanner (runs periodically, building sentiment history). action: add | remove | list.",
+			Schema: schema([]string{"action"}, map[string]string{"action": "string(add,remove,list)|", "subject": "string|e.g. 'Bitcoin price rising'",
+				"symbol": "string|StockTwits symbol (TSLA, BTC.X)", "crypto": "boolean|Include crypto outlets"}),
+			Handler: watchlistTool,
+		},
+		{
+			Name: "miramarket_account", Label: "Checking Miramarket account",
+			Description: "The user's Miramarket account via the official miramarket-cli. action=status: login + trading readiness (wallet delegation, policies, region, capital, blockers). action=connect: start the CLI's device login and return a URL + code for the USER to open and approve (never ask for passwords or keys). action=list: strategies in the account. action=show: one strategy's status (needs strategy_id). action=pull: download a posted strategy as JSON and save it locally so it can be backtested (needs strategy_id).",
+			Schema:      schema([]string{"action"}, map[string]string{"action": "string(status,connect,list,show,pull)|", "strategy_id": "string|Miramarket strategy id for show/pull"}),
+			Handler:     miramarketAccount, Timeout: 60 * time.Second,
+		},
+		{
+			Name: "miramarket_push", Label: "Posting draft to Miramarket",
+			Description: "Post a saved local strategy to the user's Miramarket account with `miramarket-cli post --no-start`: it is imported as a DRAFT (nothing executes; the user reviews and starts it in the Miramarket app). Only call when the user explicitly asks to push/upload/post the strategy. demo_run=true starts a simulated paper run, and only for demo strategies.",
+			Schema: schema([]string{"strategy_id"}, map[string]string{"strategy_id": "string|Local strategy id (stg_…)",
+				"demo_run": "boolean|For demo strategies only: also start a simulated paper run"}),
+			Handler: miramarketPush, Timeout: 120 * time.Second,
+		},
+		{
+			Name: "miramarket_generate", Label: "Generating with Miramarket's builder",
+			Description: "Run Miramarket's own text-to-strategy pipeline (`miramarket-cli strategies generate`, the same one behind the in-app assistant) on a plain-English request, then save the result locally for backtesting. Needs a connected account. If it answers with a market question, call again with choose (+ selection) instead of a prompt.",
+			Schema: schema(nil, map[string]string{"prompt": "string|Plain-English strategy request including amounts and exits",
+				"choose": "string|Answer to a pending market question: a candidate market id or its number", "selection": "string|selectionId returned with the question"}),
+			Handler: miramarketGenerate, Timeout: 240 * time.Second,
+		},
+		{
+			Name: "dashboard_widget_read", Label: "Reading dashboard widget", ClientOnly: true,
+			Description: "Read the current data of a widget on the user's open MiraDesk tab (listed in <dashboard_widgets>). Optionally override its parameters. The data arrives in the next step.",
+			Schema: schema([]string{"widget"}, map[string]string{"widget": "string|Widget uuid or exact name from <dashboard_widgets>",
+				"params": `{"type":"object","description":"Parameter overrides, e.g. {\"symbol\":\"TSLA\"}","additionalProperties":true}`}),
+			Handler: dashboardWidgetRead,
+		},
+	}
+}
+
+func reportSave(c *Call, args json.RawMessage) (any, error) {
+	a, err := decode[struct{ Title, Markdown, Tags string }](args)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(a.Markdown) == "" {
+		return nil, errors.New("markdown is empty")
+	}
+	id, err := c.A.d.Store.SaveReport(c.Ctx, a.Title, a.Markdown, a.Tags)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"report_id": id, "title": a.Title, "view": "Open the 'Research Reports' widget (Miramarket Research app) and pick this report.",
+		"url": c.A.d.PublicURL + "/reports/" + id}, nil
+}
+
+func reportGet(c *Call, args json.RawMessage) (any, error) {
+	a, err := decode[struct{ ID string }](args)
+	if err != nil {
+		return nil, err
+	}
+	if a.ID == "" {
+		rs, err := c.A.d.Store.ListReports(c.Ctx, 30)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"reports": rs}, nil
+	}
+	return c.A.d.Store.GetReport(c.Ctx, a.ID)
+}
+
+func watchlistTool(c *Call, args json.RawMessage) (any, error) {
+	a, err := decode[struct {
+		Action, Subject, Symbol string
+		Crypto                  bool
+	}](args)
+	if err != nil {
+		return nil, err
+	}
+	st := c.A.d.Store
+	switch a.Action {
+	case "add":
+		if a.Subject == "" {
+			return nil, errors.New("subject required")
+		}
+		if err := st.AddWatch(c.Ctx, store.WatchItem{Subject: a.Subject, Symbol: a.Symbol, Crypto: a.Crypto}); err != nil {
+			return nil, err
+		}
+	case "remove":
+		if err := st.RemoveWatch(c.Ctx, a.Subject); err != nil {
+			return nil, err
+		}
+	}
+	ws, err := st.Watchlist(c.Ctx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"watchlist": ws}, nil
+}
+
+func miramarketAccount(c *Call, args json.RawMessage) (any, error) {
+	a, err := decode[struct {
+		Action     string `json:"action"`
+		StrategyID string `json:"strategy_id"`
+	}](args)
+	if err != nil {
+		return nil, err
+	}
+	mm := c.A.d.Miramarket
+	switch a.Action {
+	case "connect":
+		if mm.Connected(c.Ctx) {
+			return map[string]any{"connected": true}, nil
+		}
+		dl, err := mm.StartLogin(c.Ctx)
+		if err != nil {
+			return nil, err
+		}
+		if dl.Status == "approved" {
+			return map[string]any{"connected": true}, nil
+		}
+		return map[string]any{"connected": false, "status": dl.Status, "open_this_url": dl.VerificationURL, "code": dl.UserCode,
+			"tell_user": "Open the link, check the code matches, and approve the login. Then ask me to check the status. Afterwards, run `miramarket-cli account status` once to see whether wallet setup or policy acceptance is still needed."}, nil
+	case "list":
+		env, err := mm.ListStrategies(c.Ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := env.Err(); err != nil {
+			return nil, err
+		}
+		if list, ok := env["strategies"].([]any); ok && len(list) > 0 {
+			var rows []map[string]any
+			for _, x := range list {
+				if m, ok := x.(map[string]any); ok {
+					rows = append(rows, m)
+				}
+			}
+			_ = c.Out.Table(c.Name("Miramarket strategies"), "Strategies in your Miramarket account", rows)
+		}
+		return env, nil
+	case "show":
+		if a.StrategyID == "" {
+			return nil, errors.New("strategy_id required")
+		}
+		env, err := mm.ShowStrategy(c.Ctx, a.StrategyID)
+		if err != nil {
+			return nil, err
+		}
+		return env, env.Err()
+	case "pull":
+		if a.StrategyID == "" {
+			return nil, errors.New("strategy_id required")
+		}
+		env, err := mm.Pull(c.Ctx, a.StrategyID)
+		if err != nil {
+			return nil, err
+		}
+		if err := env.Err(); err != nil {
+			return nil, err
+		}
+		raw, _ := json.Marshal(env["strategy"])
+		out, err := saveExternalStrategy(c, raw, env.Str("name"), nil)
+		if err != nil {
+			return nil, err
+		}
+		out["miramarket_strategy_id"] = a.StrategyID
+		out["run_status"] = env["runStatus"]
+		out["editable_node_keys"] = env["editableNodeKeys"]
+		return out, nil
+	default:
+		auth, err := mm.Auth(c.Ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{"connected": auth.Authenticated, "did": auth.DID}
+		if st := mm.LoginStatus(); st != nil {
+			out["last_login"] = st
+		}
+		if auth.Authenticated {
+			if acct, err := mm.AccountStatus(c.Ctx); err == nil {
+				out["ready_to_trade"] = acct["ready"]
+				out["blockers"] = acct["blockers"]
+			}
+		}
+		return out, nil
+	}
+}
+
+// saveExternalStrategy stores a strategy JSON produced by the CLI (generate
+// or pull) in the local store so it can be described and backtested.
+func saveExternalStrategy(c *Call, raw []byte, name string, labels map[string]string) (map[string]any, error) {
+	s, err := strategy.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if labels == nil {
+		labels = graphLabels(c, s)
+	}
+	if name == "" {
+		name = s.StrategyID
+	}
+	val := validateStrategy(c, s, name)
+	desc := strategy.Describe(s, labels)
+	graph, _ := json.Marshal(s)
+	row := &store.StrategyRow{Name: name, Graph: graph, Summary: desc, Validation: mustJSON(val), Labels: mustJSON(labels)}
+	if err := c.A.d.Store.SaveStrategy(c.Ctx, row); err != nil {
+		return nil, err
+	}
+	_ = c.Out.Table(c.Name("Strategy flow: "+short(name, 40)), desc, flowRows(s, labels))
+	return map[string]any{"strategy_id": row.ID, "name": name, "flow": desc, "validation": val, "nodes": nodeIndex(s)}, nil
+}
+
+func miramarketPush(c *Call, args json.RawMessage) (any, error) {
+	a, err := decode[struct {
+		StrategyID string `json:"strategy_id"`
+		DemoRun    bool   `json:"demo_run"`
+	}](args)
+	if err != nil {
+		return nil, err
+	}
+	mm := c.A.d.Miramarket
+	if !mm.Connected(c.Ctx) {
+		return nil, miramarket.ErrNotLoggedIn
+	}
+	ss, err := loadStrategy(c, a.StrategyID)
+	if err != nil {
+		return nil, err
+	}
+	raw, _ := json.Marshal(ss.s)
+	res, env, err := mm.Post(c.Ctx, raw, ss.row.Name, ss.s.IsDemo, a.DemoRun && ss.s.IsDemo)
+	if err != nil {
+		out := map[string]any{"posted": false, "error": err.Error()}
+		if env != nil {
+			out["cli_result"] = env
+		}
+		return out, nil
+	}
+	ss.row.MiramarketID, ss.row.MiramarketStatus = res.StrategyID, "draft"
+	if res.Started {
+		ss.row.MiramarketStatus = "demo_running"
+	}
+	_ = c.A.d.Store.SaveStrategy(c.Ctx, ss.row)
+	out := map[string]any{"posted": true, "miramarket_strategy_id": res.StrategyID, "status": ss.row.MiramarketStatus, "open_in_app": mm.StrategyURL(res.StrategyID),
+		"note": "Posted as a draft — review and start it in the Miramarket app. Live runs need account setup, policy acceptance and enough USDC (miramarket_account action=status shows blockers)."}
+	if a.DemoRun && !ss.s.IsDemo {
+		out["demo_run"] = "skipped: not a demo strategy (create it with spec.demo=true)"
+	}
+	if res.RunID != "" {
+		out["demo_run_id"] = res.RunID
+	}
+	c.CiteWeb("Miramarket strategy "+ss.row.Name, mm.StrategyURL(res.StrategyID))
+	return out, nil
+}
+
+func miramarketGenerate(c *Call, args json.RawMessage) (any, error) {
+	a, err := decode[struct{ Prompt, Choose, Selection string }](args)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(a.Prompt) == "" && a.Choose == "" {
+		return nil, errors.New("prompt (or choose for a pending market question) is required")
+	}
+	mm := c.A.d.Miramarket
+	if !mm.Connected(c.Ctx) {
+		return nil, miramarket.ErrNotLoggedIn
+	}
+	env, err := mm.Generate(c.Ctx, a.Prompt, a.Choose, a.Selection)
+	if err != nil {
+		return nil, err
+	}
+	if err := env.Err(); err != nil {
+		return nil, err
+	}
+	switch env.Str("result") {
+	case "strategy":
+	case "market_selection":
+		return map[string]any{"ok": false, "result": "market_selection", "question": env["question"], "candidates": env["candidates"],
+			"selection_id": env["selectionId"], "resumable": env["resumable"], "reason": env["reason"],
+			"hint": "Ask the user which market they mean (or pick the clear match), then call miramarket_generate with choose=<market id> and selection=<selection_id>."}, nil
+	default:
+		return env, nil
+	}
+	raw, _ := json.Marshal(env["strategy"])
+	labels := map[string]string{}
+	if ms, ok := env["markets"].([]any); ok {
+		for _, x := range ms {
+			if m, ok := x.(map[string]any); ok {
+				venue, _ := m["venue"].(string)
+				id, _ := m["market_id"].(string)
+				title, _ := m["title"].(string)
+				labels[strategy.NormalizeVenue(venue)+"|"+id] = title
+			}
+		}
+	}
+	name := a.Prompt
+	if name == "" {
+		name = "miramarket-generated"
+	}
+	out, err := saveExternalStrategy(c, raw, short(name, 60), labels)
+	if err != nil {
+		return nil, err
+	}
+	out["notices"], out["unmatched"], out["stats"] = env["notices"], env["unmatched"], env["stats"]
+	return out, nil
+}
+
+func dashboardWidgetRead(c *Call, args json.RawMessage) (any, error) {
+	a, err := decode[struct {
+		Widget string         `json:"widget"`
+		Params map[string]any `json:"params"`
+	}](args)
+	if err != nil {
+		return nil, err
+	}
+	w := findWidget(c.In.Widgets, a.Widget)
+	if w == nil {
+		return nil, fmt.Errorf("widget %q is not on the dashboard; see <dashboard_widgets>", a.Widget)
+	}
+	input := map[string]any{}
+	for _, p := range w.Params {
+		switch {
+		case p.CurrentValue != nil:
+			input[p.Name] = p.CurrentValue
+		case p.DefaultValue != nil && p.DefaultValue != "<<UNDEFINED>>":
+			input[p.Name] = p.DefaultValue
+		}
+	}
+	for k, v := range a.Params {
+		input[k] = v
+	}
+	c.Cite(protocol.Citation{SourceInfo: protocol.SourceInfo{Type: "widget", UUID: w.UUID, Origin: w.Origin, WidgetID: w.WidgetID, Name: w.Name,
+		Metadata: map[string]any{"input_args": input}, Citable: true}})
+	return nil, c.Suspend([]protocol.DataSourceRequest{{WidgetUUID: w.UUID, Origin: w.Origin, ID: w.WidgetID, InputArgs: input}})
+}
+
+func findWidget(wc *protocol.WidgetCollection, key string) *protocol.Widget {
+	if wc == nil {
+		return nil
+	}
+	for _, list := range [][]protocol.Widget{wc.Primary, wc.Secondary} {
+		for i := range list {
+			if list[i].UUID == key || strings.EqualFold(list[i].Name, key) || list[i].WidgetID == key {
+				return &list[i]
+			}
+		}
+	}
+	return nil
+}
