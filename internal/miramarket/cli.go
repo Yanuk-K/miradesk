@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -63,12 +64,12 @@ func New(cfg Config) *CLI {
 		cfg.WebURL = "https://app.miramarket.org"
 	}
 	if cfg.WorkDir == "" {
-		cfg.WorkDir = filepath.Join(os.TempDir(), "mmr-miramarket")
+		cfg.WorkDir = filepath.Join(os.TempDir(), "miradesk-miramarket")
 	}
 	return &CLI{cfg: cfg, argv: strings.Fields(cfg.Command)}
 }
 
-var ErrNotLoggedIn = errors.New("not connected to Miramarket: run `miramarket-cli login` (or `mmr miramarket login`), or ask the agent to connect your account")
+var ErrNotLoggedIn = errors.New("not connected to Miramarket: run `miramarket-cli login` (or `miradesk miramarket login`), or ask the agent to connect your account")
 
 // Available reports whether the CLI binary can be found.
 func (c *CLI) Available() error {
@@ -332,8 +333,130 @@ func (c *CLI) LoginStatus() *DeviceLogin {
 
 // ---- account & strategies ----
 
-func (c *CLI) AccountStatus(ctx context.Context) (Envelope, error) {
-	return c.Run(ctx, "account", "status")
+// AccountStatus mirrors `account status --json`. The CLI's blockers only
+// cover Polymarket's region check, so per-venue availability comes from
+// checks.geo.providers instead.
+type AccountStatus struct {
+	Ready    bool      `json:"ready"`
+	Blockers []Blocker `json:"blockers"`
+	Region   string    `json:"region,omitempty"` // "US-CA"
+	// Venues is nil when the geo check failed (see CheckErrors["geo"]).
+	Venues               []VenueAccess     `json:"venues,omitempty"`
+	PoliciesAccepted     *bool             `json:"policies_accepted,omitempty"`
+	WalletDelegated      *bool             `json:"wallet_delegated,omitempty"`
+	DepositWallet        string            `json:"deposit_wallet,omitempty"`
+	CashUSD              *float64          `json:"cash_usd,omitempty"`
+	LockedUSD            *float64          `json:"locked_usd,omitempty"`
+	PendingWithdrawalUSD *float64          `json:"pending_withdrawal_usd,omitempty"`
+	CheckErrors          map[string]string `json:"check_errors,omitempty"`
+}
+
+type Blocker struct {
+	Code           string `json:"code"`
+	Message        string `json:"message"`
+	RequiredAction string `json:"required_action,omitempty"`
+	HumanRequired  bool   `json:"human_required"`
+}
+
+// VenueAccess is one provider from the geo check (polymarket, hyperliquid,
+// base_stocks, limitless, …).
+type VenueAccess struct {
+	Venue     string `json:"venue"`
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+func (c *CLI) AccountStatus(ctx context.Context) (*AccountStatus, error) {
+	env, err := c.Run(ctx, "account", "status")
+	if err != nil {
+		return nil, err
+	}
+	if err := env.Err(); err != nil {
+		return nil, err
+	}
+	raw, _ := json.Marshal(env)
+	return parseAccountStatus(raw)
+}
+
+func parseAccountStatus(raw []byte) (*AccountStatus, error) {
+	type check struct {
+		OK    *bool  `json:"ok"`
+		Error string `json:"error"`
+	}
+	var v struct {
+		Ready    bool `json:"ready"`
+		Blockers []struct {
+			Code           string `json:"code"`
+			Message        string `json:"message"`
+			RequiredAction string `json:"requiredAction"`
+			HumanRequired  bool   `json:"humanRequired"`
+		} `json:"blockers"`
+		Checks struct {
+			Geo struct {
+				check
+				Country     string `json:"country"`
+				Subdivision string `json:"subdivision"`
+				Providers   map[string]struct {
+					Available bool   `json:"available"`
+					Reason    string `json:"reason"`
+				} `json:"providers"`
+			} `json:"geo"`
+			Policies struct {
+				check
+				Accepted *bool `json:"accepted"`
+			} `json:"policies"`
+			Wallet struct {
+				check
+				Delegated     *bool  `json:"delegated"`
+				DepositWallet string `json:"depositWalletAddress"`
+			} `json:"wallet"`
+			Capital struct {
+				check
+				Cash    *float64 `json:"cashAtomic"`
+				Locked  *float64 `json:"lockedLiquidAtomic"`
+				Pending *float64 `json:"pendingWithdrawalAtomic"`
+			} `json:"capital"`
+		} `json:"checks"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, fmt.Errorf("miramarket-cli account status: %w", err)
+	}
+	s := &AccountStatus{Ready: v.Ready, Blockers: []Blocker{}, CheckErrors: map[string]string{}}
+	for _, b := range v.Blockers {
+		s.Blockers = append(s.Blockers, Blocker{Code: b.Code, Message: b.Message, RequiredAction: b.RequiredAction, HumanRequired: b.HumanRequired})
+	}
+	ck := v.Checks
+	for name, e := range map[string]string{"geo": ck.Geo.Error, "policies": ck.Policies.Error, "wallet": ck.Wallet.Error, "capital": ck.Capital.Error} {
+		if e != "" {
+			s.CheckErrors[name] = e
+		}
+	}
+	if len(s.CheckErrors) == 0 {
+		s.CheckErrors = nil
+	}
+	if ck.Geo.OK != nil && *ck.Geo.OK {
+		s.Region = strings.Trim(ck.Geo.Country+"-"+ck.Geo.Subdivision, "-")
+		s.Venues = []VenueAccess{}
+		for name, p := range ck.Geo.Providers {
+			s.Venues = append(s.Venues, VenueAccess{Venue: name, Available: p.Available, Reason: p.Reason})
+		}
+		sort.Slice(s.Venues, func(i, j int) bool { return s.Venues[i].Venue < s.Venues[j].Venue })
+	}
+	s.PoliciesAccepted = ck.Policies.Accepted
+	if ck.Wallet.OK != nil { // absent = skipped (not logged in)
+		s.WalletDelegated = ck.Wallet.Delegated
+		s.DepositWallet = ck.Wallet.DepositWallet
+	}
+	// Capital amounts are USDC atomic units (6 decimals).
+	usd := func(p *float64) *float64 {
+		if p == nil {
+			return nil
+		}
+		x := *p / 1e6
+		return &x
+	}
+	s.CashUSD, s.LockedUSD, s.PendingWithdrawalUSD = usd(ck.Capital.Cash), usd(ck.Capital.Locked), usd(ck.Capital.Pending)
+	return s, nil
 }
 
 type Validation struct {
@@ -464,7 +587,7 @@ func (c *CLI) StrategyURL(id string) string {
 }
 
 // Passthrough runs the CLI interactively with the terminal attached
-// (`mmr miramarket login|logout|account …`).
+// (`miradesk miramarket login|logout|account …`).
 func (c *CLI) Passthrough(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := c.Available(); err != nil {
 		return err

@@ -102,3 +102,25 @@ func TestChatToolCallsWithoutIndex(t *testing.T) {
 		t.Fatalf("calls = %+v", resp.ToolCalls)
 	}
 }
+
+// OpenCode Go rejects some models (e.g. deepseek) without x-opencode-session;
+// background Complete calls must send the client's default session.
+func TestCompleteSendsSession(t *testing.T) {
+	var sessions []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sessions = append(sessions, r.Header.Get("x-opencode-session"))
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"{}\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "k", "test", 5*time.Second)
+	if _, err := c.Complete(t.Context(), "deepseek-v4-flash", "s", "u", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Chat(t.Context(), Request{Model: "deepseek-v4-flash", SessionID: "chat-1", Messages: []Message{{Role: "user", Content: "u"}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 2 || sessions[0] == "" || sessions[0] != c.Session || sessions[1] != "chat-1" {
+		t.Fatalf("sessions: %q (default %q)", sessions, c.Session)
+	}
+}

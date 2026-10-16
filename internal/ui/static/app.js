@@ -1,9 +1,11 @@
 // MiraDesk bootstrap: auth, ticker, widget library, dock layout.
 
+import { subscribe, onStatus } from "./stream.js";
 import { getJSON, setKey, handleUnauthorized, esc, storage } from "./api.js";
 import { sources, loadCatalog } from "./widgets.js";
 import * as board from "./board.js";
 import * as chat from "./chat.js";
+import * as palette from "./palette.js";
 
 const $ = id => document.getElementById(id);
 let config = { auth_required: false };
@@ -18,9 +20,11 @@ async function main() {
     $("board").innerHTML = `<div class="empty"><div><h3>Can't load dashboards</h3><p>${esc(err.message)}</p></div></div>`;
   }
   await chat.init();
+  palette.init({ onAsk: text => { if ($("workspace").classList.contains("dock-hidden")) $("chat-toggle").click(); chat.send(text); } });
   library();
   ticker();
   setInterval(ticker, 60000);
+  liveTicker();
 }
 
 let asking = false;
@@ -65,13 +69,33 @@ function layout() {
 
 // ---------- ticker ----------
 
+// liveTicker moves the Hyperliquid prices with every mid update.
+function liveTicker() {
+  subscribe("hl:mids", mids => {
+    for (const el of document.querySelectorAll("#ticker [data-coin]")) {
+      const v = mids[el.dataset.coin];
+      if (!v) continue;
+      const prev = Number(el.dataset.v || 0);
+      el.dataset.v = v;
+      if (prev === v) continue;
+      el.textContent = fmtPx(v);
+      if (prev) {
+        el.classList.remove("tick-up", "tick-down");
+        void el.offsetWidth; // restart the flash
+        el.classList.add(v > prev ? "tick-up" : "tick-down");
+      }
+    }
+  });
+  onStatus(st => $("ticker")?.classList.toggle("streaming", st === "live"));
+}
+
 async function ticker() {
-  const [perps, pm] = await Promise.allSettled([getJSON("/widgets/hl/perps?sort=volume"), getJSON("/widgets/pm/top?limit=8")]);
+  const [perps, pm] = await Promise.allSettled([getJSON("/widgets/hl/perps?sort=volume&dex=main"), getJSON("/widgets/pm/top?limit=8")]);
   const parts = [];
   if (perps.status === "fulfilled" && Array.isArray(perps.value)) {
     for (const p of perps.value.slice(0, 12)) {
       const c = Number(p.change_24h_pct);
-      parts.push(`<span class="tk"><span class="venue">HL</span><b>${esc(p.coin)}</b>${esc(fmtPx(p.mark))}<span class="${c >= 0 ? "up" : "down"}">${c >= 0 ? "▲" : "▼"}${Math.abs(c).toFixed(2)}%</span><span class="venue">FUND ${esc(Number(p.funding_apr_pct).toFixed(1))}%</span></span>`);
+      parts.push(`<span class="tk"><span class="venue">HL</span><b>${esc(p.coin)}</b><span class="px" data-coin="${esc(p.coin)}">${esc(fmtPx(p.mark))}</span><span class="${c >= 0 ? "up" : "down"}">${c >= 0 ? "▲" : "▼"}${Math.abs(c).toFixed(2)}%</span><span class="venue">FUND ${esc(Number(p.funding_apr_pct).toFixed(1))}%</span></span>`);
     }
   }
   if (pm.status === "fulfilled" && Array.isArray(pm.value)) {

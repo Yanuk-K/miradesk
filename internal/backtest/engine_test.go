@@ -157,3 +157,38 @@ func TestEntryLadderAndEitherOr(t *testing.T) {
 		t.Fatalf("either/or: trades=%d equity=%v events=%+v", r.Metrics.Trades, r.Metrics.FinalEquity, r.Events)
 	}
 }
+
+// A BUY below another BUY sells its share of the upstream position and buys
+// with the proceeds (the runtime's __autosell), instead of being skipped for
+// lack of capital.
+func TestChainedBuyRotatesUpstreamPosition(t *testing.T) {
+	alloc := 100.0
+	s := &strategy.Strategy{Version: strategy.Version, PrincipalUSD: 100, RootNodeID: "buyA",
+		Nodes: []strategy.Node{
+			{NodeID: "buyA", Type: "ACTION", Action: &strategy.Action{ActionType: strategy.ActBuy, AllocationPct: &alloc,
+				Target: strategy.Target{Venue: strategy.VenuePolymarket, Market: &strategy.MarketRef{MarketID: "1", OutcomeToken: "YES", TokenID: "a"}}}},
+			{NodeID: "cond", Type: "CONDITION", Level: 1, Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, MarketID: "1", OutcomeToken: "YES", TokenID: "a"},
+				Signal: strategy.SigProbability, Trigger: "CROSS_ABOVE", Threshold: 0.5}},
+			{NodeID: "buyB", Type: "ACTION", Level: 1, Action: &strategy.Action{ActionType: strategy.ActBuy, AllocationPct: &alloc,
+				Target: strategy.Target{Venue: strategy.VenuePolymarket, Market: &strategy.MarketRef{MarketID: "2", OutcomeToken: "YES", TokenID: "b"}}}},
+		},
+		Edges:          []strategy.Edge{{EdgeID: "e0", FromNodeID: "buyA", ToNodeID: "cond"}},
+		DecisionGroups: []strategy.DecisionGroup{{GroupID: "g", ConditionNodeID: "cond", ActionNodeIDs: []string{"buyB"}, Level: 1, Mode: "SINGLE"}},
+	}
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := Data{Series: map[string]*Series{
+		"a": series("a", "POLYMARKET", start, time.Hour, 0.40, 0.60, 0.60),
+		"b": series("b", "POLYMARKET", start, time.Hour, 0.20, 0.20, 0.30),
+	}}
+	r, err := Run(s, d, noCost(start, start.Add(3*time.Hour)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 250 A at 0.40 → sold at 0.60 for 150 → 750 B at 0.20 → marked at 0.30 = 225.
+	if math.Abs(r.Metrics.FinalEquity-225) > 0.01 || r.Metrics.SkippedBuys != 0 {
+		t.Fatalf("final equity = %v (skipped %d), want 225; trades %+v", r.Metrics.FinalEquity, r.Metrics.SkippedBuys, r.Trades)
+	}
+	if r.Trades[1].Node != "buyB__autosell" || r.Trades[1].Side != "CLOSE" {
+		t.Fatalf("expected the autosell close before buyB, got %+v", r.Trades)
+	}
+}

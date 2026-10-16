@@ -3,10 +3,10 @@ GO ?= go
 .PHONY: build run test live lint docker
 
 build:
-	$(GO) build -trimpath -ldflags "-s -w" -o bin/mmr ./cmd/mmr
+	$(GO) build -trimpath -ldflags "-s -w" -o bin/miradesk ./cmd/miradesk
 
 run: build
-	./bin/mmr serve
+	./bin/miradesk serve
 
 test:
 	$(GO) test ./...

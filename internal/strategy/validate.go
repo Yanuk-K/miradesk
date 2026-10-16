@@ -11,7 +11,9 @@ import (
 	"github.com/Yanuk-K/miradesk/internal/venues/basestocks"
 )
 
-var perpIDRe = regexp.MustCompile(`^hl:[A-Za-z0-9]{1,16}$`)
+// perpIDRe matches hl:<COIN> on the main dex and hl:<dex>:<COIN> on a
+// builder-deployed (HIP-3) dex, as Miramarket's ids.ts does.
+var perpIDRe = regexp.MustCompile(`^hl:(?:[A-Za-z0-9]{1,8}:)?[A-Za-z0-9]{1,16}$`)
 
 var executableActions = map[string]bool{ActBuy: true, ActSell: true, ActHold: true, ActToWallet: true}
 var executableVenues = map[string]bool{VenuePolymarket: true, VenueBaseStocks: true, VenueHyperliquid: true}
@@ -261,10 +263,10 @@ func validateConjunct(id string, c *Condition, label string, e, w func(string, .
 	}
 	if isPerp {
 		if c.Watch.MarketID != "" && !perpIDRe.MatchString(c.Watch.MarketID) {
-			e("Condition %s %s market_id %q must look like hl:<COIN>.", id, label, c.Watch.MarketID)
+			e("Condition %s %s market_id %q must look like hl:<COIN> or hl:<dex>:<COIN>.", id, label, c.Watch.MarketID)
 		}
 		if c.Watch.TokenID != "" && !perpIDRe.MatchString(c.Watch.TokenID) {
-			e("Condition %s %s token_id %q must look like hl:<COIN>.", id, label, c.Watch.TokenID)
+			e("Condition %s %s token_id %q must look like hl:<COIN> or hl:<dex>:<COIN>.", id, label, c.Watch.TokenID)
 		}
 		if o := strings.ToUpper(c.Watch.OutcomeToken); o != "" && o != "LONG" && o != "SHORT" {
 			e("Condition %s %s perp outcome_token must be LONG or SHORT.", id, label)
@@ -297,10 +299,10 @@ func validateAction(n *Node, e, w func(string, ...any)) {
 	m := a.Target.Market
 	if v == VenueHyperliquid && m != nil {
 		if m.MarketID != "" && !perpIDRe.MatchString(m.MarketID) {
-			e("Action %s market_id %q must look like hl:<COIN>.", n.NodeID, m.MarketID)
+			e("Action %s market_id %q must look like hl:<COIN> or hl:<dex>:<COIN>.", n.NodeID, m.MarketID)
 		}
 		if m.TokenID != "" && !perpIDRe.MatchString(m.TokenID) {
-			e("Action %s token_id %q must look like hl:<COIN>.", n.NodeID, m.TokenID)
+			e("Action %s token_id %q must look like hl:<COIN> or hl:<dex>:<COIN>.", n.NodeID, m.TokenID)
 		}
 		if o := strings.ToUpper(m.OutcomeToken); o != "LONG" && o != "SHORT" {
 			e("Action %s perp outcome_token must be LONG or SHORT.", n.NodeID)
@@ -544,14 +546,16 @@ type CapitalFlow struct {
 }
 
 // EstimateCapital walks the graph assuming every condition fires, applying
-// Miramarket's capital threading (BUY forwards $0 unless the next action is
-// a SELL; HOLD passes capital through).
+// Miramarket's capital threading: a BUY forwards $0 but its position carries
+// on; a BUY below it sells its share of that position to fund itself
+// (autosell), a SELL turns its share into capital for the next stage, and
+// HOLD passes capital through and re-slices the position.
 func EstimateCapital(s *Strategy) []CapitalFlow {
 	nodes := s.NodeMap()
 	var out []CapitalFlow
-	var visitAction func(id string, capital float64, depth int)
-	var visitCond func(id string, capital float64, depth int)
-	visitCond = func(id string, capital float64, depth int) {
+	var visitAction func(id string, capital, pos float64, depth int)
+	var visitCond func(id string, capital, pos float64, depth int)
+	visitCond = func(id string, capital, pos float64, depth int) {
 		g := s.GroupFor(id)
 		if g == nil || depth > 64 {
 			return
@@ -565,21 +569,27 @@ func EstimateCapital(s *Strategy) []CapitalFlow {
 			if g.Mode == "SINGLE" && an.Action.AllocationPct == nil {
 				share = 0
 			}
-			visitAction(aid, capital*share, depth+1)
+			visitAction(aid, capital*share, pos*share, depth+1)
 		}
 	}
-	visitAction = func(id string, capital float64, depth int) {
+	visitAction = func(id string, capital, pos float64, depth int) {
 		n := nodes[id]
 		if n == nil || n.Action == nil || depth > 64 {
 			return
 		}
-		out = append(out, CapitalFlow{NodeID: id, CapitalUSD: capital})
-		fwd := capital
-		if n.Action.ActionType == ActBuy {
-			fwd = 0
+		fwd, carry := capital, pos
+		switch n.Action.ActionType {
+		case ActBuy:
+			if capital <= 0 && pos > 0 { // funded by selling the upstream slice
+				capital = pos
+			}
+			fwd, carry = 0, capital
+		case ActSell, ActToWallet:
+			fwd, carry = capital+pos, 0
 		}
+		out = append(out, CapitalFlow{NodeID: id, CapitalUSD: capital})
 		for _, c := range s.Next(id) {
-			visitCond(c, fwd, depth+1)
+			visitCond(c, fwd, carry, depth+1)
 		}
 	}
 	root := nodes[s.RootNodeID]
@@ -587,9 +597,9 @@ func EstimateCapital(s *Strategy) []CapitalFlow {
 		return nil
 	}
 	if root.Type == "ACTION" {
-		visitAction(root.NodeID, s.PrincipalUSD, 0)
+		visitAction(root.NodeID, s.PrincipalUSD, 0, 0)
 	} else {
-		visitCond(root.NodeID, s.PrincipalUSD, 0)
+		visitCond(root.NodeID, s.PrincipalUSD, 0, 0)
 	}
 	return out
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/Yanuk-K/miradesk/internal/venues/basestocks"
 	"github.com/Yanuk-K/miradesk/internal/venues/hyperliquid"
 	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
+	"github.com/Yanuk-K/miradesk/internal/viz"
 )
 
 func marketTools() []*Tool {
@@ -33,7 +34,7 @@ func marketTools() []*Tool {
 		},
 		{
 			Name: "polymarket_market", Label: "Loading Polymarket market",
-			Description: "Full detail for one Polymarket market (id, slug, condition id, token id or polymarket.com URL): rules/description, outcomes with token ids, prices, order-book spread/depth, 1h/1d/1w change, recent large trades and top holders.",
+			Description: "Full detail for one Polymarket market (id, slug, condition id, token id or polymarket.com URL): rules/description, outcomes with token ids, prices, order-book spread/depth, 1h/1d/1w change, recent large trades, top holders, the taker fee schedule and the resolution state (UMA: proposed outcome, expected settlement, disputes).",
 			Schema:      schema([]string{"market"}, map[string]string{"market": "string|Gamma id, slug, condition id, CLOB token id or URL", "include_flow": "boolean|Include recent trades and top holders (default true)"}),
 			Handler:     pmMarket,
 		},
@@ -51,15 +52,16 @@ func marketTools() []*Tool {
 		},
 		{
 			Name: "hyperliquid_perps", Label: "Scanning Hyperliquid perps",
-			Description: "Hyperliquid perp universe with mark price, 24h change, funding (hourly + APR), open interest and volume. Sort and filter to find crowded trades, funding extremes or movers.",
+			Description: "Hyperliquid perp universe with mark price, 24h change, funding (hourly + APR), open interest, volume, max leverage and taker fee, on the main dex (crypto) and the HIP-3 builder dexes Miramarket trades (xyz, para, mkts, io: stocks, indices, commodities, FX, rates, pre-IPO; coins spelled xyz:NVDA, strategy ids hl:xyz:NVDA, isolated margin only). Sort and filter to find crowded trades, funding extremes or movers.",
 			Schema: schema(nil, map[string]string{"sort_by": "string(volume,open_interest,funding_apr,abs_funding,change_24h,abs_change)|Sort key (default volume)",
-				"coins": "string[]|Only these coins", "limit": "integer|Rows (default 20)"}),
+				"coins": "string[]|Only these coins", "dex": "string|all (default), main, hip3, or a dex name (xyz, para, mkts, io)",
+				"category": "string(all,crypto,stocks,indices,commodities,fx,rates,preipo)|Only this category", "limit": "integer|Rows (default 20)"}),
 			Handler: hlPerps,
 		},
 		{
 			Name: "hyperliquid_chart", Label: "Charting Hyperliquid perp",
 			Description: "OHLCV candles for a Hyperliquid perp with technicals (SMA20/50, RSI14, ATR14, realized vol, drawdown, range). Shows a price chart.",
-			Schema:      schema([]string{"coin"}, map[string]string{"coin": "string|e.g. BTC, ETH, HYPE", "interval": "string(5m,15m,1h,4h,1d)|Bar size (default 1h)", "lookback_days": "number|Days of history (default 7)"}),
+			Schema:      schema([]string{"coin"}, map[string]string{"coin": "string|e.g. BTC, ETH, HYPE, or a HIP-3 perp like xyz:NVDA", "interval": "string(5m,15m,1h,4h,1d)|Bar size (default 1h)", "lookback_days": "number|Days of history (default 7)"}),
 			Handler:     hlChart,
 		},
 		{
@@ -76,9 +78,10 @@ func marketTools() []*Tool {
 		},
 		{
 			Name: "stocks_overview", Label: "Loading tokenized stocks",
-			Description: "Miramarket's tokenized stocks on Base (AAPLc, TSLAc, NVDAc …): on-chain token price, Chainlink oracle price, pool premium (bps), oracle age, plus the underlying equity's last price and daily change.",
-			Schema:      schema(nil, map[string]string{"symbols": "string[]|Subset, e.g. ['TSLA','NVDA'] (default all tradable)"}),
-			Handler:     stocksOverview,
+			Description: "Stocks across Miramarket's venues: the tokenized stocks on Base (AAPLc, TSLAc, NVDAc …: token price, Chainlink oracle, pool premium, oracle age), the HIP-3 perp on the same ticker (xyz:NVDA, trades 24/7) and the listed equity's last price, with the gaps between them and whether the US session is open.",
+			Schema: schema(nil, map[string]string{"symbols": "string[]|Subset, e.g. ['TSLA','NVDA'] (default all tradable tokens)",
+				"universe": "string(miramarket,hip3)|miramarket = the Base tokens (default); hip3 = the busiest HIP-3 stock perps, token or not"}),
+			Handler: stocksOverview,
 		},
 		{
 			Name: "stock_chart", Label: "Charting stock",
@@ -193,6 +196,14 @@ func pmMarket(c *Call, args json.RawMessage) (any, error) {
 		"volume_total": r(m.Volume, 0), "volume_24h": r(m.Volume24h, 0), "liquidity": r(m.Liquidity, 0),
 		"change_1h": r(m.Change1h, 3), "change_1d": r(m.Change1d, 3), "change_1w": r(m.Change1w, 3),
 		"min_order_shares": m.MinOrderSize, "tick_size": m.TickSize,
+	}
+	if m.FeeRate > 0 {
+		out["taker_fee"] = fmt.Sprintf("Polymarket charges shares × %.3g × p(1−p) (%.2f%% of the spend at 0.5, %.2f%% at 0.95), plus Miramarket's 0.1%%", m.FeeRate, m.TakerFee(0.5)*100, m.TakerFee(0.95)*100)
+	} else {
+		out["taker_fee"] = "none on this market (Miramarket's 0.1% still applies)"
+	}
+	if v, err := pm.Review(c.Ctx, m, time.Now()); err == nil {
+		out["resolution"] = v
 	}
 	var outcomes []map[string]any
 	var rows []map[string]any
@@ -379,9 +390,11 @@ func dateTime(s string) string {
 
 func hlPerps(c *Call, args json.RawMessage) (any, error) {
 	a, err := decode[struct {
-		SortBy string   `json:"sort_by"`
-		Coins  []string `json:"coins"`
-		Limit  int      `json:"limit"`
+		SortBy   string   `json:"sort_by"`
+		Coins    []string `json:"coins"`
+		Dex      string   `json:"dex"`
+		Category string   `json:"category"`
+		Limit    int      `json:"limit"`
 	}](args)
 	if err != nil {
 		return nil, err
@@ -393,6 +406,7 @@ func hlPerps(c *Call, args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	perps = hyperliquid.FilterCategory(hyperliquid.FilterDex(perps, a.Dex), a.Category)
 	if len(a.Coins) > 0 {
 		want := map[string]bool{}
 		for _, x := range a.Coins {
@@ -419,11 +433,15 @@ func hlPerps(c *Call, args json.RawMessage) (any, error) {
 	}
 	var rows []map[string]any
 	for _, p := range perps {
-		rows = append(rows, map[string]any{"Coin": p.Coin, "Mark": p.MarkPx, "24h %": p.Change24hPct, "Funding APR %": p.FundingAPR,
-			"OI $M": r(p.OIUSD/1e6, 2), "Vol 24h $M": r(p.Volume24hUSD/1e6, 2), "Max lev": p.MaxLeverage})
+		row := map[string]any{"Coin": p.Coin, "Mark": p.MarkPx, "24h %": p.Change24hPct, "Funding APR %": p.FundingAPR,
+			"OI $M": r(p.OIUSD/1e6, 2), "Vol 24h $M": r(p.Volume24hUSD/1e6, 2), "Max lev": p.MaxLeverage, "Taker bps": p.TakerFeeBps}
+		if p.Dex != "" {
+			row["Dex"], row["Category"] = p.Dex, p.Category
+		}
+		rows = append(rows, row)
 	}
 	_ = c.Out.Table(c.Name("Hyperliquid perps"), "Hyperliquid perp universe snapshot", rows)
-	return map[string]any{"perps": rows, "shown_to_user": "table", "note": "Funding APR = hourly rate × 24 × 365; positive means longs pay shorts."}, nil
+	return map[string]any{"perps": rows, "shown_to_user": "table", "note": "Funding APR = hourly rate × 24 × 365; positive means longs pay shorts. HIP-3 perps (Dex set) are isolated margin; their strategy id is hl:<dex>:<TICKER>."}, nil
 }
 
 func hlChart(c *Call, args json.RawMessage) (any, error) {
@@ -460,8 +478,12 @@ func hlChart(c *Call, args json.RawMessage) (any, error) {
 	sma20, sma50 := quant.SMA(cl, 20), quant.SMA(cl, 50)
 	rsi, atr := quant.RSI(cl, 14), quant.ATR(hi, lo, cl, 14)
 	var rows []map[string]any
-	for _, i := range quant.Downsample(len(cs), 500) {
-		row := map[string]any{"time": ts(cs[i].T), "close": cs[i].Close}
+	first := 0
+	if len(cs) > 500 { // whole candles: keep the most recent 500
+		first = len(cs) - 500
+	}
+	for i := first; i < len(cs); i++ {
+		row := map[string]any{"time": ts(cs[i].T), "open": cs[i].Open, "high": cs[i].High, "low": cs[i].Low, "close": cs[i].Close, "volume": r(cs[i].Volume, 2)}
 		if !math.IsNaN(sma20[i]) {
 			row["sma20"] = r(sma20[i], 6)
 		}
@@ -470,8 +492,13 @@ func hlChart(c *Call, args json.RawMessage) (any, error) {
 		}
 		rows = append(rows, row)
 	}
-	_ = c.Out.Chart(c.Name(fmt.Sprintf("%s-PERP %s (%gd)", coin, a.Interval, a.LookbackDays)), coin+" close with SMA20/SMA50", rows,
-		protocol.ChartParams{ChartType: "line", XKey: "time", YKey: []string{"close", "sma20", "sma50"}})
+	name := c.Name(fmt.Sprintf("%s-PERP %s (%gd)", coin, a.Interval, a.LookbackDays))
+	if res, err := viz.Compile(viz.Spec{Type: "candlestick", Data: rows, Y: []string{"sma20", "sma50"}}, nil); err == nil {
+		_ = c.Out.Artifact(protocol.Artifact{Type: "chart", Name: name, Description: coin + " candles with SMA20/SMA50", Content: rows, Figure: res.Figure,
+			ChartParams: &protocol.ChartParams{ChartType: "candlestick"}})
+	} else {
+		_ = c.Out.Chart(name, coin+" close with SMA20/SMA50", rows, protocol.ChartParams{ChartType: "line", XKey: "time", YKey: []string{"close", "sma20", "sma50"}})
+	}
 	barSec := float64(cs[1].T-cs[0].T) / 1000
 	maxH, minL := hi[0], lo[0]
 	for i := range hi {
@@ -578,45 +605,55 @@ func hlBook(c *Call, args json.RawMessage) (any, error) {
 // ---------- Stocks ----------
 
 func stocksOverview(c *Call, args json.RawMessage) (any, error) {
-	a, err := decode[struct{ Symbols []string }](args)
+	a, err := decode[struct {
+		Symbols  []string
+		Universe string
+	}](args)
 	if err != nil {
 		return nil, err
 	}
-	bs := c.A.d.Markets.BS
-	qs, err := bs.Quotes(c.Ctx)
+	hub := c.A.d.Markets
+	qs, err := hub.BS.Quotes(c.Ctx)
 	if err != nil {
 		return nil, err
 	}
-	want := map[string]bool{}
-	for _, s := range a.Symbols {
-		if t, ok := basestocks.Lookup(s); ok {
-			want[t.Symbol] = true
-		}
-	}
-	type eq struct {
-		price, chg float64
-	}
-	under := map[string]eq{}
+	byUnder := map[string]basestocks.Quote{}
 	for _, q := range qs {
-		if (len(want) == 0 && q.Tradable) || want[q.Symbol] {
-			if meta, _, err := bs.Equity(c.Ctx, q.Underlying, "5d", "1d"); err == nil {
-				under[q.Symbol] = eq{meta.Price, meta.ChangePct}
+		byUnder[strings.ToUpper(q.Underlying)] = q
+	}
+	syms := a.Symbols
+	if len(syms) == 0 && a.Universe != "hip3" {
+		for _, q := range qs {
+			if q.Tradable {
+				syms = append(syms, q.Underlying)
 			}
 		}
 	}
-	var rows []map[string]any
-	for _, q := range qs {
-		if !((len(want) == 0 && q.Tradable) || want[q.Symbol]) {
-			continue
-		}
-		u := under[q.Symbol]
-		rows = append(rows, map[string]any{"Token": q.Symbol, "Name": q.Name, "Token $": r(q.TokenPrice, 2), "Oracle $": r(q.OraclePrice, 2),
-			"Premium bps": q.PoolPremiumBps, "Oracle age h": r(float64(q.OracleAgeSeconds)/3600, 1), "Underlying $": r(u.price, 2), "Underlying 1d %": u.chg,
-			"Tradable": q.Tradable, "Address": q.Address})
+	basis, err := hub.StockBasis(c.Ctx, markets.BasisOptions{Universe: a.Universe, Symbols: syms}, time.Now())
+	if err != nil {
+		return nil, err
 	}
-	_ = c.Out.Table(c.Name("Tokenized stocks on Base"), "Miramarket B20 stock tokens vs oracle and underlying", rows)
+	var rows []map[string]any
+	for _, b := range basis {
+		row := map[string]any{"Stock": b.Symbol, "Session": b.Session, "Last close $": r(b.Equity, 2)}
+		if q, ok := byUnder[b.Symbol]; ok {
+			row["Token"], row["Token $"], row["Oracle $"] = q.Symbol, r(q.TokenPrice, 2), r(q.OraclePrice, 2)
+			row["Premium bps"], row["Oracle age h"], row["Tradable"], row["Address"] = q.PoolPremiumBps, r(float64(q.OracleAgeSeconds)/3600, 1), q.Tradable, q.Address
+		}
+		if b.Perp != "" {
+			row["Perp"], row["Perp $"], row["Perp funding APR %"] = "hl:"+b.Perp, b.PerpMark, b.FundingAPR
+		}
+		if b.PerpVsEquity != nil {
+			row["Perp vs close %"] = *b.PerpVsEquity
+		}
+		if b.TokenVsPerp != nil {
+			row["Token vs perp bps"] = *b.TokenVsPerp
+		}
+		rows = append(rows, row)
+	}
+	_ = c.Out.Table(c.Name("Stocks: token vs perp vs close"), "Miramarket stock tokens on Base, HIP-3 perps and the listed equity", rows)
 	return map[string]any{"stocks": rows, "shown_to_user": "table",
-		"note": "Strategy conditions on stocks use the Chainlink oracle price (MUc/PLTRc: 15-min pool TWAP). Oracles freeze outside US market hours; token pools trade 24/7."}, nil
+		"note": "Strategy conditions on stock tokens use the Chainlink oracle price (MUc/PLTRc: 15-min pool TWAP). Oracles freeze outside US market hours; token pools and HIP-3 perps trade 24/7, so while the session is closed 'Perp vs close %' is the move the perp implies at the open. Perp ids (hl:xyz:NVDA) are isolated-margin Hyperliquid legs."}, nil
 }
 
 func stockChart(c *Call, args json.RawMessage) (any, error) {

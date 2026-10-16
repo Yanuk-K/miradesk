@@ -2,7 +2,8 @@
 // chart (Plotly), markdown, metric, newsfeed, html, plus agent-generated
 // widgets (inline data).
 
-import { getJSON, esc } from "./api.js";
+import { subscribe } from "./stream.js";
+import { getJSON, getJSONMeta, esc } from "./api.js";
 import { marked } from "./vendor/marked-18.0.14.esm.js";
 import DOMPurify from "./vendor/purify-3.4.16.es.mjs";
 
@@ -73,11 +74,16 @@ function pick(obj, path) {
 }
 
 export async function fetchData(def, params, signal) {
+  return (await fetchDataMeta(def, params, signal)).data;
+}
+
+// fetchDataMeta returns {data, asOf, source} (see getJSONMeta).
+export async function fetchDataMeta(def, params, signal) {
   const src = sources[def.source] || sources.mmr;
   const ep = String(def.endpoint || "").replace(/^\//, "");
   const url = `${src.base}/${ep}?${query(def, params)}`;
-  const data = await getJSON(url, { signal });
-  return pick(data, def.data?.dataKey);
+  const { body, asOf, source } = await getJSONMeta(url, { signal });
+  return { data: pick(body, def.data?.dataKey), asOf, source };
 }
 
 const optionsCache = new Map();
@@ -102,16 +108,25 @@ export function render(body, def, data, ctx = {}) {
   body.className = "w-body";
   body.innerHTML = "";
   const type = def.type || "table";
+  // {rows, _live}: rows plus the stream topics that keep them current.
+  let live = null;
+  if (data && typeof data === "object" && !Array.isArray(data) && data._live) {
+    live = data._live;
+    data = data.rows;
+  }
   if (data == null || (Array.isArray(data) && !data.length)) {
     body.innerHTML = `<div class="msg">No data for these parameters.</div>`;
     return;
   }
   switch (type) {
     case "table": case "table_ssrm":
-      renderTable(body, toRows(data), def.data?.table?.columnsDefs, ctx); break;
+      renderTable(body, toRows(data), def.data?.table?.columnsDefs, ctx);
+      if (live) attachLive(body, def, live, toRows(data), ctx);
+      break;
+    case "lwc": renderLWC(body, data, ctx); break;
     case "chart":
       if (Array.isArray(data)) { renderTable(body, data, null, ctx); break; } // rows rather than a figure
-      body.classList.add("chart"); renderPlotly(body, data); break;
+      body.classList.add("chart"); renderPlotly(body, data, ctx); break;
     case "markdown": case "note": {
       const div = document.createElement("div");
       div.className = "md";
@@ -281,12 +296,20 @@ function themeLayout(layout = {}) {
   return out;
 }
 
-export function renderPlotly(el, fig) {
+export function renderPlotly(el, fig, ctx = {}) {
   if (!window.Plotly) { el.innerHTML = `<div class="msg">Charts are still loading…</div>`; return; }
   const plot = document.createElement("div");
   plot.style.cssText = "width:100%;height:100%";
   el.append(plot);
-  window.Plotly.react(plot, fig.data || [], themeLayout(fig.layout), { responsive: true, displaylogo: false, displayModeBar: "hover", modeBarButtonsToRemove: ["lasso2d", "select2d"] });
+  window.Plotly.react(plot, fig.data || [], themeLayout(fig.layout), { responsive: true, displaylogo: false, displayModeBar: "hover", modeBarButtonsToRemove: ctx.select ? ["lasso2d"] : ["lasso2d", "select2d"] });
+  // Tiles that carry a value (customdata) set a linked parameter on click.
+  const param = fig.layout?.meta?.clickParam;
+  if (param && ctx.onGroupBy) {
+    plot.on("plotly_click", ev => { const v = ev?.points?.[0]?.customdata; if (v !== undefined && v !== null && v !== "") ctx.onGroupBy(param, v); });
+    // Clicking a market tile links it; only category tiles zoom.
+    plot.on("plotly_treemapclick", ev => (ev?.points?.[0]?.customdata ? false : undefined));
+  }
+  ctx.onPlot?.(plot);
   const ro = new ResizeObserver(() => { if (plot.isConnected) window.Plotly.Plots.resize(plot); else ro.disconnect(); });
   ro.observe(el);
 }
@@ -310,4 +333,133 @@ export function chartFromRows(rows, p) {
     })),
     layout: { showlegend: (p.yKey || []).length > 1, hovermode: "x unified" },
   };
+}
+
+// ---------- live tables (books, tapes) ----------
+
+const hhmmss = ms => new Date(ms).toISOString().slice(11, 19);
+
+// attachLive keeps a rendered table current from stream topics. mode "book"
+// replaces the rows with each book; "tape" prepends fills.
+function attachLive(body, def, live, rows, ctx) {
+  if (!ctx.track) return;
+  const cols = def.data?.table?.columnsDefs;
+  let current = rows.slice();
+  const redraw = fresh => {
+    if (!body.isConnected) return;
+    body.innerHTML = "";
+    renderTable(body, current, cols, ctx);
+    if (fresh) body.querySelectorAll("tbody tr").forEach((tr, i) => { if (i < fresh) tr.classList.add("fresh"); });
+  };
+  (live.topics || []).forEach((topic, i) => {
+    ctx.track(subscribe(topic, d => {
+      ctx.onTick?.();
+      if (live.mode === "book") {
+        const out = [];
+        for (let k = 0; k < 15; k++) {
+          const b = d.bids?.[k], a = d.asks?.[k], row = {};
+          if (live.level) row.level = k + 1;
+          if (b) { row.bid = b[0]; row.bid_size = Math.round(b[1] * 100) / 100; }
+          if (a) { row.ask = a[0]; row.ask_size = Math.round(a[1] * 100) / 100; }
+          out.push(row);
+        }
+        current = out;
+        redraw(0);
+      } else if (live.mode === "tape") {
+        const label = live.labels?.[i];
+        const add = (Array.isArray(d) ? d : [d]).slice().reverse().map(t => ({
+          time: hhmmss(t.time), side: t.side, ...(label ? { outcome: label } : {}), price: t.price,
+          size: Math.round(t.size * 100) / 100, usd: Math.round(t.price * t.size),
+        }));
+        current = [...add, ...current].slice(0, 120);
+        redraw(add.length);
+      }
+    }));
+  });
+  ctx.onLive?.();
+}
+
+// ---------- lightweight-charts (live candles and lines) ----------
+
+function rgba(hex, a) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || "");
+  if (!m) return hex;
+  const n = parseInt(m[1], 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+}
+
+// renderLWC draws {title, series:[{type: candles|line|area|histogram, name,
+// data, color, format, scale, markers, price_lines}], live:{topic, mode,
+// series, volume, scale}} with TradingView Lightweight Charts.
+export function renderLWC(el, spec, ctx = {}) {
+  const LWC = window.LightweightCharts;
+  if (!LWC) { el.innerHTML = `<div class="msg">Charts are still loading…</div>`; return; }
+  if (!spec || !Array.isArray(spec.series)) { el.innerHTML = `<div class="msg">No chart data.</div>`; return; }
+  el.classList.add("chart");
+  const box = document.createElement("div");
+  box.className = "lwc";
+  box.style.cssText = "position:relative;width:100%;height:100%";
+  el.append(box);
+  const fg = css("--text-dim") || "#9aa4b2", grid = "rgba(120,150,190,0.08)";
+  const up = "#3ddc97", down = "#ff5d6c";
+  const chart = LWC.createChart(box, {
+    autoSize: true,
+    layout: { background: { type: "solid", color: "transparent" }, textColor: fg, fontFamily: "Martian Mono, monospace", fontSize: 10, panes: { separatorColor: grid } },
+    grid: { vertLines: { color: grid }, horzLines: { color: grid } },
+    rightPriceScale: { borderColor: grid },
+    timeScale: { borderColor: grid, timeVisible: true, secondsVisible: false },
+    crosshair: { mode: 0 },
+  });
+  const series = [];
+  let lastTime = 0;
+  for (const s of spec.series) {
+    const color = s.color || palette[series.length % palette.length];
+    let api;
+    if (s.type === "candles") {
+      api = chart.addSeries(LWC.CandlestickSeries, { upColor: up, downColor: down, borderVisible: false, wickUpColor: up, wickDownColor: down, ...(s.format ? { priceFormat: s.format } : {}) }, s.pane || 0);
+    } else if (s.type === "histogram") {
+      api = chart.addSeries(LWC.HistogramSeries, { color: rgba(color, 0.4), priceFormat: { type: "volume" }, priceScaleId: s.scale || "vol", lastValueVisible: false, priceLineVisible: false }, s.pane || 0);
+      api.priceScale().applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+    } else if (s.type === "area") {
+      api = chart.addSeries(LWC.AreaSeries, { lineColor: color, topColor: rgba(color, 0.25), bottomColor: rgba(color, 0), lineWidth: 2, ...(s.format ? { priceFormat: s.format } : {}) }, s.pane || 0);
+    } else {
+      api = chart.addSeries(LWC.LineSeries, { color, lineWidth: s.width || 1.5, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, ...(s.format ? { priceFormat: s.format } : {}) }, s.pane || 0);
+    }
+    const data = s.data || [];
+    api.setData(data);
+    if (data.length) lastTime = Math.max(lastTime, Number(data[data.length - 1].time) || 0);
+    if (s.markers?.length && LWC.createSeriesMarkers) LWC.createSeriesMarkers(api, s.markers);
+    for (const pl of s.price_lines || []) api.createPriceLine({ price: pl.price, color: pl.color || fg, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: pl.title || "" });
+    series.push(api);
+  }
+  chart.timeScale().fitContent();
+  if (spec.title) {
+    const t = document.createElement("div");
+    t.className = "lwc-title";
+    t.textContent = spec.title;
+    box.append(t);
+  }
+  const lv = spec.live;
+  if (lv?.topic && ctx.track) {
+    ctx.track(subscribe(lv.topic, d => {
+      ctx.onTick?.();
+      if (lv.mode === "candle") {
+        const s = series[lv.series || 0];
+        if (!s || d.time < lastTime) return;
+        lastTime = d.time;
+        s.update({ time: d.time, open: d.open, high: d.high, low: d.low, close: d.close });
+        if (lv.volume !== undefined && series[lv.volume]) {
+          series[lv.volume].update({ time: d.time, value: Math.round(d.volume * d.close), color: d.close >= d.open ? "rgba(61,220,151,0.35)" : "rgba(255,93,108,0.35)" });
+        }
+      } else if (lv.mode === "price") {
+        const t = Array.isArray(d) ? d[d.length - 1] : d;
+        if (!t || t.price === undefined) return;
+        const time = Math.max(lastTime, Math.floor((t.time > 1e12 ? t.time / 1000 : t.time) || Date.now() / 1000));
+        lastTime = time;
+        series[lv.series || 0]?.update({ time, value: Math.round(t.price * (lv.scale || 1) * 10) / 10 });
+      }
+    }));
+    ctx.onLive?.();
+  }
+  ctx.track?.(() => chart.remove());
 }

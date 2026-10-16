@@ -10,6 +10,8 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Instrument+Sans:wght@400;500;600&family=Martian+Mono:wght@300;400;500&display=swap">
   <link rel="stylesheet" href="/ui/static/app.css">
   <script src="/ui/static/vendor/plotly-4.1.1.min.js" defer></script>
+  <!-- TradingView Lightweight Charts™ 5.2.1, Apache-2.0 (vendor/lightweight-charts-LICENSE.txt) -->
+  <script src="/ui/static/vendor/lightweight-charts-5.2.1.standalone.production.js" defer></script>
   <script type="module" src="/ui/static/app.js"></script>
 </head>
 <body>
@@ -35,6 +37,7 @@
     <nav class="tabs" id="tabs" role="tablist" aria-label="Dashboard tabs"></nav>
     <div class="top-actions">
       <span class="save-state" id="save-state" aria-live="polite"></span>
+      <button class="btn" id="palette-btn" title="Command palette: SYMBOL FUNCTION, tabs, widgets, ? to ask (Ctrl/⌘ K)"><kbd>⌘K</kbd></button>
       <button class="btn" id="add-widget-btn">＋ Widget</button>
       <button class="btn accent" id="chat-toggle" aria-pressed="true">Agent</button>
     </div>
@@ -61,6 +64,7 @@
       </div>
       <div class="thread" id="thread" aria-live="polite"></div>
       <div class="chips" id="chips"></div>
+      <div class="focus" id="focus" hidden></div>
       <div class="attached" id="attached"></div>
       <form class="composer" id="composer">
         <textarea id="prompt" rows="2" placeholder="Ask about markets, sentiment, or build a strategy…  (Enter to send, Shift+Enter for a new line)"></textarea>
@@ -77,6 +81,15 @@
       <button class="icon-btn" value="close" title="Close">✕</button>
     </form>
     <div class="lib-list" id="lib-list"></div>
+  </dialog>
+
+  <dialog class="palette" id="palette" aria-label="Command palette">
+    <form method="dialog" class="pal-head">
+      <input type="text" id="palette-input" placeholder="HL:BTC GP · PM:fed cut BOOK · TSLA FIN · RUN name REPLAY · STRAT name XRAY · runs · ? question" autocomplete="off" spellcheck="false">
+    </form>
+    <div class="pal-list" id="palette-list" role="listbox"></div>
+    <div class="pal-foot"><span><kbd>↑↓</kbd> move</span><span><kbd>↵</kbd> run</span><span><kbd>Tab</kbd> complete</span><span><kbd>Esc</kbd> close</span>
+      <span class="pal-fns">GP chart · BOOK · TAPE · FUND · HOLD · FLOW · KAL Kalshi · FIN · SEC · XRAY · REPLAY · LEGS</span></div>
   </dialog>
 
   <dialog class="keydlg" id="keydlg">

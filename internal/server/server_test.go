@@ -118,7 +118,7 @@ func setup(t *testing.T, m *mockLLM) *httptest.Server {
 	t.Cleanup(func() { st.Close() })
 	h := httpx.New()
 	cfg := config.Config{AllowedOrigin: []string{"https://desk.example"}, LLMModel: "mock", LLMModels: []string{"mock"}, PublicURL: "http://test"}
-	lc := llm.New(llmSrv.URL, "test-key", "mmr-test", 10*time.Second)
+	lc := llm.New(llmSrv.URL, "test-key", "miradesk-test", 10*time.Second)
 	mk := &markets.Hub{PM: polymarket.New(h), HL: hyperliquid.New(h), BS: basestocks.New(h, "")}
 	rh := research.NewHub(h)
 	ag := agent.New(agent.Deps{LLM: lc, Model: "mock", Markets: mk, Research: rh, Scorer: &research.Scorer{}, Store: st,

@@ -22,10 +22,10 @@ func TestDotEnvAndDataDirResolveAgainstHome(t *testing.T) {
 	if c.DataDir != "store" {
 		t.Fatalf("DataDir = %q, want store", c.DataDir)
 	}
-	if got := under("/srv/mmr", "/abs/data"); got != "/abs/data" {
+	if got := under("/srv/miradesk", "/abs/data"); got != "/abs/data" {
 		t.Fatalf("absolute path rewritten: %q", got)
 	}
-	if got := under("/srv/mmr", "./data"); got != "/srv/mmr/data" {
+	if got := under("/srv/miradesk", "./data"); got != "/srv/miradesk/data" {
 		t.Fatalf("relative path not anchored: %q", got)
 	}
 }

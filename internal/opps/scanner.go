@@ -1,0 +1,373 @@
+package opps
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Yanuk-K/miradesk/internal/flow"
+	"github.com/Yanuk-K/miradesk/internal/links"
+	"github.com/Yanuk-K/miradesk/internal/markets"
+	"github.com/Yanuk-K/miradesk/internal/quant"
+	"github.com/Yanuk-K/miradesk/internal/research"
+	"github.com/Yanuk-K/miradesk/internal/venues/hyperliquid"
+	"github.com/Yanuk-K/miradesk/internal/venues/kalshi"
+	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
+)
+
+// Scanner runs every scanner on a timer and keeps the inbox current: hits
+// are upserted, and new hits a scan no longer finds expire.
+type Scanner struct {
+	Repo    *Repo
+	Markets *markets.Hub
+	// News searches recent news (research.Hub.GoogleNews); optional.
+	News func(ctx context.Context, query string, days int) ([]research.Item, error)
+	// FeeRate is the per-side fee to price with (the account's observed
+	// Polymarket rate); 2% when nil or unknown.
+	FeeRate func(ctx context.Context) float64
+	Every   time.Duration
+	Events  int // Polymarket events to scan (default 200)
+	// Kalshi and Links enable the cross-venue and linked-market scanners
+	// (optional); LinkBudget caps new pair labels per scan (default 30).
+	Kalshi     *kalshi.Client
+	Links      *links.Labeler
+	LinkBudget int
+	Now        func() time.Time
+
+	mu      sync.Mutex
+	running bool
+	last    Summary
+}
+
+type Summary struct {
+	At       string            `json:"at"`
+	Duration string            `json:"duration"`
+	Events   int               `json:"events_scanned"`
+	FeeRate  float64           `json:"fee_rate"`
+	Found    map[string]int    `json:"found"`
+	Expired  int64             `json:"expired"`
+	Errors   map[string]string `json:"errors,omitempty"`
+	Running  bool              `json:"running,omitempty"`
+}
+
+func (s *Scanner) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Scanner) Last() Summary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := s.last
+	l.Running = s.running
+	return l
+}
+
+func (s *Scanner) Run(ctx context.Context) {
+	if s.Every <= 0 {
+		return
+	}
+	t := time.NewTimer(90 * time.Second) // after the server and caches settle
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		c, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		sum, err := s.Scan(c, nil)
+		cancel()
+		slog.Info("opportunity scan", "found", sum.Found, "expired", sum.Expired, "dur", sum.Duration, "err", err)
+		t.Reset(s.Every)
+	}
+}
+
+// Scan runs the given kinds (all when empty) once.
+func (s *Scanner) Scan(ctx context.Context, kinds []string) (Summary, error) {
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return s.Last(), fmt.Errorf("a scan is already running")
+	}
+	s.running = true
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); s.running = false; s.mu.Unlock() }()
+
+	start, now := time.Now(), s.now().UTC()
+	if len(kinds) == 0 {
+		kinds = Kinds
+	}
+	want := func(k string) bool { return slices.Contains(kinds, k) }
+	fee := 0.02
+	if s.FeeRate != nil {
+		if f := s.FeeRate(ctx); f > 0 && f < 0.1 {
+			fee = f
+		}
+	}
+	sum := Summary{At: now.Format("2006-01-02 15:04"), FeeRate: round(fee, 4), Found: map[string]int{}, Errors: map[string]string{}}
+	results := map[string][]Opportunity{}
+	var mu sync.Mutex
+	set := func(kind string, os []Opportunity, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			sum.Errors[kind] = err.Error()
+			return
+		}
+		results[kind] = os
+	}
+
+	var events []polymarket.Event
+	if want(KindSumToOne) || want(KindLadder) || want(KindLongshot) || want(KindCrypto) || want(KindNewsLag) || want(KindCross) || want(KindLogical) {
+		n := s.Events
+		if n <= 0 {
+			n = 200
+		}
+		var err error
+		if events, err = s.Markets.PM.Events(ctx, n); err != nil {
+			for _, k := range []string{KindSumToOne, KindLadder, KindLongshot, KindCrypto, KindNewsLag, KindCross, KindLogical} {
+				if want(k) {
+					sum.Errors[k] = "polymarket events: " + err.Error()
+				}
+			}
+		}
+		sum.Events = len(events)
+	}
+	var wg sync.WaitGroup
+	if len(events) > 0 {
+		if want(KindSumToOne) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				set(KindSumToOne, s.verifyArbs(ctx, SumToOne(events, fee, now), fee, now), nil)
+			}()
+		}
+		if want(KindLadder) {
+			wg.Add(1)
+			go func() { defer wg.Done(); set(KindLadder, s.verifyArbs(ctx, Ladders(events, fee, now), fee, now), nil) }()
+		}
+		if want(KindLongshot) {
+			set(KindLongshot, Longshots(events, fee, now), nil)
+		}
+		if want(KindCrypto) {
+			wg.Add(1)
+			go func() { defer wg.Done(); os, err := s.crypto(ctx, events, fee, now); set(KindCrypto, os, err) }()
+		}
+		if want(KindCross) && s.Kalshi != nil && s.Links != nil {
+			wg.Add(1)
+			go func() { defer wg.Done(); os, err := s.crossVenue(ctx, events, fee, now); set(KindCross, os, err) }()
+		}
+		if want(KindLogical) && s.Links != nil {
+			wg.Add(1)
+			go func() { defer wg.Done(); os, err := s.logical(ctx, events, fee, now); set(KindLogical, os, err) }()
+		}
+		if want(KindNewsLag) && s.News != nil {
+			wg.Add(1)
+			go func() { defer wg.Done(); set(KindNewsLag, s.newsLag(ctx, events, now), nil) }()
+		}
+	}
+	if want(KindFlow) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ws, err := flow.Whales(ctx, s.Markets.PM, flow.Options{MinUSD: 5000, Hours: 3, Limit: 60}, now)
+			set(KindFlow, Flow(ws, now), err)
+		}()
+	}
+	if want(KindFunding) {
+		wg.Add(1)
+		go func() { defer wg.Done(); os, err := s.funding(ctx, now); set(KindFunding, os, err) }()
+	}
+	if want(KindCarry) {
+		wg.Add(1)
+		go func() { defer wg.Done(); os, err := s.carry(ctx, now); set(KindCarry, os, err) }()
+	}
+	wg.Wait()
+
+	for kind, os := range results {
+		var keep []string
+		for i := range os {
+			if err := s.Repo.Save(ctx, &os[i]); err != nil {
+				sum.Errors[kind] = err.Error()
+				continue
+			}
+			keep = append(keep, os[i].ID)
+		}
+		sum.Found[kind] = len(keep)
+		if n, err := s.Repo.Store.ExpireOpportunities(ctx, kind, keep); err == nil {
+			sum.Expired += n
+		}
+	}
+	if len(sum.Errors) == 0 {
+		sum.Errors = nil
+	}
+	sum.Duration = time.Since(start).Round(time.Second).String()
+	s.mu.Lock()
+	s.last = sum
+	s.mu.Unlock()
+	return sum, nil
+}
+
+// verifyArbs re-prices each basket from the live order books (Gamma's best
+// prices can lag) and records how many baskets the top of book can fill.
+func (s *Scanner) verifyArbs(ctx context.Context, os []Opportunity, fee float64, now time.Time) []Opportunity {
+	var out []Opportunity
+	for _, o := range os {
+		if len(o.Legs) > 40 || ctx.Err() != nil {
+			continue
+		}
+		legs := make([]Leg, len(o.Legs))
+		copy(legs, o.Legs)
+		ok := true
+		maxSets := -1.0
+		for i := range legs {
+			if legs[i].TokenID == "" {
+				ok = false
+				break
+			}
+			b, err := s.Markets.PM.Book(ctx, legs[i].TokenID)
+			if err != nil || len(b.Asks) == 0 {
+				ok = false
+				break
+			}
+			legs[i].Price, legs[i].Shares = b.Asks[0].Price, b.Asks[0].Size
+			if maxSets < 0 || b.Asks[0].Size < maxSets {
+				maxSets = b.Asks[0].Size
+			}
+		}
+		if !ok {
+			continue
+		}
+		payout, _ := o.Details["payout_per_set"].(float64)
+		e := &polymarket.Event{ID: o.EventID, Title: o.EventTitle, URL: o.URL, Liquidity: o.Liquidity}
+		v := ArbFromLegs(o.Kind, e, legs, payout, fee, now, o.Why, o.Action)
+		if v == nil {
+			continue // the books don't confirm it
+		}
+		v.ID, v.Title, v.DaysLeft = o.ID, o.Title, o.DaysLeft
+		for k, val := range o.Details {
+			if _, set := v.Details[k]; !set {
+				v.Details[k] = val
+			}
+		}
+		v.MaxSets = round(maxSets, 2)
+		cost, _ := v.Details["cost_per_set_after_fees"].(float64)
+		fillable := maxSets * cost
+		v.Details["fillable_usd_at_top_of_book"] = round(fillable, 2)
+		v.Score = round(clamp(1000*v.Edge/cost*sizeW(fillable), 0, 100), 1)
+		if maxSets < v.Details["min_sets"].(float64) {
+			v.Note = fmt.Sprintf("Top of book fills only %.0f sets; the per-leg minimums need %.0f, so deeper levels (worse prices) are required.", maxSets, v.Details["min_sets"])
+			v.Score = round(v.Score/3, 1)
+		}
+		out = append(out, *v)
+	}
+	return out
+}
+
+func (s *Scanner) crypto(ctx context.Context, events []polymarket.Event, fee float64, now time.Time) ([]Opportunity, error) {
+	cev := CryptoEvents(events)
+	if len(cev) == 0 {
+		return nil, nil
+	}
+	perps, err := s.Markets.HL.Perps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	spot, vol := map[string]float64{}, map[string]float64{}
+	coins := map[string]bool{}
+	for _, e := range cev {
+		coins[CoinOf(e.Title)] = true
+	}
+	for _, p := range perps {
+		if coins[p.Coin] {
+			spot[p.Coin] = p.MarkPx
+		}
+	}
+	for coin := range spot {
+		cs, err := s.Markets.HL.Candles(ctx, coin, "1h", now.Add(-30*24*time.Hour), now)
+		if err != nil || len(cs) < 48 {
+			continue
+		}
+		closes := make([]float64, len(cs))
+		for i, c := range cs {
+			closes[i] = c.Close
+		}
+		vol[coin] = quant.AnnualizedVol(closes, 3600)
+	}
+	return Crypto(cev, spot, vol, fee, now), nil
+}
+
+func (s *Scanner) funding(ctx context.Context, now time.Time) ([]Opportunity, error) {
+	perps, err := s.Markets.HL.Perps(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cands := FundingCandidates(perps, 30)
+	hist := map[string][]hyperliquid.Funding{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for _, p := range cands {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			h, err := s.Markets.HL.FundingHistory(ctx, p.Coin, now.Add(-30*24*time.Hour))
+			if err == nil {
+				mu.Lock()
+				hist[p.Coin] = h
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return Funding(cands, hist, now), nil
+}
+
+func (s *Scanner) newsLag(ctx context.Context, events []polymarket.Event, now time.Time) []Opportunity {
+	ms := NewsCandidates(events, now, 12)
+	news := map[string][]research.Item{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 3)
+	for _, m := range ms {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			items, err := s.News(ctx, NewsQuery(m.Question), 1)
+			if err == nil {
+				mu.Lock()
+				news[m.ID] = items
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return NewsLag(ms, news, now)
+}
+
+// KindsArg parses a comma-separated kind list ("" = all).
+func KindsArg(s string) ([]string, error) {
+	var out []string
+	for _, k := range strings.Split(s, ",") {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if !slices.Contains(Kinds, k) {
+			return nil, fmt.Errorf("unknown kind %q (use %s)", k, strings.Join(Kinds, ", "))
+		}
+		out = append(out, k)
+	}
+	return out, nil
+}

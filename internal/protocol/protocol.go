@@ -1,4 +1,4 @@
-// Package protocol is the agent wire protocol between mmr and MiraDesk:
+// Package protocol is the agent wire protocol between the server and the MiraDesk UI:
 // POST /v1/query with the chat history and dashboard context, answered by a
 // stream of server-sent events (text chunks, reasoning steps, artifacts,
 // citations, follow-up suggestions). When the agent needs the client (to read
@@ -25,6 +25,40 @@ type QueryRequest struct {
 	Model     string            `json:"model,omitempty"` // one of the models listed at /v1/agent
 	Deep      bool              `json:"deep,omitempty"`  // deep research mode
 	Timezone  string            `json:"timezone,omitempty"`
+	// Focus is the part of a chat chart the user zoomed into or selected.
+	Focus *ChartFocus `json:"focus,omitempty"`
+}
+
+type ChartFocus struct {
+	Chart  string           `json:"chart"`
+	X      []any            `json:"x_range,omitempty"`
+	Y      []any            `json:"y_range,omitempty"`
+	Points []map[string]any `json:"points,omitempty"`
+}
+
+// Context renders the focus for the model.
+func (f *ChartFocus) Context() string {
+	if f == nil || f.Chart == "" {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "<chart_focus>\nThe user is looking at part of the chart %q:", f.Chart)
+	if len(f.X) == 2 {
+		fmt.Fprintf(&b, " x from %v to %v;", f.X[0], f.X[1])
+	}
+	if len(f.Y) == 2 {
+		fmt.Fprintf(&b, " y from %v to %v;", f.Y[0], f.Y[1])
+	}
+	if len(f.Points) > 0 {
+		pts := f.Points
+		if len(pts) > 30 {
+			pts = pts[:30]
+		}
+		js, _ := json.Marshal(pts)
+		fmt.Fprintf(&b, " %d selected point(s): %s", len(f.Points), js)
+	}
+	b.WriteString("\nAnswer about that range when the question refers to it (\"here\", \"this drop\").\n</chart_focus>")
+	return b.String()
 }
 
 // RawMessage is either a human/ai chat message or a tool (function-call
@@ -134,6 +168,9 @@ type Artifact struct {
 	UUID        string       `json:"uuid"`
 	Content     any          `json:"content,omitempty"` // string or []map[string]any
 	ChartParams *ChartParams `json:"chart_params,omitempty"`
+	// Figure is a ready Plotly figure ({data, layout}) for type "chart";
+	// when set it wins over ChartParams, and Content keeps the source rows.
+	Figure any `json:"figure,omitempty"`
 	// type "app": a dashboard template (apps.json shape) the user can open.
 	App any `json:"app,omitempty"`
 }

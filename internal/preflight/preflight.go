@@ -1,0 +1,954 @@
+// Package preflight X-rays a strategy draft against live markets before it
+// is posted: it walks each BUY's order book for the capital that BUY would
+// receive (average and worst fill, slippage, unfilled size), checks spreads
+// and exit depth, order minimums, market state and timing, triggers that are
+// already true, missing exits or stops, leverage and liquidation distance,
+// funding, and what fees and slippage cost relative to the principal.
+//
+// Live data shows small principals lose most of their PnL to fees and
+// minimums; this catches that (and the other footguns) before posting.
+package preflight
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Yanuk-K/miradesk/internal/backtest"
+	"github.com/Yanuk-K/miradesk/internal/markets"
+	"github.com/Yanuk-K/miradesk/internal/strategy"
+	"github.com/Yanuk-K/miradesk/internal/venues/basestocks"
+	"github.com/Yanuk-K/miradesk/internal/venues/hyperliquid"
+	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
+)
+
+const (
+	OK   = "ok"
+	Info = "info"
+	Warn = "warn"
+	Fail = "fail"
+)
+
+type Check struct {
+	Level  string `json:"level"` // fail | warn | info | ok
+	Code   string `json:"code"`
+	Node   string `json:"node,omitempty"`
+	Title  string `json:"title"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// Leg is one BUY action priced against the live book.
+type Leg struct {
+	Node        string  `json:"node"`
+	Venue       string  `json:"venue"`
+	Label       string  `json:"label"`
+	Side        string  `json:"side"` // outcome (Yes/No/…) or LONG/SHORT
+	CapitalUSD  float64 `json:"capital_usd"`
+	NotionalUSD float64 `json:"notional_usd"` // capital × leverage
+	Mid         float64 `json:"mid"`
+	SpreadBps   float64 `json:"spread_bps"`
+	AvgFill     float64 `json:"avg_fill,omitempty"`
+	WorstFill   float64 `json:"worst_fill,omitempty"`
+	SlippageBps float64 `json:"slippage_bps"`
+	UnfilledUSD float64 `json:"unfilled_usd,omitempty"`
+	ExitSlipBps float64 `json:"exit_slippage_bps,omitempty"` // selling the position into today's bids
+	Shares      float64 `json:"shares,omitempty"`
+	FeeUSD      float64 `json:"est_round_trip_fees_usd"`
+	Leverage    float64 `json:"leverage,omitempty"`
+	LiqDistPct  float64 `json:"liquidation_distance_pct,omitempty"`
+	FundingAPR  float64 `json:"funding_apr_pct,omitempty"`
+	EndDate     string  `json:"end_date,omitempty"`
+	Exits       string  `json:"exits"` // e.g. "take-profit, stop", "none (held to resolution)"
+}
+
+type Report struct {
+	Name         string   `json:"name"`
+	PrincipalUSD float64  `json:"principal_usd"`
+	Verdict      string   `json:"verdict"` // ok | warn | fail
+	Summary      string   `json:"summary"`
+	CostUSD      float64  `json:"est_cost_usd"` // round-trip fees + entry/exit slippage
+	CostPct      float64  `json:"est_cost_pct_of_principal"`
+	Legs         []Leg    `json:"legs"`
+	Checks       []Check  `json:"checks"`
+	FeeRates     []string `json:"fee_rates"`
+	At           string   `json:"at"`
+}
+
+// FeeFunc returns the observed fee per side for a venue ("polymarket",
+// "hyperliquid", "base_stocks") and how many legs it is based on.
+type FeeFunc func(ctx context.Context, venue string) (rate float64, n int)
+
+type Inputs struct {
+	Markets *markets.Hub
+	Fees    FeeFunc // optional
+	Now     time.Time
+}
+
+// prices gathered once per report.
+type live struct {
+	pmMarkets map[string]*polymarket.Market // by gamma id
+	pmBooks   map[string]*polymarket.Book   // by token
+	pmReview  map[string]*polymarket.Review // by gamma id, markets under UMA review
+	hlPerps   map[string]hyperliquid.Perp   // by lower-case coin
+	hlBooks   map[string]*hyperliquid.Book
+	hlAtCap   map[string]bool             // lower-case coins at their open-interest cap
+	stocks    map[string]basestocks.Quote // by lower-case address
+	errs      []string
+}
+
+func venueKey(v string) string {
+	switch v {
+	case strategy.VenueHyperliquid:
+		return "hyperliquid"
+	case strategy.VenueBaseStocks:
+		return "base_stocks"
+	}
+	return "polymarket"
+}
+
+func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[string]string, in Inputs) *Report {
+	now := in.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	rep := &Report{Name: name, PrincipalUSD: s.PrincipalUSD, Legs: []Leg{}, Checks: []Check{}, At: now.UTC().Format("2006-01-02 15:04 UTC")}
+	add := func(level, code, node, title, detail string) {
+		rep.Checks = append(rep.Checks, Check{Level: level, Code: code, Node: node, Title: title, Detail: detail})
+	}
+	nodes := s.NodeMap()
+	lv := gather(ctx, s, in.Markets)
+	for _, e := range lv.errs {
+		add(Info, "data", "", "Some live data was unavailable", e)
+	}
+
+	// Fee per side by venue: observed on the account's live fills when
+	// available, else the backtest defaults.
+	def := backtest.DefaultParams()
+	feeRate := map[string]float64{}
+	for _, v := range []string{strategy.VenuePolymarket, strategy.VenueHyperliquid, strategy.VenueBaseStocks} {
+		r := def.FeeBps[v] / 1e4
+		src := "default"
+		if in.Fees != nil {
+			if obs, n := in.Fees(ctx, venueKey(v)); n > 0 {
+				r, src = obs, fmt.Sprintf("observed on %d live legs", n)
+			}
+		}
+		feeRate[v] = r
+		rep.FeeRates = append(rep.FeeRates, fmt.Sprintf("%s %.2f%% per side (%s)", venueKey(v), r*100, src))
+	}
+
+	label := func(venue, market string) string {
+		if l := labels[venue+"|"+market]; l != "" {
+			return l
+		}
+		return market
+	}
+
+	// Current price of a watched token, in the condition's units.
+	current := func(w strategy.Watch) (float64, bool) {
+		switch w.Venue {
+		case strategy.VenuePolymarket:
+			if b := lv.pmBooks[w.TokenID]; b != nil && b.Mid > 0 {
+				return b.Mid, true
+			}
+			if m := lv.pmMarkets[w.MarketID]; m != nil {
+				for i, t := range m.TokenIDs {
+					if t == w.TokenID && i < len(m.Prices) {
+						return m.Prices[i], true
+					}
+				}
+			}
+		case strategy.VenueHyperliquid:
+			if p, ok := lv.hlPerps[perpKey(w.TokenID)]; ok {
+				return p.MarkPx, true
+			}
+		case strategy.VenueBaseStocks:
+			if q, ok := lv.stocks[strings.ToLower(w.TokenID)]; ok {
+				if strings.Contains(strings.ToLower(q.PriceSource), "oracle") && q.OraclePrice > 0 {
+					return q.OraclePrice, true
+				}
+				return q.TokenPrice, true
+			}
+		}
+		return 0, false
+	}
+
+	// Conditions armed as soon as the strategy starts.
+	armedAtStart := map[string]bool{}
+	if root := nodes[s.RootNodeID]; root != nil {
+		if root.Type == "CONDITION" {
+			armedAtStart[root.NodeID] = true
+		} else {
+			for _, c := range s.Next(root.NodeID) {
+				armedAtStart[c] = true
+			}
+		}
+	}
+
+	// Market end per Polymarket market id.
+	endOf := func(marketID string) (time.Time, bool) {
+		m := lv.pmMarkets[marketID]
+		if m == nil || m.EndDate == "" {
+			return time.Time{}, false
+		}
+		for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05Z", "2006-01-02"} {
+			if t, err := time.Parse(layout, m.EndDate); err == nil {
+				return t, true
+			}
+		}
+		return time.Time{}, false
+	}
+
+	// ---- conditions: already true, timing ----
+	for _, n := range s.Nodes {
+		c := n.Condition
+		if n.Type != "CONDITION" || c == nil {
+			continue
+		}
+		conds := append([]strategy.Condition{*c}, c.Conjuncts...)
+		for _, cc := range conds {
+			switch cc.Signal {
+			case strategy.SigProbability, strategy.SigPriceUSD:
+				cur, ok := current(cc.Watch)
+				if !ok {
+					continue
+				}
+				above := cc.Trigger == "CROSS_ABOVE"
+				if (above && cur > cc.Threshold) || (!above && cur < cc.Threshold) {
+					op := "above"
+					if !above {
+						op = "below"
+					}
+					what := fmt.Sprintf("%s is %s now (%.4g vs threshold %.4g).", label(cc.Watch.Venue, cc.Watch.MarketID), op, cur, cc.Threshold)
+					if armedAtStart[n.NodeID] {
+						add(Warn, "already_true", n.NodeID, "Trigger is already true: it fires the moment the strategy starts", what+" CROSS_* conditions fire immediately when they arm already true.")
+					} else {
+						add(Info, "already_true_later", n.NodeID, "Trigger would already be true if it armed now", what)
+					}
+				}
+			case strategy.SigTime:
+				if cc.Timing == nil {
+					continue
+				}
+				switch cc.Timing.Mode {
+				case "ABSOLUTE_TIME":
+					at, err := time.Parse(time.RFC3339, cc.Timing.AbsoluteTimeISO)
+					if err != nil {
+						continue
+					}
+					if at.Before(now) {
+						add(Warn, "time_past", n.NodeID, "Time condition is in the past", fmt.Sprintf("%s has passed; it fires as soon as it arms.", at.UTC().Format("2006-01-02 15:04 UTC")))
+					}
+				case "BEFORE_CLOSE":
+					if end, ok := endOf(cc.Watch.MarketID); ok {
+						fire := end.Add(-time.Duration(cc.Timing.SecondsBeforeClose) * time.Second)
+						if fire.Before(now) {
+							add(Warn, "time_past", n.NodeID, "Already inside the before-close window", fmt.Sprintf("The market ends %s; %s before that has already passed, so it fires as soon as it arms.",
+								end.UTC().Format("2006-01-02 15:04"), time.Duration(cc.Timing.SecondsBeforeClose)*time.Second))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Conditions watching a market under resolution review: its end-date
+	// clock and price no longer behave like an open market's.
+	warned := map[string]bool{}
+	for _, n := range s.Nodes {
+		c := n.Condition
+		if n.Type != "CONDITION" || c == nil {
+			continue
+		}
+		for _, cc := range append([]strategy.Condition{*c}, c.Conjuncts...) {
+			v := lv.pmReview[cc.Watch.MarketID]
+			if cc.Watch.Venue != strategy.VenuePolymarket || v == nil || warned[n.NodeID+cc.Watch.MarketID] {
+				continue
+			}
+			warned[n.NodeID+cc.Watch.MarketID] = true
+			what := "watches a market under resolution review"
+			if cc.Signal == strategy.SigResolution || (cc.Timing != nil && cc.Timing.Mode == "BEFORE_CLOSE") {
+				what = "times itself off a market that is already being resolved"
+			}
+			add(Warn, "uma_watch", n.NodeID, "Trigger "+what, label(cc.Watch.Venue, cc.Watch.MarketID)+": "+v.Summary)
+		}
+	}
+
+	// ---- BUY legs ----
+	capital := map[string]float64{}
+	for _, f := range strategy.EstimateCapital(s) {
+		capital[f.NodeID] += f.CapitalUSD
+	}
+	byMarket := map[string]float64{}
+	entryCapital := 0.0
+	for _, n := range s.Nodes {
+		a := n.Action
+		if n.Type != "ACTION" || a == nil || a.ActionType != strategy.ActBuy || a.Target.Market == nil {
+			continue
+		}
+		m := a.Target.Market
+		leg := Leg{Node: n.NodeID, Venue: venueKey(a.Target.Venue), Label: label(a.Target.Venue, m.MarketID), Side: m.OutcomeToken,
+			CapitalUSD: round(capital[n.NodeID], 2)}
+		lev := 1.0
+		if a.Target.Venue == strategy.VenueHyperliquid {
+			lev = float64(max(a.Target.Leverage, 1))
+			leg.Leverage = lev
+		}
+		leg.NotionalUSD = round(leg.CapitalUSD*lev, 2)
+		byMarket[leg.Label] += leg.CapitalUSD
+		entryCapital += leg.CapitalUSD
+		fee := feeRate[a.Target.Venue]
+		short := strings.EqualFold(m.OutcomeToken, "SHORT")
+
+		switch a.Target.Venue {
+		case strategy.VenuePolymarket:
+			pm := lv.pmMarkets[m.MarketID]
+			if pm != nil {
+				leg.EndDate = pm.EndDate
+				switch {
+				case pm.Closed:
+					add(Fail, "market_closed", n.NodeID, "Market is closed", leg.Label+" no longer trades; the BUY would fail.")
+				case !pm.Active:
+					add(Warn, "market_inactive", n.NodeID, "Market is not active", leg.Label)
+				}
+				umaLegChecks(add, n.NodeID, leg.Label, pm, lv.pmReview[m.MarketID], m.TokenID)
+				if end, ok := endOf(m.MarketID); ok {
+					switch left := end.Sub(now); {
+					case left < 0:
+						add(Warn, "past_end", n.NodeID, "Market end date has passed", fmt.Sprintf("%s was due to end %s; it may resolve any moment.", leg.Label, end.UTC().Format("2006-01-02")))
+					case left < 24*time.Hour:
+						add(Info, "ends_soon", n.NodeID, "Market ends within a day", fmt.Sprintf("%s ends in %s.", leg.Label, left.Round(time.Minute)))
+					}
+				}
+			}
+			b := lv.pmBooks[m.TokenID]
+			if b == nil || len(b.Asks) == 0 {
+				add(Warn, "no_book", n.NodeID, "No asks in the order book", leg.Label+": nothing to buy from right now.")
+				break
+			}
+			leg.Mid = b.Mid
+			if b.Mid > 0 {
+				leg.SpreadBps = round(b.Spread/b.Mid*1e4, 0)
+				if b.Spread >= 0.03 {
+					add(Warn, "spread", n.NodeID, fmt.Sprintf("Wide spread: %.1f pts", b.Spread*100), fmt.Sprintf("%s bid %.3f / ask %.3f. Crossing it costs %.1f%% on entry and again on exit.",
+						leg.Label, b.BestBid, b.BestAsk, b.Spread/b.Mid*50))
+				}
+			}
+			spend := leg.CapitalUSD * (1 - fee)
+			w := walkUSD(levels(b.Asks), spend)
+			fillChecks(add, &leg, w, b.Mid, n.NodeID)
+			if w.Avg > 0 {
+				leg.Shares = round(w.Qty, 4)
+				// Exit: selling these shares into today's bids.
+				x := walkQty(levels(b.Bids), w.Qty)
+				if b.Mid > 0 && x.Qty > 0 {
+					leg.ExitSlipBps = round((b.Mid-x.Avg)/b.Mid*1e4, 0)
+				}
+				if x.Unfilled > 0 {
+					add(Warn, "exit_depth", n.NodeID, "Thin exit liquidity", fmt.Sprintf("Today's bids absorb only %.1f of the %.1f shares; an early exit would have to wait or walk the price down.", x.Qty, w.Qty))
+				}
+			}
+			px := w.Avg
+			if px == 0 {
+				px = m.CurrentPrice
+			}
+			switch {
+			case leg.CapitalUSD < 1:
+				add(Fail, "minimum", n.NodeID, "Below Polymarket's $1 minimum", fmt.Sprintf("This BUY gets ~$%.2f; the runtime skips buys under $1.", leg.CapitalUSD))
+			case px > 0 && spend/px < 5:
+				add(Fail, "minimum", n.NodeID, "Below Polymarket's 5-share minimum", fmt.Sprintf("~$%.2f at %.3f buys %.1f shares; the minimum is 5.", leg.CapitalUSD, px, spend/px))
+			}
+		case strategy.VenueHyperliquid:
+			coin := strings.TrimPrefix(m.TokenID, "hl:")
+			p, ok := lv.hlPerps[perpKey(coin)]
+			if !ok {
+				add(Fail, "unknown_perp", n.NodeID, "Perp not found", coin+" is not listed on Hyperliquid's main dex or on a USDC-margined HIP-3 dex.")
+				break
+			}
+			coin = p.Coin
+			fee *= p.FeeScale()
+			leg.FundingAPR = round(p.FundingAPR, 1)
+			hip3Checks(add, n.NodeID, p, lv.hlAtCap[strings.ToLower(p.Coin)], now)
+			if p.MaxLeverage > 0 && lev > float64(p.MaxLeverage) {
+				add(Fail, "leverage", n.NodeID, "Leverage above the coin's maximum", fmt.Sprintf("%s allows %dx; this asks for %.0fx.", coin, p.MaxLeverage, lev))
+			}
+			// Distance to liquidation at entry: equity hits maintenance margin
+			// (half the initial margin at max leverage) after a 1/lev − mmr move.
+			mmr := 0.5 / float64(max(p.MaxLeverage, 1))
+			leg.LiqDistPct = round((1/lev-mmr)*100, 1)
+			switch {
+			case leg.LiqDistPct < 5:
+				add(Warn, "liquidation", n.NodeID, fmt.Sprintf("Liquidation only %.1f%% away", leg.LiqDistPct), fmt.Sprintf("At %.0fx a %.1f%% adverse move liquidates the position. %s moves that much in a day often.", lev, leg.LiqDistPct, coin))
+			case leg.LiqDistPct < 12:
+				add(Info, "liquidation", n.NodeID, fmt.Sprintf("Liquidation %.1f%% away", leg.LiqDistPct), fmt.Sprintf("At %.0fx.", lev))
+			}
+			adverse := p.FundingAPR
+			if short {
+				adverse = -adverse
+			}
+			if adverse > 20 {
+				add(Warn, "funding", n.NodeID, fmt.Sprintf("Paying %.0f%% APR funding", adverse), fmt.Sprintf("At today's rate this side pays ~$%.3f per day on $%.0f notional.", leg.NotionalUSD*adverse/100/365, leg.NotionalUSD))
+			}
+			b := lv.hlBooks[strings.ToLower(coin)]
+			if b == nil {
+				minimumCheck(add, n.NodeID, p, p.MidPx, leg.CapitalUSD, lev)
+				break
+			}
+			leg.Mid, leg.SpreadBps = b.Mid, round(b.SpreadBps, 1)
+			if b.SpreadBps > 10 {
+				add(Warn, "spread", n.NodeID, fmt.Sprintf("Wide spread: %.0f bps", b.SpreadBps), coin+" is thinly quoted right now.")
+			}
+			side := hlLevels(b.Asks)
+			if short {
+				side = hlLevels(b.Bids)
+			}
+			w := walkUSD(side, leg.NotionalUSD)
+			fillChecks(add, &leg, w, b.Mid, n.NodeID)
+			if short && b.Mid > 0 && w.Avg > 0 {
+				leg.SlippageBps = round((b.Mid-w.Avg)/b.Mid*1e4, 1)
+			}
+			minimumCheck(add, n.NodeID, p, b.Mid, leg.CapitalUSD, lev)
+		case strategy.VenueBaseStocks:
+			q, ok := lv.stocks[strings.ToLower(m.TokenID)]
+			if !ok {
+				add(Warn, "unknown_stock", n.NodeID, "No live quote for this stock token", leg.Label)
+				break
+			}
+			leg.Mid = q.TokenPrice
+			if !q.Tradable {
+				add(Fail, "not_tradable", n.NodeID, "Stock token not tradable right now", leg.Label)
+			}
+			if math.Abs(q.PoolPremiumBps) > 100 {
+				add(Warn, "premium", n.NodeID, fmt.Sprintf("Pool trades %+.0f bps vs the oracle", q.PoolPremiumBps), "The on-chain pool is away from the underlying; entry and exit pay that gap.")
+			}
+			leg.SlippageBps = def.SlippageBps[strategy.VenueBaseStocks]
+		}
+		leg.FeeUSD = round(leg.NotionalUSD*fee*2, 4)
+		leg.Exits = describeExits(s, nodes, n.NodeID, m.TokenID, a.Target.Venue, short)
+		exitChecks(add, &leg, n.NodeID, a.Target.Venue)
+		rep.Legs = append(rep.Legs, leg)
+		slip := leg.NotionalUSD * (math.Max(leg.SlippageBps, 0) + math.Max(leg.ExitSlipBps, 0)) / 1e4
+		rep.CostUSD += leg.FeeUSD + slip
+	}
+
+	// ---- portfolio-level ----
+	if len(rep.Legs) == 0 {
+		add(Warn, "no_buys", "", "No BUY actions", "This strategy never opens a position.")
+	}
+	if s.PrincipalUSD > 0 {
+		rep.CostPct = round(rep.CostUSD/s.PrincipalUSD*100, 2)
+		detail := fmt.Sprintf("Round-trip fees plus crossing the spread and walking today's books cost ~$%.2f, %.1f%% of the $%.2f principal, before any price move.", rep.CostUSD, rep.CostPct, s.PrincipalUSD)
+		switch {
+		case rep.CostPct > 10:
+			add(Fail, "cost", "", fmt.Sprintf("Costs eat %.0f%% of principal", rep.CostPct), detail+" The trade has to move a lot just to break even; use fewer, larger orders or a bigger principal.")
+		case rep.CostPct > 3:
+			add(Warn, "cost", "", fmt.Sprintf("Costs are %.1f%% of principal", rep.CostPct), detail)
+		default:
+			add(OK, "cost", "", fmt.Sprintf("Costs ~%.1f%% of principal", rep.CostPct), detail)
+		}
+	}
+	if len(byMarket) > 1 && entryCapital > 0 {
+		var top string
+		var topUSD float64
+		for k, v := range byMarket {
+			if v > topUSD {
+				top, topUSD = k, v
+			}
+		}
+		if share := topUSD / entryCapital; share > 0.6 {
+			add(Info, "concentration", "", fmt.Sprintf("%.0f%% of the capital goes to one market", share*100), top)
+		}
+	}
+	rep.CostUSD = round(rep.CostUSD, 4)
+
+	order := map[string]int{Fail: 0, Warn: 1, Info: 2, OK: 3}
+	sort.SliceStable(rep.Checks, func(i, j int) bool { return order[rep.Checks[i].Level] < order[rep.Checks[j].Level] })
+	fails, warns := 0, 0
+	for _, c := range rep.Checks {
+		switch c.Level {
+		case Fail:
+			fails++
+		case Warn:
+			warns++
+		}
+	}
+	switch {
+	case fails > 0:
+		rep.Verdict = Fail
+		rep.Summary = fmt.Sprintf("%d blocking issue(s) and %d warning(s): fix before posting.", fails, warns)
+	case warns > 0:
+		rep.Verdict = Warn
+		rep.Summary = fmt.Sprintf("%d warning(s): review before posting.", warns)
+	default:
+		rep.Verdict = OK
+		rep.Summary = "No issues found against today's books."
+	}
+	return rep
+}
+
+// ---- book walking ----
+
+type lvl struct{ px, sz float64 }
+
+func levels(ls []polymarket.Level) []lvl {
+	out := make([]lvl, len(ls))
+	for i, l := range ls {
+		out[i] = lvl{l.Price, l.Size}
+	}
+	return out
+}
+
+func hlLevels(ls []hyperliquid.BookLevel) []lvl {
+	out := make([]lvl, len(ls))
+	for i, l := range ls {
+		out[i] = lvl{l.Px, l.Sz}
+	}
+	return out
+}
+
+type walk struct {
+	Qty, Spent, Avg, Best, Worst, Unfilled float64 // Unfilled: USD (walkUSD) or qty (walkQty)
+}
+
+// walkUSD spends usd across levels (best first).
+func walkUSD(ls []lvl, usd float64) walk {
+	var w walk
+	left := usd
+	for _, l := range ls {
+		if left <= 1e-9 {
+			break
+		}
+		if l.px <= 0 || l.sz <= 0 {
+			continue
+		}
+		take := math.Min(left, l.px*l.sz)
+		if w.Best == 0 {
+			w.Best = l.px
+		}
+		w.Qty += take / l.px
+		w.Spent += take
+		w.Worst = l.px
+		left -= take
+	}
+	if w.Qty > 0 {
+		w.Avg = w.Spent / w.Qty
+	}
+	w.Unfilled = math.Max(left, 0)
+	return w
+}
+
+// walkQty sells qty across levels (best first).
+func walkQty(ls []lvl, qty float64) walk {
+	var w walk
+	left := qty
+	for _, l := range ls {
+		if left <= 1e-9 {
+			break
+		}
+		if l.px <= 0 || l.sz <= 0 {
+			continue
+		}
+		take := math.Min(left, l.sz)
+		if w.Best == 0 {
+			w.Best = l.px
+		}
+		w.Qty += take
+		w.Spent += take * l.px
+		w.Worst = l.px
+		left -= take
+	}
+	if w.Qty > 0 {
+		w.Avg = w.Spent / w.Qty
+	}
+	w.Unfilled = math.Max(left, 0)
+	return w
+}
+
+func fillChecks(add func(level, code, node, title, detail string), leg *Leg, w walk, mid float64, node string) {
+	leg.AvgFill, leg.WorstFill = round(w.Avg, 6), round(w.Worst, 6)
+	if mid > 0 && w.Avg > 0 {
+		leg.SlippageBps = round((w.Avg-mid)/mid*1e4, 1)
+	}
+	if w.Unfilled > 0.01 {
+		leg.UnfilledUSD = round(w.Unfilled, 2)
+		add(Fail, "book_depth", node, "Order book too thin for this size", fmt.Sprintf("%s: the visible book fills only $%.2f of $%.2f.", leg.Label, w.Spent, w.Spent+w.Unfilled))
+		return
+	}
+	// Crossing the spread is the spread check's job; this flags orders that
+	// walk past the best level.
+	if mid <= 0 || w.Best <= 0 {
+		return
+	}
+	impact := math.Abs(w.Avg-w.Best) / mid * 1e4
+	detail := fmt.Sprintf("%s: average fill %.4g vs best %.4g (mid %.4g), worst level %.4g; %.1f%% from mid in all.", leg.Label, w.Avg, w.Best, mid, w.Worst, math.Abs(leg.SlippageBps)/100)
+	switch {
+	case impact > 400:
+		add(Fail, "slippage", node, fmt.Sprintf("Order walks the book %.1f%% past the best price", impact/100), detail)
+	case impact > 100:
+		add(Warn, "slippage", node, fmt.Sprintf("Order walks the book %.1f%% past the best price", impact/100), detail)
+	}
+}
+
+// describeExits lists the conditions downstream of a BUY that close or cut
+// it, and whether one protects the downside.
+func describeExits(s *strategy.Strategy, nodes map[string]*strategy.Node, buy, token, venue string, short bool) string {
+	var parts []string
+	seen := map[string]bool{}
+	stop := false
+	var walkFrom func(action string, depth int)
+	walkFrom = func(action string, depth int) {
+		if depth > 32 {
+			return
+		}
+		for _, cid := range s.Next(action) {
+			if seen[cid] {
+				continue
+			}
+			seen[cid] = true
+			c := nodes[cid]
+			if c == nil || c.Condition == nil {
+				continue
+			}
+			cc := c.Condition
+			kind := "exit"
+			switch cc.Signal {
+			case strategy.SigTime:
+				kind = "time exit"
+			case strategy.SigResolution:
+				kind = "on resolution"
+			case strategy.SigProbability, strategy.SigPriceUSD:
+				up := cc.Trigger == "CROSS_ABOVE"
+				switch {
+				case cc.Watch.TokenID != token:
+					kind = "exit on another market"
+				case up != short: // favourable direction
+					kind = "take-profit"
+				default:
+					kind = "stop"
+					stop = true
+				}
+			}
+			parts = append(parts, kind)
+			if g := s.GroupFor(cid); g != nil {
+				for _, aid := range g.ActionNodeIDs {
+					walkFrom(aid, depth+1)
+				}
+			}
+		}
+	}
+	walkFrom(buy, 0)
+	if len(parts) == 0 {
+		if venue == strategy.VenuePolymarket {
+			return "none (held to resolution)"
+		}
+		return "none"
+	}
+	out := strings.Join(dedupe(parts), ", ")
+	if !stop {
+		out += " (no stop)"
+	}
+	return out
+}
+
+func exitChecks(add func(level, code, node, title, detail string), leg *Leg, node, venue string) {
+	switch {
+	case strings.HasPrefix(leg.Exits, "none"):
+		switch venue {
+		case strategy.VenuePolymarket:
+			add(Info, "no_exit", node, "No exit: held to resolution", leg.Label+" pays 1 or 0 at resolution; nothing sells it earlier.")
+		case strategy.VenueHyperliquid:
+			add(Warn, "no_exit", node, "Perp with no exit", leg.Label+": only liquidation or the strategy ending closes it.")
+		default:
+			add(Warn, "no_exit", node, "Position with no exit", leg.Label+" is only sold when the strategy finishes.")
+		}
+	case strings.HasSuffix(leg.Exits, "(no stop)") && venue == strategy.VenueHyperliquid && leg.Leverage > 1:
+		add(Warn, "no_stop", node, "Leveraged perp without a stop", fmt.Sprintf("%s at %.0fx has exits (%s) but nothing caps the loss before liquidation.", leg.Label, leg.Leverage, strings.TrimSuffix(leg.Exits, " (no stop)")))
+	}
+}
+
+// umaLegChecks judges a BUY on a market someone has proposed an outcome for.
+// Buying the proposed side is settlement carry; buying the other side only
+// pays if a dispute overturns the proposal; a disputed market waits days.
+func umaLegChecks(add func(level, code, node, title, detail string), node, label string, pm *polymarket.Market, v *polymarket.Review, token string) {
+	if v == nil || pm == nil {
+		return
+	}
+	switch v.State {
+	case "disputed":
+		add(Fail, "uma_disputed", node, "Resolution is disputed", label+": "+v.Summary)
+	case "proposed":
+		idx := -1
+		for i, t := range pm.TokenIDs {
+			if t == token {
+				idx = i
+			}
+		}
+		switch {
+		case v.ProposedIndex < 0:
+			add(Warn, "uma_proposed", node, "An outcome has been proposed", label+": "+v.Summary)
+		case idx == v.ProposedIndex:
+			add(Warn, "uma_carry", node, "Outcome already proposed: this is a settlement-carry trade",
+				label+": "+v.Summary+" Buying the proposed side collects the gap to $1 if nobody disputes; exits and stops on this market will barely have time to fire.")
+		default:
+			add(Fail, "uma_against", node, fmt.Sprintf("Buying against the proposed outcome (%s)", v.Proposed),
+				label+": "+v.Summary+" Unless a dispute overturns the proposal, this side settles at 0.")
+		}
+	}
+}
+
+// perpKey is the lookup key of a perp id or coin: "hl:xyz:NVDA" → "xyz:nvda".
+func perpKey(id string) string {
+	if len(id) > 3 && strings.EqualFold(id[:3], "hl:") {
+		id = id[3:]
+	}
+	return strings.ToLower(strings.TrimSpace(id))
+}
+
+// hip3Checks covers what differs on a builder-deployed dex (and on main-dex
+// coins at their open-interest cap).
+func hip3Checks(add func(level, code, node, title, detail string), node string, p hyperliquid.Perp, atCap bool, now time.Time) {
+	if atCap {
+		add(Fail, "oi_cap", node, "Perp is at its open-interest cap", fmt.Sprintf("%s is at the cap its deployer set: orders that add open interest are rejected until it falls, so this BUY would fail.", p.Coin))
+	}
+	if p.Dex == "" {
+		return
+	}
+	name := p.DexName
+	if name == "" || strings.EqualFold(name, p.Dex) {
+		name = p.Dex
+	} else {
+		name = p.Dex + " (" + name + ")"
+	}
+	fee := fmt.Sprintf("%.2g bps", p.TakerFeeBps)
+	if p.GrowthMode {
+		fee += " in growth mode"
+	}
+	add(Info, "hip3", node, "HIP-3 perp: isolated margin on the "+p.Dex+" dex",
+		fmt.Sprintf("%s trades on the %s dex. Miramarket moves this leg's margin onto that dex before the order and back after the close; the position can't draw on other margin. Taker fee %s (%.2gx the main dex's).",
+			p.Coin, name, fee, p.FeeScale()))
+	if p.Category == "stocks" || p.Category == "indices" {
+		if !basestocks.USMarketOpen(now) {
+			add(Info, "market_closed", node, "The underlying market is closed",
+				fmt.Sprintf("Outside US trading hours %s trades on its own book, so its price can gap to the underlying at the next open; a stop or take-profit may fill there.", p.Coin))
+		}
+	}
+}
+
+// minimumCheck applies Hyperliquid's $10 order minimum after the size is
+// floored to the asset's lot (Miramarket #420: $1 at 10x on XYZ100 floors
+// to $9.13 and the exchange refuses it).
+func minimumCheck(add func(level, code, node, title, detail string), node string, p hyperliquid.Perp, mid, margin, lev float64) {
+	notional := margin * lev
+	if mid <= 0 {
+		if notional < 10 {
+			add(Fail, "minimum", node, "Below Hyperliquid's $10 minimum", fmt.Sprintf("Notional ~$%.2f ($%.2f margin × %.0fx).", notional, margin, lev))
+		}
+		return
+	}
+	lot := math.Pow(10, -float64(p.SzDecimals))
+	size := math.Floor(notional/mid/lot+1e-9) * lot
+	if size*mid >= 10 {
+		return
+	}
+	need := math.Ceil(10/mid/lot-1e-9) * lot * mid / lev
+	detail := fmt.Sprintf("Notional ~$%.2f ($%.2f margin × %.0fx)", notional, margin, lev)
+	if notional >= 10 {
+		detail += fmt.Sprintf(" floors to %s %s ($%.2f) at the %g lot", trimF(size), p.Coin, size*mid, lot)
+	}
+	add(Fail, "minimum", node, "Below Hyperliquid's $10 minimum", fmt.Sprintf("%s. It needs about $%.2f of margin at %.0fx.", detail, need, lev))
+}
+
+func trimF(v float64) string {
+	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6f", v), "0"), ".")
+}
+
+func dedupe(xs []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, x := range xs {
+		if !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// gather loads every market, book and quote the strategy touches, in
+// parallel.
+func gather(ctx context.Context, s *strategy.Strategy, h *markets.Hub) *live {
+	lv := &live{pmMarkets: map[string]*polymarket.Market{}, pmBooks: map[string]*polymarket.Book{}, pmReview: map[string]*polymarket.Review{}, hlPerps: map[string]hyperliquid.Perp{},
+		hlBooks: map[string]*hyperliquid.Book{}, hlAtCap: map[string]bool{}, stocks: map[string]basestocks.Quote{}}
+	pmIDs, pmTokens, coins := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	needStocks := false
+	note := func(w strategy.Watch, venue string) {
+		switch venue {
+		case strategy.VenuePolymarket:
+			if w.MarketID != "" {
+				pmIDs[w.MarketID] = true
+			}
+			if w.TokenID != "" {
+				pmTokens[w.TokenID] = true
+			}
+		case strategy.VenueHyperliquid:
+			coins[perpKey(w.TokenID)] = true
+		case strategy.VenueBaseStocks:
+			needStocks = true
+		}
+	}
+	for _, n := range s.Nodes {
+		if c := n.Condition; c != nil {
+			note(c.Watch, c.Watch.Venue)
+			for _, cc := range c.Conjuncts {
+				note(cc.Watch, cc.Watch.Venue)
+			}
+		}
+		if a := n.Action; a != nil && a.Target.Market != nil {
+			m := a.Target.Market
+			note(strategy.Watch{MarketID: m.MarketID, TokenID: m.TokenID}, a.Target.Venue)
+		}
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	fail := func(what string, err error) {
+		mu.Lock()
+		lv.errs = append(lv.errs, fmt.Sprintf("%s: %s", what, short(err.Error(), 140)))
+		mu.Unlock()
+	}
+	if len(pmIDs) > 0 && h.PM != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var ids []string
+			for id := range pmIDs {
+				ids = append(ids, id)
+			}
+			ms, err := h.PM.MarketsByIDAny(ctx, ids)
+			if err != nil {
+				fail("Polymarket markets", err)
+			}
+			mu.Lock()
+			for i := range ms {
+				lv.pmMarkets[ms[i].ID] = &ms[i]
+			}
+			mu.Unlock()
+			for i := range ms { // the oracle state of markets someone has proposed on
+				if ms[i].UMAStatus == "" || ms[i].Closed {
+					continue
+				}
+				v, err := h.PM.Review(ctx, &ms[i], time.Now())
+				if err != nil {
+					fail("Polymarket resolution", err)
+					continue
+				}
+				mu.Lock()
+				lv.pmReview[ms[i].ID] = v
+				mu.Unlock()
+			}
+		}()
+	}
+	for tok := range pmTokens {
+		if h.PM == nil {
+			break
+		}
+		wg.Add(1)
+		go func(tok string) {
+			defer wg.Done()
+			b, err := h.PM.Book(ctx, tok)
+			if err != nil {
+				fail("Polymarket book", err)
+				return
+			}
+			mu.Lock()
+			lv.pmBooks[tok] = b
+			mu.Unlock()
+		}(tok)
+	}
+	if len(coins) > 0 && h.HL != nil {
+		// The universe first: books and open-interest caps need the
+		// exchange's spelling and the coin's dex.
+		ps, err := h.HL.Perps(ctx)
+		if err != nil {
+			fail("Hyperliquid perps", err)
+		}
+		dexes := map[string]bool{}
+		for _, p := range ps {
+			k := strings.ToLower(p.Coin)
+			lv.hlPerps[k] = p
+			if coins[k] {
+				dexes[p.Dex] = true
+			}
+		}
+		for c := range coins {
+			coin := c
+			if p, ok := lv.hlPerps[c]; ok {
+				coin = p.Coin
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				b, err := h.HL.L2Book(ctx, coin)
+				if err != nil {
+					fail("Hyperliquid book "+coin, err)
+					return
+				}
+				mu.Lock()
+				lv.hlBooks[c] = b
+				mu.Unlock()
+			}()
+		}
+		for d := range dexes {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				capped, err := h.HL.AtOICap(ctx, d)
+				if err != nil {
+					fail("Hyperliquid open-interest caps", err)
+					return
+				}
+				mu.Lock()
+				for k := range capped {
+					lv.hlAtCap[k] = true
+				}
+				mu.Unlock()
+			}()
+		}
+	}
+	if needStocks && h.BS != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			qs, err := h.BS.Quotes(ctx)
+			if err != nil {
+				fail("stock quotes", err)
+				return
+			}
+			mu.Lock()
+			for _, q := range qs {
+				lv.stocks[strings.ToLower(q.Address)] = q
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return lv
+}
+
+func round(v float64, p int) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	m := math.Pow(10, float64(p))
+	return math.Round(v*m) / m
+}
+
+func short(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n-1] + "…"
+}

@@ -101,3 +101,51 @@ func indexOf(s, sub string) int {
 	}
 	return -1
 }
+
+func TestAccountStatusReadsPerVenueGeo(t *testing.T) {
+	// Shape of `account status --json` from @miramarket/cli 1.3.0: the CLI's
+	// blocker only names Polymarket; the other venues are only in checks.geo.
+	c := fakeCLI(t, `echo '{"ok":true,"command":"account status","ready":false,
+"blockers":[{"code":"REGION_RESTRICTED","message":"Polymarket geoblocks the United States","requiredAction":"Trading is blocked for this region; no client-side remedy.","humanRequired":true}],
+"checks":{"auth":{"ok":true},"api":{"ok":true},
+"geo":{"ok":true,"country":"US","subdivision":"CA","providers":{"polymarket":{"available":false,"reason":"Polymarket geoblocks the United States"},"hyperliquid":{"available":false,"reason":"Hyperliquid is not available to persons in the United States"},"limitless":{"available":true},"base_stocks":{"available":false,"reason":"Not offered to U.S. persons"}}},
+"policies":{"ok":true,"accepted":true},"wallet":{"ok":true,"delegated":true,"depositWalletAddress":"0xabc"},
+"capital":{"ok":false,"error":"bridge down"}}}'`)
+	st, err := c.AccountStatus(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Ready || st.Region != "US-CA" || len(st.Blockers) != 1 || st.Blockers[0].RequiredAction == "" {
+		t.Fatalf("status: %+v", st)
+	}
+	want := []VenueAccess{{"base_stocks", false, "Not offered to U.S. persons"}, {"hyperliquid", false, "Hyperliquid is not available to persons in the United States"},
+		{"limitless", true, ""}, {"polymarket", false, "Polymarket geoblocks the United States"}}
+	if len(st.Venues) != len(want) {
+		t.Fatalf("venues: %+v", st.Venues)
+	}
+	for i := range want {
+		if st.Venues[i] != want[i] {
+			t.Fatalf("venue %d: got %+v want %+v", i, st.Venues[i], want[i])
+		}
+	}
+	if st.WalletDelegated == nil || !*st.WalletDelegated || st.PoliciesAccepted == nil || !*st.PoliciesAccepted || st.DepositWallet != "0xabc" {
+		t.Fatalf("wallet/policies: %+v", st)
+	}
+	if st.CashUSD != nil || st.CheckErrors["capital"] != "bridge down" {
+		t.Fatalf("capital: %+v", st)
+	}
+}
+
+func TestAccountStatusCapitalIsUSDC(t *testing.T) {
+	st, err := parseAccountStatus([]byte(`{"ready":true,"blockers":[],"checks":{"geo":{"ok":false,"error":"timeout"},
+"capital":{"ok":true,"cashAtomic":4392649,"lockedLiquidAtomic":0,"pendingWithdrawalAtomic":1500000}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.CashUSD == nil || *st.CashUSD != 4.392649 || *st.PendingWithdrawalUSD != 1.5 {
+		t.Fatalf("capital: %+v", st)
+	}
+	if st.Venues != nil || st.CheckErrors["geo"] != "timeout" {
+		t.Fatalf("failed geo check should leave venues unknown: %+v", st)
+	}
+}

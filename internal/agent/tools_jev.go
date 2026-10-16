@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Yanuk-K/miradesk/internal/research"
+	"github.com/Yanuk-K/miradesk/internal/thesis"
 	"github.com/Yanuk-K/miradesk/internal/typesafe"
 	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
 )
@@ -158,7 +159,7 @@ func polymarketJudge(c *Call, args json.RawMessage) (any, error) {
 				break
 			}
 			kept = append(kept, s.it)
-			evidence = append(evidence, map[string]any{"text": short(s.it.Body(), 500), "source": s.it.Source, "published": dateOr(s.it.Time)})
+			evidence = append(evidence, map[string]any{"text": thesis.ScrubOdds(short(s.it.Body(), 500), s.it.Source == "polymarket_comments"), "source": s.it.Source, "published": dateOr(s.it.Time)})
 		}
 	}
 

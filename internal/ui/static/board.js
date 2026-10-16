@@ -4,7 +4,8 @@
 // dashboard context, widget data reads and pinned (generated) widgets.
 
 import { getJSON, putJSON, uid, esc, toast } from "./api.js";
-import { sources, loadCatalog, getDef, defaultParams, visibleParams, paramOptions, fetchData, render, renderTable, renderHTML, renderPlotly, chartFromRows, md } from "./widgets.js";
+import { onStatus } from "./stream.js";
+import { sources, loadCatalog, getDef, defaultParams, visibleParams, paramOptions, fetchData, fetchDataMeta, render, renderTable, renderHTML, renderPlotly, chartFromRows, md } from "./widgets.js";
 
 const COLS = 40;
 const state = { dashboards: [], dashId: null, tabId: null, live: new Map(), saveTimer: null };
@@ -20,14 +21,75 @@ const tab = () => { const d = dash(); return d?.tabs.find(t => t.id === state.ta
 
 function fromApp(app) {
   const tabs = Object.values(app.tabs || {}).map(t => ({
-    id: uid("t"), name: t.name || t.id,
+    id: uid("t"), name: t.name || t.id, appTab: t.id,
     items: (t.layout || []).map(l => ({
       uid: uid("w"), src: l.src || "mmr", wid: l.i, x: l.x | 0, y: l.y | 0, w: l.w || 12, h: l.h || 10,
       params: { ...(l.state?.params || {}) }, groups: l.groups || [],
     })),
   }));
   return { id: uid("d"), name: app.name || "Dashboard", app: true, tabs: tabs.length ? tabs : [{ id: uid("t"), name: "Overview", items: [] }],
-    groups: (app.groups || []).map(g => ({ ...g, value: g.defaultValue ?? "" })), prompts: app.prompts || [] };
+    groups: (app.groups || []).map(g => ({ ...g, value: g.defaultValue ?? "" })), prompts: app.prompts || [],
+    appTabs: Object.values(app.tabs || {}).map(t => t.id), offered: (app.additions || []).map(a => `${a.tab}/${a.widget}`) };
+}
+
+// upgradeApps adds tabs and parameter groups that a newer version of a
+// built-in app ships to dashboards saved from an older one. Tabs the user
+// already has (by id or name) or deleted after seeing them are left alone.
+async function upgradeApps(dashboards) {
+  let apps = [];
+  try { apps = await getJSON("/apps.json"); } catch { return false; }
+  let changed = false;
+  for (const app of Array.isArray(apps) ? apps : []) {
+    const fresh = fromApp(app);
+    for (const d of dashboards.filter(x => x.app && x.name === app.name)) {
+      const seen = new Set([...(d.appTabs || []), ...d.tabs.map(t => t.appTab).filter(Boolean)]);
+      const names = new Set(d.tabs.map(t => t.name.toLowerCase()));
+      for (const t of fresh.tabs) {
+        if (seen.has(t.appTab) || names.has(t.name.toLowerCase())) continue;
+        d.tabs.push(t);
+        changed = true;
+      }
+      for (const g of fresh.groups) {
+        const have = (d.groups ||= []).find(x => x.name === g.name && x.paramName === g.paramName);
+        if (!have) {
+          if (!d.groups.some(x => x.paramName === g.paramName && x.name === g.name)) { d.groups.push(g); changed = true; }
+          continue;
+        }
+        for (const id of g.widgetIds || []) { // widgets a newer app links into an existing group
+          if (!(have.widgetIds ||= []).includes(id)) { have.widgetIds.push(id); changed = true; }
+        }
+      }
+      // Widgets a newer app adds to a tab the user already has: placed once
+      // under the tab's last row.
+      // Several additions to one tab keep their arrangement from the app's
+      // layout, shifted below what the tab already holds.
+      const place = new Map(); // tab -> [{src}]
+      for (const a of app.additions || []) {
+        const k = `${a.tab}/${a.widget}`;
+        if ((d.offered ||= []).includes(k)) continue;
+        const ft = fresh.tabs.find(x => x.appTab === a.tab);
+        const src = ft?.items.find(i => i.wid === a.widget);
+        // Tabs saved by older versions carry no appTab: match those by name.
+        const t = d.tabs.find(x => x.appTab === a.tab) || (ft && d.tabs.find(x => !x.appTab && x.name.toLowerCase() === ft.name.toLowerCase()));
+        if (!t || !src) continue; // tab not there (yet): offer it later
+        t.appTab ||= a.tab;
+        d.offered.push(k);
+        changed = true;
+        if (t.items.some(i => i.wid === a.widget)) continue;
+        if (!place.has(t)) place.set(t, []);
+        place.get(t).push(src);
+      }
+      for (const [t, srcs] of place) {
+        const bottom = t.items.reduce((m, it) => Math.max(m, it.y + it.h), 0);
+        const top = Math.min(...srcs.map(x => x.y));
+        for (const src of srcs) {
+          t.items.push({ ...src, uid: uid("w"), x: Math.min(src.x, COLS - 4), y: bottom + src.y - top, w: Math.min(src.w, COLS - Math.min(src.x, COLS - 4)) });
+        }
+      }
+      if ((d.appTabs || []).length !== fresh.appTabs.length) { d.appTabs = fresh.appTabs; changed = true; }
+    }
+  }
+  return changed;
 }
 
 async function defaultDashboards() {
@@ -43,6 +105,7 @@ export async function init() {
   let saved = null;
   try { saved = (await getJSON("/ui/api/dashboards"))?.dashboards; } catch (e) { console.warn(e); }
   state.dashboards = Array.isArray(saved) && saved.length ? saved : await defaultDashboards();
+  if (saved?.length && await upgradeApps(state.dashboards)) save();
   let last = {};
   try { last = JSON.parse(localStorage.getItem("mmr.view") || "{}"); } catch { /* storage unavailable */ }
   state.dashId = state.dashboards.some(d => d.id === last.dash) ? last.dash : state.dashboards[0].id;
@@ -124,8 +187,13 @@ function wireMenu() {
 
 // ---------- board & widgets ----------
 
+// cleanup ends a widget's stream subscriptions and live charts.
+function cleanup(live) {
+  for (const fn of (live?.cleanups || []).splice(0)) { try { fn(); } catch { /* already gone */ } }
+}
+
 function stopLive() {
-  for (const l of state.live.values()) { clearInterval(l.timer); l.abort?.abort(); }
+  for (const l of state.live.values()) { clearInterval(l.timer); l.abort?.abort(); cleanup(l); }
   state.live.clear();
 }
 
@@ -166,7 +234,7 @@ function widgetEl(item, i) {
   el.innerHTML = `
     <div class="w-head">
       <span class="w-dot"></span>
-      <div class="w-title"><b>${esc(def?.name || item.wid)}</b><small>${esc(srcTag)}</small></div>
+      <div class="w-title"><b>${esc(def?.name || item.wid)}</b><small class="w-src">${esc(srcTag)}</small></div>
       <div class="w-actions">
         ${def && visibleParams(def).length ? `<button class="icon-btn" data-a="params" title="Parameters">⚙</button>` : ""}
         <button class="icon-btn" data-a="refresh" title="Refresh">↻</button>
@@ -201,41 +269,124 @@ function showErr(el, msg) {
 }
 
 export function paramsOf(item, def) {
-  return { ...defaultParams(def), ...(item.params || {}) };
+  const own = item.params || {};
+  const out = { ...defaultParams(def), ...own };
+  // A linked widget without its own value (e.g. one added after the group
+  // was set) follows the group's current value.
+  for (const g of dash()?.groups || []) {
+    if (g.value === "" || g.value == null || g.paramName in own) continue;
+    if (!(item.groups || []).includes(g.name) || !(g.widgetIds || []).includes(item.wid)) continue;
+    if (def?.params?.some(p => p.paramName === g.paramName)) out[g.paramName] = g.value;
+  }
+  return out;
 }
 
 async function loadWidget(el, item, flash = false) {
   const def = defFor(item);
   const body = el.querySelector(".w-body");
   const dot = el.querySelector(".w-dot");
-  const ctx = { onGroupBy: (p, v) => setGroupParam(item, p, v), onSendToAgent: text => hooks.ask(text) };
+  const live = state.live.get(item.uid) || {};
+  state.live.set(item.uid, live);
+  let streaming = false;
+  const ctx = {
+    onGroupBy: (p, v) => setGroupParam(item, p, v), onSendToAgent: text => hooks.ask(text),
+    track: fn => (live.cleanups ||= []).push(fn), // stream subscriptions, charts: ended on re-render
+    onLive: () => { streaming = true; },
+    onTick: () => { live.tick = Date.now(); },
+  };
   if (item.src === "gen") {
     renderGenerated(body, item, ctx);
     dot.className = "w-dot";
     return;
   }
-  const live = state.live.get(item.uid) || {};
   live.abort?.abort();
   live.abort = new AbortController();
-  state.live.set(item.uid, live);
   dot.className = "w-dot loading";
   try {
-    const data = await fetchData(def, paramsOf(item, def), live.abort.signal);
+    const { data, asOf, source } = await fetchDataMeta(def, paramsOf(item, def), live.abort.signal);
     if (!el.isConnected) return;
+    cleanup(live);
     render(body, def, data, ctx);
-    dot.className = "w-dot " + (Number(def.refetchInterval) >= 15000 ? "live" : "");
+    Object.assign(live, { asOf: asOf || Date.now(), loadedAt: Date.now(), source, err: null, streaming, tick: null, every: Number(def.refetchInterval) || 0, staleMs: Number(def.staleTime) || 0, ok: true });
+    dot.className = "w-dot " + (streaming ? "live stream" : Number(def.refetchInterval) >= 15000 ? "live" : "");
+    if (streaming) dot.title = "Streaming live";
+    freshness(el, live);
     if (flash) { el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 600); }
   } catch (err) {
     if (err.name === "AbortError") return;
+    if (live.ok && el.isConnected) { // keep the last good data on screen and flag it
+      live.err = err.message;
+      dot.className = "w-dot err";
+      freshness(el, live);
+      return;
+    }
     showErr(el, err.message);
   }
+}
+
+// ---------- freshness badges ----------
+
+let streamStatus = "off";
+onStatus(st => { streamStatus = st; refreshBadges(); });
+setInterval(() => document.visibilityState === "visible" && refreshBadges(), 5000);
+
+function refreshBadges() {
+  for (const [id, live] of state.live) {
+    const el = document.querySelector(`.w[data-uid="${id}"]`);
+    if (el && live.ok) freshness(el, live);
+  }
+}
+
+function age(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.round(s / 60)}m`;
+  if (s < 172800) return `${Math.round(s / 3600)}h`;
+  return `${Math.round(s / 86400)}d`;
+}
+
+// freshness labels the widget with its data source and how old the data
+// is: green while streaming, amber once older than its refresh cadence
+// allows, red when the last refresh failed (the previous data stays shown).
+function freshness(el, live) {
+  const tag = el.querySelector(".w-src");
+  if (!tag) return;
+  const now = Date.now();
+  const src = (live.source || "").split(",")[0].trim() || tag.dataset.base || tag.textContent;
+  tag.dataset.base ||= tag.textContent;
+  let text, cls = "", tip = [`Source: ${live.source || src}`];
+  const asOfAge = now - (live.asOf || live.loadedAt || now);
+  tip.push(`Data as of ${new Date(live.asOf || now).toISOString().replace("T", " ").slice(0, 19)} UTC (${age(asOfAge)} ago)`);
+  if (live.streaming) {
+    const since = live.tick ? now - live.tick : now - live.loadedAt;
+    if (streamStatus === "error") { text = `${src} · stream down`; cls = "err"; }
+    else if (since < 60000) { text = `${src} · live`; cls = "live"; }
+    else { text = `${src} · live, quiet ${age(since)}`; }
+    tip.push(live.tick ? `Last stream update ${age(since)} ago` : "Waiting for the first stream update");
+  } else {
+    text = `${src} · ${age(asOfAge)} ago`;
+    // Upstream caches run to a few minutes by design, so "behind" starts
+    // at 5 minutes or three missed refreshes, whichever is later.
+    const limit = live.every ? Math.max(3 * live.every, 300000) : (live.staleMs || 3600000);
+    if (asOfAge > limit) cls = "stale";
+    tip.push(live.every ? `Refreshes every ${age(live.every)}` : "Refreshes when parameters change or on ↻");
+  }
+  if (live.err) {
+    text = `${src} · refresh failed, ${age(asOfAge)} old`;
+    cls = "err";
+    tip.push(`Last refresh failed: ${live.err}`);
+  }
+  tag.textContent = text;
+  tag.className = "w-src " + cls;
+  tag.title = tip.join("\n");
 }
 
 function renderGenerated(body, item, ctx) {
   const g = item.gen || {};
   body.className = "w-body";
   body.innerHTML = "";
-  if (g.type === "chart" && Array.isArray(g.data)) { body.classList.add("chart"); renderPlotly(body, chartFromRows(g.data, g.chart || {})); }
+  if (g.type === "chart" && g.figure) { body.classList.add("chart"); renderPlotly(body, g.figure); }
+  else if (g.type === "chart" && Array.isArray(g.data)) { body.classList.add("chart"); renderPlotly(body, chartFromRows(g.data, g.chart || {})); }
   else if (g.type === "html") renderHTML(body, String(g.data || ""));
   else if (g.type === "note") { const d = document.createElement("div"); d.className = "md"; d.innerHTML = md(g.data); body.append(d); }
   else renderTable(body, Array.isArray(g.data) ? g.data : [], null, ctx);
@@ -383,10 +534,10 @@ export function addWidget(src, wid) {
   return item;
 }
 
-export function addGenerated({ widget_type, name, description, data, chart_params }) {
+export function addGenerated({ widget_type, name, description, data, chart_params, figure }) {
   const w = widget_type === "note" ? 16 : 20, h = widget_type === "table" ? 12 : 12;
   const item = { uid: uid("w"), src: "gen", wid: "generated", w, h, params: {}, groups: [], ...freeSpot(w),
-    gen: { type: widget_type, name, description, data, chart: chart_params } };
+    gen: { type: widget_type, name, description, data, chart: chart_params, figure } };
   tab().items.push(item);
   save();
   renderBoard();
@@ -437,4 +588,44 @@ export async function widgetData(ds) {
   const def = getDef(src, item?.wid || ds.id);
   if (!def) throw new Error(`widget ${ds.id} not found`);
   return fetchData(def, { ...(item ? paramsOf(item, def) : defaultParams(def)), ...(ds.input_args || {}) });
+}
+
+// ---------- navigation (command palette) ----------
+
+// tabList names the current dashboard's tabs (with the app tab they came from).
+export function tabList() {
+  return dash().tabs.map(t => ({ id: t.id, name: t.name, appTab: t.appTab || "" }));
+}
+
+// gotoTab switches to a tab by id, app tab id or name; false when missing.
+export function gotoTab(ref) {
+  const r = String(ref).toLowerCase();
+  const t = dash().tabs.find(x => x.id === ref) || dash().tabs.find(x => (x.appTab || "").toLowerCase() === r) || dash().tabs.find(x => x.name.toLowerCase() === r);
+  if (!t) return false;
+  state.tabId = t.id;
+  remember(); renderTabs(); renderBoard();
+  return true;
+}
+
+// applyParam sets a linked parameter everywhere it is grouped (every tab),
+// e.g. coin=ETH points every coin-linked widget at ETH. Widgets on the
+// current tab that take the parameter but aren't grouped get it too.
+export function applyParam(param, value) {
+  const d = dash();
+  const groups = (d.groups || []).filter(g => g.paramName === param);
+  groups.forEach(g => { g.value = value; });
+  const names = new Set(groups.map(g => g.name));
+  let n = 0;
+  for (const t of d.tabs) {
+    for (const it of t.items) {
+      const def = defFor(it);
+      if (!def?.params?.some(p => p.paramName === param)) continue;
+      const linked = (it.groups || []).some(g => names.has(g)) && groups.some(g => (g.widgetIds || []).includes(it.wid));
+      if (!linked && t.id !== tab()?.id) continue;
+      it.params = { ...(it.params || {}), [param]: value };
+      n++;
+    }
+  }
+  save();
+  return n;
 }

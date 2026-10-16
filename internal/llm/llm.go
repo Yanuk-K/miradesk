@@ -7,6 +7,8 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"github.com/google/uuid"
 	"net/http"
 	"strings"
 	"time"
@@ -76,6 +78,10 @@ type Client struct {
 	HTTP      *http.Client
 	// Overrides maps model id -> protocol. When absent, ProtocolFor guesses.
 	Overrides map[string]Protocol
+	// Session is sent as x-opencode-session when a request has none
+	// (background calls: scoring, theses). OpenCode Go rejects some models
+	// without it.
+	Session string
 }
 
 func New(baseURL, apiKey, userAgent string, timeout time.Duration) *Client {
@@ -85,6 +91,7 @@ func New(baseURL, apiKey, userAgent string, timeout time.Duration) *Client {
 		UserAgent: userAgent,
 		HTTP:      &http.Client{Timeout: timeout},
 		Overrides: map[string]Protocol{},
+		Session:   uuid.NewString(),
 	}
 }
 
@@ -124,12 +131,15 @@ func (c *Client) Complete(ctx context.Context, model, system, user string, jsonM
 	resp, err := c.Chat(ctx, Request{
 		Model:       model,
 		Messages:    []Message{{Role: "system", Content: system}, {Role: "user", Content: user}},
-		MaxTokens:   4096,
+		MaxTokens:   8192, // reasoning models spend thousands of tokens before answering
 		Temperature: &t,
 		JSON:        jsonMode,
 	}, nil)
 	if err != nil {
 		return "", err
+	}
+	if strings.TrimSpace(resp.Content) == "" {
+		return "", fmt.Errorf("%s returned no answer (finish: %s, %d output tokens)", model, resp.FinishReason, resp.Usage.OutputTokens)
 	}
 	return resp.Content, nil
 }
@@ -142,6 +152,9 @@ func (c *Client) setHeaders(h http.Header, sessionID string) {
 	}
 	if c.APIKey != "" {
 		h.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	if sessionID == "" {
+		sessionID = c.Session
 	}
 	if sessionID != "" {
 		h.Set("x-opencode-session", sessionID)

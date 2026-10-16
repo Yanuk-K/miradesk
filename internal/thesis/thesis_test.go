@@ -1,0 +1,277 @@
+package thesis
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Yanuk-K/miradesk/internal/research"
+	"github.com/Yanuk-K/miradesk/internal/strategy"
+	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
+)
+
+func near(a, b, tol float64) bool { return math.Abs(a-b) <= tol }
+
+func TestAggregateAndExtremize(t *testing.T) {
+	med, iqr, ext, n := Aggregate([]Sample{{P: 0.6}, {P: 0.7}, {P: 0.65}, {P: 0.8}, {Err: "timeout"}, {P: 0}})
+	if n != 4 || !near(med, 0.675, 1e-9) || !near(iqr, 0.0875, 1e-9) {
+		t.Fatalf("median %v iqr %v n %v", med, iqr, n)
+	}
+	if ext <= med || !near(Extremize(0.5, math.Sqrt(3)), 0.5, 1e-9) || !near(Extremize(0.2, 1), 0.2, 1e-9) {
+		t.Fatalf("extremize pushes away from 0.5: %v", ext)
+	}
+	if _, _, _, n := Aggregate(nil); n != 0 {
+		t.Fatal("no samples")
+	}
+}
+
+func TestBlendWeight(t *testing.T) {
+	if BlendWeight(500_000, 0.4) != 0.3 || BlendWeight(20_000, 0.4) != 0.4 || BlendWeight(1_000, 0.4) != 0.5 || BlendWeight(1_000, 0.03) != 0.2 {
+		t.Fatal("blend weights")
+	}
+}
+
+func TestPriceKellyAndSize(t *testing.T) {
+	// Fair 0.60 vs ask 0.50 with a 2% fee: edge 0.60 - 0.51 = 0.09 per share.
+	pr := Price(0.60, 0.50, 0.52, 0.02, 30, 0.03)
+	if pr.Side != "YES" || !near(pr.Edge, 0.09, 1e-9) || !near(pr.EdgeNo, 0.4-0.5304, 1e-9) {
+		t.Fatalf("pricing: %+v", pr)
+	}
+	// Kelly for p=0.6 at cost 0.51: (0.6-0.51)/(0.49) = 0.1837, quarter = 0.0459.
+	if !near(pr.Kelly, 0.0459, 1e-4) || !near(pr.ReturnPct, 17.647, 1e-3) || pr.AnnualizedPct < 500 {
+		t.Fatalf("kelly/return: %+v", pr)
+	}
+	if pr := Price(0.30, 0.50, 0.52, 0.0, 30, 0.03); pr.Side != "NO" || !near(pr.Edge, 0.18, 1e-9) {
+		t.Fatalf("NO side: %+v", pr)
+	}
+	if pr := Price(0.51, 0.50, 0.52, 0.02, 30, 0.03); pr.Side != "PASS" || pr.Kelly != 0 {
+		t.Fatalf("no edge after fees should pass: %+v", pr)
+	}
+	usd, _ := Size(0.0459, 1000, 1_000_000, 0.51)
+	if !near(usd, 45.9, 1e-9) {
+		t.Fatalf("size %v", usd)
+	}
+	if usd, note := Size(0.0459, 1000, 1000, 0.51); usd != 20 || !strings.Contains(note, "2%") {
+		t.Fatalf("liquidity cap: %v %q", usd, note)
+	}
+	if usd, note := Size(0.01, 20, 1e6, 0.5); usd != 0 || !strings.Contains(note, "minimum") {
+		t.Fatalf("below minimum: %v %q", usd, note)
+	}
+}
+
+type fakeRes struct{}
+
+func (fakeRes) ResolveMarket(_ context.Context, venue, market, outcome string) (*strategy.ResolvedMarket, error) {
+	switch venue {
+	case strategy.VenuePolymarket:
+		tok := market + "-yes"
+		if strings.EqualFold(outcome, "No") {
+			tok = market + "-no"
+		}
+		return &strategy.ResolvedMarket{Venue: venue, MarketID: market, TokenID: tok, Outcome: strings.ToUpper(outcome), Label: "m" + market, Price: 0.4,
+			EndDate: "2026-12-31T00:00:00Z"}, nil
+	case strategy.VenueHyperliquid:
+		return &strategy.ResolvedMarket{Venue: venue, MarketID: "hl:" + market, TokenID: "hl:" + market, Outcome: "LONG", Label: market, Price: 100000, MaxLeverage: 40}, nil
+	}
+	return nil, errors.New("unknown venue")
+}
+
+func sampleThesis() *Thesis {
+	return &Thesis{ID: "th_1", MarketID: "100", Question: "Will X happen?", Outcomes: []string{"Yes", "No"}, Side: "YES", PBlend: 0.62, PBlind: 0.7, PMarket: 0.55,
+		Invalidations: []Invalidation{
+			{Kind: "price", Venue: "polymarket", MarketID: "100", Outcome: "Yes", Op: "below", Threshold: 0.35, Description: "market prices it out"},
+			{Kind: "price", Venue: "polymarket", MarketID: "200", Outcome: "Yes", Op: "above", Threshold: 0.8, Description: "rival wins primary"},
+			{Kind: "price", Venue: "hyperliquid", Market: "BTC", Op: "below", Threshold: 70000, Description: "risk-off crash"},
+			{Kind: "date", Date: "2026-11-30", Description: "no announcement by end of November"},
+			{Kind: "news", Description: "candidate withdraws"},
+		}}
+}
+
+func TestSuggestSpecCompilesAndCoversInvalidations(t *testing.T) {
+	th := sampleThesis()
+	spec := SuggestSpec(th, 25)
+	if spec == nil || spec.PrincipalUSD != 25 || spec.Legs[0].Outcome != "Yes" || spec.Legs[0].TakeProfits[0].Threshold != 0.62 {
+		t.Fatalf("spec: %+v", spec)
+	}
+	if len(spec.Legs[0].ExitWhen) != 3 || spec.Legs[0].TimeExit == nil {
+		t.Fatalf("every price invalidation should be an exit and the date a time exit: %+v", spec.Legs[0])
+	}
+	s, _, err := strategy.Compile(context.Background(), *spec, fakeRes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missing := Coverage(th, s); len(missing) != 0 {
+		t.Fatalf("suggested spec should cover all compilable invalidations, missing %+v", missing)
+	}
+	for _, inv := range th.Invalidations[:4] {
+		if inv.CoveredBy == "" {
+			t.Errorf("%s not covered", inv.Description)
+		}
+	}
+	// A strategy without the exits misses them.
+	bare := *spec
+	bare.Legs = []strategy.LegSpec{{Venue: "polymarket", Market: "100", Outcome: "Yes", AllocationPct: 100}}
+	s2, _, err := strategy.Compile(context.Background(), bare, fakeRes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missing := Coverage(th, s2); len(missing) != 4 {
+		t.Fatalf("bare strategy should miss 4 invalidations, got %d", len(missing))
+	}
+	if SuggestSpec(&Thesis{Side: "PASS"}, 10) != nil {
+		t.Fatal("no spec for PASS")
+	}
+	no := sampleThesis()
+	no.Side = "NO"
+	if sp := SuggestSpec(no, 0); sp.Legs[0].Outcome != "No" || sp.Legs[0].TakeProfits[0].Threshold != 0.38 || sp.PrincipalUSD != 10 {
+		t.Fatalf("NO spec: %+v", sp.Legs[0])
+	}
+}
+
+func TestScoreAndCalibrate(t *testing.T) {
+	var ts []Thesis
+	for i := range 10 {
+		th := Thesis{PBlind: 0.8, PExt: 0.87, PMarket: 0.6, PBlend: 0.66, Side: "YES"}
+		outcome := 1.0
+		if i >= 8 {
+			outcome = 0
+		}
+		th.Scores = Score(&th, outcome)
+		ts = append(ts, th)
+	}
+	ts = append(ts, Thesis{PBlind: 0.5}) // unresolved: ignored
+	c := Calibrate(ts)
+	if c.Resolved != 10 || c.Traded != 10 || c.WinRatePct != 80 || len(c.Buckets) != 1 || c.Buckets[0].HitRate != 0.8 {
+		t.Fatalf("calibration: %+v", c)
+	}
+	// blind (0.8 on 80% hits) beats the market (0.6) here
+	if !(c.BrierBlind < c.BrierMarket) || c.SkillBlend <= 0 || !strings.Contains(c.Note, "noise") {
+		t.Fatalf("scores: %+v", c)
+	}
+}
+
+// ---- pipeline with a fake LLM and search ----
+
+type fakeLLM struct {
+	mu      sync.Mutex
+	prompts []string
+}
+
+func (f *fakeLLM) Complete(_ context.Context, model, system, user string, _ bool) (string, error) {
+	f.mu.Lock()
+	f.prompts = append(f.prompts, user)
+	f.mu.Unlock()
+	switch {
+	case strings.Contains(system, "frame"):
+		return `{"resolution":{"criteria":"X announces by Dec 31","source":"official site","deadline":"2026-12-31","edge_cases":["leaks don't count"],"status_quo":"NO"},
+			"reference_class":"similar announcements","base_rate":0.3,"base_rate_query":"how often do X announce","sub_questions":["Will X decide?"],
+			"search_queries":["X announcement","X plans"]}`, nil
+	case strings.Contains(system, "risk manager"):
+		return "```json\n" + `{"risks":["delay"],"kill_criteria":"no news by November","invalidations":[
+			{"kind":"price","description":"market prices it out","market":"THIS","outcome":"Yes","op":"below","threshold":30},
+			{"kind":"price","description":"rival favoured","market":"Will Y happen?","outcome":"Yes","op":"above","threshold":0.8},
+			{"kind":"price","description":"unknown market","market":"Will Z?","op":"above","threshold":0.5},
+			{"kind":"date","description":"deadline slips","date":"2026-11-30T00:00:00Z"}],
+			"catalysts":[{"date":"2026-11-05","event":"conference"}]}` + "\n```", nil
+	case strings.Contains(system, "superforecaster"):
+		if strings.Contains(user, "OUTSIDE VIEW") {
+			if model == "m2" {
+				return `{"probability":"55%","rationale":"base rate","key_factors":["a"]}`, nil
+			}
+			return `{"probability":0.5,"rationale":"base rate","key_factors":["a"]}`, nil
+		}
+		if model == "m2" {
+			return "not json", nil
+		}
+		return `{"probability":0.7,"rationale":"momentum","key_factors":["b"]}`, nil
+	}
+	return "", fmt.Errorf("unexpected prompt")
+}
+
+type fakeSearch struct{}
+
+func (fakeSearch) News(_ context.Context, q string, _ research.NewsOptions) ([]research.Item, []string) {
+	return []research.Item{
+		{Title: "X plans announcement " + q, URL: "https://news.example/" + strings.ReplaceAll(q, " ", "-"), Source: "Example", Time: time.Date(2026, 10, 10, 0, 0, 0, 0, time.UTC),
+			Text: "Polymarket traders give it a 62% chance. Officials said 40% of staff agree."},
+		{Title: "Odds page", URL: "https://polymarket.com/event/x", Source: "Polymarket"},
+	}, nil
+}
+
+func (fakeSearch) WebSearch(_ context.Context, q string, _ int, _ string, _ int) ([]research.WebResult, string, error) {
+	return []research.WebResult{{Title: "Result for " + q, URL: "https://web.example/" + strings.ReplaceAll(q, " ", "-"), Snippet: "context", Provider: "ddg"}}, "ddg", nil
+}
+
+func TestPipelineForecast(t *testing.T) {
+	f := &fakeLLM{}
+	p := &Pipeline{LLM: f, Models: []string{"m1", "m2"}, FrameModel: "fast", Search: fakeSearch{}, RetryDelay: time.Nanosecond,
+		Now: func() time.Time { return time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC) },
+		Resolve: func(_ context.Context, ref string) (*polymarket.Market, error) {
+			if ref == "Will Y happen?" {
+				return &polymarket.Market{ID: "200", Question: ref, Outcomes: []string{"Yes", "No"}}, nil
+			}
+			return nil, errors.New("not found")
+		}}
+	m := &polymarket.Market{ID: "100", Question: "Will X happen?", Outcomes: []string{"Yes", "No"}, Prices: []float64{0.40, 0.60}, TokenIDs: []string{"t1", "t2"},
+		BestBid: 0.39, BestAsk: 0.41, Liquidity: 200_000, EndDate: "2026-12-31T00:00:00Z", Description: "Resolves YES if X announces."}
+	th, err := p.Forecast(context.Background(), m, Options{FeeRate: 0.02, Bankroll: 1000, Resolved: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Samples: m1 outside .5, m1 inside .7, m2 outside .55; m2 inside answers
+	// bad JSON twice and is retried on m1 (.7) → median .625.
+	if len(th.Samples) != 4 || th.Samples[3].Err != "" || th.Samples[3].Model != "m1" || !strings.HasPrefix(th.Samples[3].Rationale, "(retry for m2)") || !near(th.PBlind, 0.625, 1e-9) {
+		t.Fatalf("samples: %+v pblind %v", th.Samples, th.PBlind)
+	}
+	if th.PMarket != 0.40 || th.BlendWeight != 0.3 || !near(th.PBlend, 0.3*0.625+0.7*0.40, 1e-4) {
+		t.Fatalf("blend: market %v w %v blend %v", th.PMarket, th.BlendWeight, th.PBlend)
+	}
+	// edge yes = 0.4675 - 0.41*1.02 = 0.0493 ≥ 0.03 → YES
+	if th.Side != "YES" || !near(th.EdgeYes, 0.0493, 1e-4) || th.SuggestedSpec == nil {
+		t.Fatalf("side %s edge %v", th.Side, th.EdgeYes)
+	}
+	for _, pr := range f.prompts {
+		if strings.Contains(pr, "62%") || strings.Contains(pr, "0.40") || strings.Contains(pr, "0.41") {
+			t.Fatalf("a prompt leaked the price: %s", pr)
+		}
+	}
+	if !strings.Contains(strings.Join(f.prompts, " "), "40% of staff") {
+		t.Fatal("non-odds numbers should survive the scrub")
+	}
+	for _, e := range th.Evidence {
+		if PredictionSite(e.URL) {
+			t.Fatalf("prediction-market page in evidence: %s", e.URL)
+		}
+	}
+	inv := th.Invalidations
+	if len(inv) != 4 || inv[0].MarketID != "100" || inv[0].Threshold != 0.30 || inv[1].MarketID != "200" || inv[2].Kind != "news" || !inv[2].Unresolved || inv[3].Date != "2026-11-30" {
+		t.Fatalf("invalidations: %+v", inv)
+	}
+	if !strings.Contains(strings.Join(th.Flags, " "), "uncalibrated: only 3") || th.DaysLeft != 77 {
+		t.Fatalf("flags %v days %v", th.Flags, th.DaysLeft)
+	}
+
+	// With a richer ask no side clears the bar after fees.
+	m.BestAsk, m.BestBid = 0.48, 0.46 // blend 0.5165 vs cost 0.4896: edge 0.027
+	if th, err := p.Forecast(context.Background(), m, Options{FeeRate: 0.02, Bankroll: 1000, Resolved: 40}); err != nil || th.Side != "PASS" || th.SuggestedSpec != nil {
+		t.Fatalf("expected PASS: %v %+v", err, th)
+	}
+
+	// With a lower ask the YES side clears the bar and gets a sized spec.
+	m.BestAsk, m.BestBid = 0.33, 0.31
+	th, err = p.Forecast(context.Background(), m, Options{FeeRate: 0.02, Bankroll: 1000, Resolved: 40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.Side != "YES" || th.SizeUSD <= 0 || th.SuggestedSpec == nil || th.SuggestedSpec.PrincipalUSD != th.SizeUSD {
+		t.Fatalf("side %s size %v spec %+v", th.Side, th.SizeUSD, th.SuggestedSpec)
+	}
+	if len(th.SuggestedSpec.Legs[0].ExitWhen) != 2 || th.SuggestedSpec.Legs[0].TimeExit == nil {
+		t.Fatalf("exits: %+v", th.SuggestedSpec.Legs[0])
+	}
+}

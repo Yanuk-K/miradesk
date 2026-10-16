@@ -33,18 +33,22 @@ type Client struct{ h *httpx.Client }
 func New(h *httpx.Client) *Client { return &Client{h: h} }
 
 type gammaEvent struct {
-	ID       string        `json:"id"`
-	Title    string        `json:"title"`
-	Slug     string        `json:"slug"`
-	EndDate  string        `json:"endDate"`
-	Closed   bool          `json:"closed"`
-	Volume24 venues.Num    `json:"volume24hr"`
-	Volume   venues.Num    `json:"volume"`
-	Liquid   venues.Num    `json:"liquidity"`
-	OI       venues.Num    `json:"openInterest"`
-	Comments int           `json:"commentCount"`
-	Markets  []gammaMarket `json:"markets"`
-	Tags     []struct {
+	ID       string     `json:"id"`
+	Title    string     `json:"title"`
+	Slug     string     `json:"slug"`
+	EndDate  string     `json:"endDate"`
+	Closed   bool       `json:"closed"`
+	Volume24 venues.Num `json:"volume24hr"`
+	Volume   venues.Num `json:"volume"`
+	Liquid   venues.Num `json:"liquidity"`
+	OI       venues.Num `json:"openInterest"`
+	Comments int        `json:"commentCount"`
+	NegRisk  bool       `json:"negRisk"`
+	// NegRiskAugmented events list only some outcomes (placeholders cover
+	// the rest), so their markets are exclusive but not exhaustive.
+	Augmented bool          `json:"negRiskAugmented"`
+	Markets   []gammaMarket `json:"markets"`
+	Tags      []struct {
 		Label string `json:"label"`
 		Slug  string `json:"slug"`
 	} `json:"tags"`
@@ -76,9 +80,24 @@ type gammaMarket struct {
 	AcceptOrders   bool           `json:"acceptingOrders"`
 	NegRisk        bool           `json:"negRisk"`
 	GroupItemTitle string         `json:"groupItemTitle"`
+	GameStart      string         `json:"gameStartTime"`
+	SportsType     string         `json:"sportsMarketType"`
 	OrderMinSize   venues.Num     `json:"orderMinSize"`
 	TickSize       venues.Num     `json:"orderPriceMinTickSize"`
 	Events         []gammaEvent   `json:"events"`
+	// Resolution (UMA optimistic oracle) and fees.
+	UMAStatus   string         `json:"umaResolutionStatus"`
+	UMAStatuses venues.StrList `json:"umaResolutionStatuses"`
+	UMABond     venues.Num     `json:"umaBond"`
+	UMAReward   venues.Num     `json:"umaReward"`
+	Liveness    venues.Num     `json:"customLiveness"`
+	ClosedTime  string         `json:"closedTime"`
+	UMAEndDate  string         `json:"umaEndDate"`
+	FeesEnabled bool           `json:"feesEnabled"`
+	FeeSchedule *struct {
+		Rate     float64 `json:"rate"`
+		Exponent float64 `json:"exponent"`
+	} `json:"feeSchedule"`
 }
 
 // Market is the normalized view used by tools, widgets and backtests.
@@ -114,6 +133,20 @@ type Market struct {
 	Description   string    `json:"description,omitempty"`
 	URL           string    `json:"url"`
 	EventComments int       `json:"event_comment_count,omitempty"`
+	Sports        bool      `json:"sports,omitempty"` // a game market (has a start time)
+	Tags          []string  `json:"tags,omitempty"`   // event tags, when the listing includes them
+	// UMA resolution as Gamma reports it: "proposed", "disputed" or
+	// "resolved" ("" before anyone proposes), each step so far, the
+	// proposer's bond and reward, and a custom liveness (0 = UMA's 2 hours).
+	UMAStatus   string   `json:"uma_status,omitempty"`
+	UMAHistory  []string `json:"uma_history,omitempty"`
+	UMABond     float64  `json:"uma_bond_usd,omitempty"`
+	UMAReward   float64  `json:"uma_reward_usd,omitempty"`
+	LivenessSec int      `json:"liveness_seconds,omitempty"`
+	ResolvedAt  string   `json:"resolved_at,omitempty"` // when it closed (RFC 3339)
+	// Polymarket's taker fee: shares × FeeRate × (p(1−p))^FeeExponent.
+	FeeRate     float64 `json:"fee_rate,omitempty"`
+	FeeExponent float64 `json:"fee_exponent,omitempty"`
 }
 
 func normalize(m gammaMarket, ev *gammaEvent) Market {
@@ -125,6 +158,21 @@ func normalize(m gammaMarket, ev *gammaEvent) Market {
 		Volume: m.Volume.F(), Volume24h: m.Volume24h.F(), Liquidity: m.Liquidity.F(),
 		EndDate: m.EndDate, Active: m.Active, Closed: m.Closed, NegRisk: m.NegRisk,
 		MinOrderSize: m.OrderMinSize.F(), TickSize: m.TickSize.F(), Description: m.Description,
+		Sports:    m.GameStart != "" || m.SportsType != "",
+		UMAStatus: m.UMAStatus, UMAHistory: m.UMAStatuses, UMABond: m.UMABond.F(), UMAReward: m.UMAReward.F(),
+		LivenessSec: int(m.Liveness.F()),
+	}
+	for _, t := range []string{m.ClosedTime, m.UMAEndDate} {
+		if ts, ok := ParseTime(t); ok {
+			out.ResolvedAt = ts.UTC().Format(time.RFC3339)
+			break
+		}
+	}
+	if m.FeesEnabled && m.FeeSchedule != nil && m.FeeSchedule.Rate > 0 {
+		out.FeeRate, out.FeeExponent = m.FeeSchedule.Rate, m.FeeSchedule.Exponent
+		if out.FeeExponent <= 0 {
+			out.FeeExponent = 1
+		}
 	}
 	for _, p := range m.OutcomePrices {
 		out.Prices = append(out.Prices, venues.ParseF(p))
@@ -137,6 +185,9 @@ func normalize(m gammaMarket, ev *gammaEvent) Market {
 	}
 	if ev != nil {
 		out.EventID, out.EventTitle, out.EventSlug, out.EventComments = ev.ID, ev.Title, ev.Slug, ev.Comments
+		for _, t := range ev.Tags {
+			out.Tags = append(out.Tags, t.Slug)
+		}
 		if ev.Closed {
 			out.Closed = true
 		}
@@ -281,6 +332,108 @@ func (c *Client) MarketsByID(ctx context.Context, ids []string) ([]Market, error
 	return out, nil
 }
 
+// MarketsByIDAny is MarketsByID including closed (resolved) markets, which
+// Gamma leaves out unless asked for with closed=true.
+func (c *Client) MarketsByIDAny(ctx context.Context, ids []string) ([]Market, error) {
+	out, err := c.MarketsByID(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	got := map[string]bool{}
+	for _, m := range out {
+		got[m.ID] = true
+	}
+	q := url.Values{"closed": {"true"}}
+	n := 0
+	for _, id := range ids {
+		if !got[id] {
+			q.Add("id", id)
+			n++
+		}
+	}
+	if n == 0 {
+		return out, nil
+	}
+	q.Set("limit", strconv.Itoa(n))
+	var ms []gammaMarket
+	if err := c.gamma(ctx, "/markets", q, 10*time.Minute, &ms); err != nil {
+		return out, nil
+	}
+	for _, m := range ms {
+		out = append(out, normalize(m, nil))
+	}
+	return out, nil
+}
+
+// MarketsByToken finds markets (open or closed) by CLOB token id.
+func (c *Client) MarketsByToken(ctx context.Context, tokens []string) ([]Market, error) {
+	var out []Market
+	for _, closed := range []string{"false", "true"} {
+		q := url.Values{"closed": {closed}, "limit": {strconv.Itoa(len(tokens))}}
+		for _, t := range tokens {
+			q.Add("clob_token_ids", t)
+		}
+		var ms []gammaMarket
+		if err := c.gamma(ctx, "/markets", q, 10*time.Minute, &ms); err != nil {
+			return out, err
+		}
+		for _, m := range ms {
+			out = append(out, normalize(m, nil))
+		}
+	}
+	return out, nil
+}
+
+// Event is an open event with its markets (scanners).
+type Event struct {
+	ID        string   `json:"id"`
+	Title     string   `json:"title"`
+	Slug      string   `json:"slug"`
+	EndDate   string   `json:"end_date"`
+	NegRisk   bool     `json:"neg_risk"`  // markets are mutually exclusive
+	Augmented bool     `json:"augmented"` // …but not exhaustive
+	Tags      []string `json:"tags"`
+	Volume24h float64  `json:"volume_24h"`
+	Liquidity float64  `json:"liquidity"`
+	Markets   []Market `json:"markets"`
+	URL       string   `json:"url"`
+}
+
+// Events lists open events by 24h volume (pages of 100).
+func (c *Client) Events(ctx context.Context, limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	var out []Event
+	for offset := 0; offset < limit; offset += 100 {
+		q := url.Values{"active": {"true"}, "closed": {"false"}, "order": {"volume24hr"}, "ascending": {"false"},
+			"limit": {strconv.Itoa(min(100, limit-offset))}, "offset": {strconv.Itoa(offset)}}
+		var evs []gammaEvent
+		if err := c.gamma(ctx, "/events", q, 2*time.Minute, &evs); err != nil {
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, err
+		}
+		for i := range evs {
+			ev := &evs[i]
+			e := Event{ID: ev.ID, Title: ev.Title, Slug: ev.Slug, EndDate: ev.EndDate, NegRisk: ev.NegRisk, Augmented: ev.Augmented,
+				Volume24h: ev.Volume24.F(), Liquidity: ev.Liquid.F(), URL: "https://polymarket.com/event/" + ev.Slug}
+			for _, t := range ev.Tags {
+				e.Tags = append(e.Tags, t.Slug)
+			}
+			for _, m := range ev.Markets {
+				e.Markets = append(e.Markets, normalize(m, ev))
+			}
+			out = append(out, e)
+		}
+		if len(evs) < 100 {
+			break
+		}
+	}
+	return out, nil
+}
+
 // Resolve accepts a Gamma market id, a market or event slug, a condition id
 // (0x…), a CLOB token id or a polymarket.com URL.
 func (c *Client) Resolve(ctx context.Context, ref string) (*Market, error) {
@@ -306,6 +459,13 @@ func (c *Client) Resolve(ctx context.Context, ref string) (*Market, error) {
 	}
 	if err := c.gamma(ctx, "/markets", q, 30*time.Second, &ms); err != nil {
 		return nil, err
+	}
+	if len(ms) == 0 { // Gamma leaves closed markets out unless asked
+		q.Set("closed", "true")
+		if err := c.gamma(ctx, "/markets", q, 10*time.Minute, &ms); err != nil {
+			ms = nil
+		}
+		q.Del("closed")
 	}
 	if len(ms) == 0 && q.Has("slug") {
 		// Might be an event slug: return its highest-volume open market.
@@ -380,15 +540,30 @@ func (c *Client) History(ctx context.Context, tokenID, interval string, fidelity
 }
 
 // HistoryRange fetches [start,end] (unix seconds) at fidelity minutes.
+// The CLOB rejects startTs/endTs ranges longer than about 15 days ("interval
+// is too long"), so longer ranges are fetched in 14-day chunks.
+const historyChunk = 14 * 24 * 3600
+
 func (c *Client) HistoryRange(ctx context.Context, tokenID string, start, end int64, fidelity int) ([]PricePoint, error) {
-	var res struct {
-		History []PricePoint `json:"history"`
+	var out []PricePoint
+	last := int64(-1)
+	for from := start; from < end; from += historyChunk {
+		to := min(from+historyChunk, end)
+		var res struct {
+			History []PricePoint `json:"history"`
+		}
+		q := url.Values{"market": {tokenID}, "startTs": {strconv.FormatInt(from, 10)}, "endTs": {strconv.FormatInt(to, 10)}, "fidelity": {strconv.Itoa(max(fidelity, 1))}}
+		if err := c.h.JSON(ctx, httpx.Req{URL: ClobURL + "/prices-history", Query: q, TTL: 5 * time.Minute}, &res); err != nil {
+			return nil, err
+		}
+		for _, p := range res.History {
+			if p.T > last { // chunks share their edges
+				out = append(out, p)
+				last = p.T
+			}
+		}
 	}
-	q := url.Values{"market": {tokenID}, "startTs": {strconv.FormatInt(start, 10)}, "endTs": {strconv.FormatInt(end, 10)}, "fidelity": {strconv.Itoa(max(fidelity, 1))}}
-	if err := c.h.JSON(ctx, httpx.Req{URL: ClobURL + "/prices-history", Query: q, TTL: 5 * time.Minute}, &res); err != nil {
-		return nil, err
-	}
-	return res.History, nil
+	return out, nil
 }
 
 type Level struct {

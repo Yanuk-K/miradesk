@@ -44,6 +44,15 @@ func allTools() []*Tool {
 	ts = append(ts, strategyTools()...)
 	ts = append(ts, miscTools()...)
 	ts = append(ts, dashboardTools()...)
+	ts = append(ts, chartTools()...)
+	ts = append(ts, queryTools()...)
+	ts = append(ts, runTools()...)
+	ts = append(ts, thesisTools()...)
+	ts = append(ts, oppTools()...)
+	ts = append(ts, flowTools()...)
+	ts = append(ts, calendarTools()...)
+	ts = append(ts, preflightTools()...)
+	ts = append(ts, kalshiTools()...)
 	return ts
 }
 

@@ -102,3 +102,41 @@ func TestStdioTransport(t *testing.T) {
 		t.Fatalf("want 2 responses (notification gets none), got %d: %s", len(lines), out.String())
 	}
 }
+
+func TestMCPAppsChart(t *testing.T) {
+	s := newServer(t)
+	_, out := rpc(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	var chart map[string]any
+	for _, x := range out["result"].(map[string]any)["tools"].([]any) {
+		if tl := x.(map[string]any); tl["name"] == "render_chart" {
+			chart = tl
+		}
+	}
+	if chart == nil {
+		t.Fatal("render_chart missing from tools/list")
+	}
+	if uri := chart["_meta"].(map[string]any)["ui"].(map[string]any)["resourceUri"]; uri != chartURI {
+		t.Fatalf("ui link: %v", uri)
+	}
+	if _, has := chart["inputSchema"].(map[string]any)["properties"].(map[string]any)["source"]; has {
+		t.Fatal("MCP charts take inline data, not dataset ids")
+	}
+	_, out = rpc(t, s, `{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"ui://miradesk/chart.html"}}`)
+	c := out["result"].(map[string]any)["contents"].([]any)[0].(map[string]any)
+	if c["mimeType"] != "text/html;profile=mcp-app" || !strings.Contains(c["text"].(string), "ui/initialize") || !strings.Contains(c["text"].(string), "ui/notifications/tool-result") {
+		t.Fatalf("resource: %v", c["mimeType"])
+	}
+	if csp := c["_meta"].(map[string]any)["ui"].(map[string]any)["csp"].(map[string]any)["resourceDomains"].([]any); csp[0] != "https://cdn.jsdelivr.net" {
+		t.Fatalf("csp: %v", csp)
+	}
+	_, out = rpc(t, s, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"render_chart","arguments":{"title":"t","type":"bar","x":"k","y":"v","data":[{"k":"a","v":1},{"k":"b","v":-2}]}}}`)
+	res := out["result"].(map[string]any)
+	fig := res["structuredContent"].(map[string]any)["figure"].(map[string]any)
+	if res["isError"] != false || len(fig["data"].([]any)) != 1 || !strings.Contains(res["content"].([]any)[0].(map[string]any)["text"].(string), `"series"`) {
+		t.Fatalf("call: %v", res)
+	}
+	_, out = rpc(t, s, `{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"ui://nope"}}`)
+	if out["error"] == nil {
+		t.Fatal("unknown resource should error")
+	}
+}

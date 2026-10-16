@@ -100,9 +100,17 @@ func (c *Client) Do(ctx context.Context, r Req) ([]byte, error) {
 	}
 	key := r.Method + " " + u + " " + string(body)
 	if r.TTL > 0 {
-		return c.cache.GetOrLoad(key, r.TTL, func() ([]byte, error) { return c.do(ctx, r, u, body) })
+		v, at, err := c.cache.GetOrLoadAt(key, r.TTL, func() ([]byte, error) { return c.do(ctx, r, u, body) })
+		if err == nil {
+			Note(ctx, at)
+		}
+		return v, err
 	}
-	return c.do(ctx, r, u, body)
+	v, err := c.do(ctx, r, u, body)
+	if err == nil {
+		Note(ctx, time.Now())
+	}
+	return v, err
 }
 
 func (c *Client) do(ctx context.Context, r Req, u string, body []byte) ([]byte, error) {

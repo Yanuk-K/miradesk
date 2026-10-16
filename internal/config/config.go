@@ -56,6 +56,7 @@ type Config struct {
 	SECUserAgent string // SEC EDGAR requires "Name email@example.com"
 
 	WatchInterval time.Duration
+	OppsInterval  time.Duration // opportunity scanner; 0 disables
 	LogLevel      string
 }
 
@@ -103,6 +104,7 @@ func Load() Config {
 		SECUserAgent: env("SEC_USER_AGENT", ""),
 
 		WatchInterval: time.Duration(envInt("MMR_WATCH_INTERVAL_MINUTES", 60)) * time.Minute,
+		OppsInterval:  time.Duration(envInt("MMR_OPPS_INTERVAL_MINUTES", 15)) * time.Minute,
 		LogLevel:      env("MMR_LOG_LEVEL", "info"),
 	}
 	if !slices.Contains(c.LLMModels, c.LLMModel) {
@@ -138,8 +140,8 @@ func list(s string) []string {
 // loadDotEnv sets variables from a KEY=VALUE file without overriding the real
 // environment. Missing file is fine.
 // homeDir is where .env and data/ live: the working directory when it has a
-// .env, else the project the binary was built into (bin/mmr -> ..), so MCP
-// clients that launch "mmr mcp" from elsewhere still find the configuration.
+// .env, else the project the binary was built into (bin/miradesk -> ..), so MCP
+// clients that launch "miradesk mcp" from elsewhere still find the configuration.
 func homeDir() string {
 	if _, err := os.Stat(".env"); err == nil {
 		return "."

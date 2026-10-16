@@ -9,7 +9,7 @@ func TestCatalogIsConsistent(t *testing.T) {
 	s := &Server{}
 	defs := s.Defs()
 	ids, endpoints := map[string]bool{}, map[string]bool{}
-	valid := map[string]bool{"table": true, "chart": true, "markdown": true, "metric": true, "newsfeed": true}
+	valid := map[string]bool{"table": true, "chart": true, "markdown": true, "metric": true, "newsfeed": true, "lwc": true}
 	for _, d := range defs {
 		if ids[d.ID] || endpoints[d.Endpoint] {
 			t.Errorf("duplicate id/endpoint %s %s", d.ID, d.Endpoint)

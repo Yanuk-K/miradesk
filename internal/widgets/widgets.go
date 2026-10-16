@@ -15,25 +15,40 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Yanuk-K/miradesk/internal/account"
 	"github.com/Yanuk-K/miradesk/internal/backtest"
+	"github.com/Yanuk-K/miradesk/internal/calendar"
 	"github.com/Yanuk-K/miradesk/internal/fred"
 	"github.com/Yanuk-K/miradesk/internal/httpx"
+	"github.com/Yanuk-K/miradesk/internal/links"
 	"github.com/Yanuk-K/miradesk/internal/markets"
+	"github.com/Yanuk-K/miradesk/internal/opps"
 	"github.com/Yanuk-K/miradesk/internal/quant"
 	"github.com/Yanuk-K/miradesk/internal/research"
+	"github.com/Yanuk-K/miradesk/internal/runs"
 	"github.com/Yanuk-K/miradesk/internal/sec"
 	"github.com/Yanuk-K/miradesk/internal/store"
+	"github.com/Yanuk-K/miradesk/internal/thesis"
 	"github.com/Yanuk-K/miradesk/internal/venues/basestocks"
 	"github.com/Yanuk-K/miradesk/internal/venues/hyperliquid"
+	"github.com/Yanuk-K/miradesk/internal/venues/kalshi"
 	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
 )
 
 type Server struct {
-	M     *markets.Hub
-	R     *research.Hub
-	Store *store.Store
-	FRED  *fred.Client
-	SEC   *sec.Client
+	M          *markets.Hub
+	R          *research.Hub
+	Store      *store.Store
+	FRED       *fred.Client
+	SEC        *sec.Client
+	Runs       *runs.Book    // Miramarket run history (nil without the CLI)
+	Theses     *thesis.Repo  // tracked theses
+	Opps       *opps.Repo    // opportunity inbox
+	OppScanner *opps.Scanner // for the scanner's status
+	Calendar   *calendar.Calendar
+	Account    *account.Book // holdings across the proxy and owner wallets
+	Kalshi     *kalshi.Client
+	Links      *links.Labeler
 }
 
 type Param struct {
@@ -166,7 +181,7 @@ func (s *Server) Defs() []*Def {
 	for _, k := range keys {
 		categories = append(categories, Option{strings.ToUpper(k[:1]) + k[1:], k})
 	}
-	return []*Def{
+	return append([]*Def{
 		{ID: "mm_pm_top", Name: "Polymarket — Top Markets", Description: "Open Polymarket markets ranked by 24h volume, liquidity or end date, with implied probability and 1-day change.",
 			Category: "Miramarket", SubCategory: "Polymarket", Type: "table", Endpoint: "widgets/pm/top", GridData: grid(40, 14), Source: []string{"Polymarket"},
 			Params: []Param{{Name: "category", Value: "", Label: "Category", Type: "text", Options: categories},
@@ -174,7 +189,7 @@ func (s *Server) Defs() []*Def {
 				{Name: "limit", Value: 50, Label: "Rows", Type: "number"}, groupParam("market", "")},
 			Data: cols(col("question", "Market", "text", append([]any{"pinned", "left", "width", 380}, sendToAgent("Research the Polymarket market **{question}** (id {id}): current odds, recent news and social sentiment, and whether there is an edge worth a Miramarket strategy.")...)...),
 				col("yes_pct", "Yes %", "number"), col("change_1d_pts", "1d Δ pts", "number", "renderFn", "greenRed"),
-				col("volume_24h", "Vol 24h $", "number", "formatterFn", "int"), col("liquidity", "Liquidity $", "number", "formatterFn", "int"), col("end", "Ends", "dateString"),
+				col("volume_24h", "Vol 24h $", "number", "formatterFn", "int"), col("liquidity", "Liquidity $", "number", "formatterFn", "int"), col("end", "Ends", "dateString"), col("uma", "Resolution", "text"),
 				col("id", "Market ID", "text", groupBy("market", "id")...)),
 			Refetch: 60000, handler: s.pmTop},
 		{ID: "mm_pm_search", Name: "Polymarket — Search", Description: "Search open Polymarket markets by keyword.", Category: "Miramarket", SubCategory: "Polymarket",
@@ -182,11 +197,11 @@ func (s *Server) Defs() []*Def {
 			Params: []Param{{Name: "query", Value: "bitcoin", Label: "Query", Type: "text"}, groupParam("market", "")},
 			Data: cols(col("question", "Market", "text", append([]any{"pinned", "left", "width", 380}, sendToAgent("Research the Polymarket market **{question}** (id {id}): current odds, recent news and social sentiment, and whether there is an edge worth a Miramarket strategy.")...)...),
 				col("yes_pct", "Yes %", "number"), col("change_1d_pts", "1d Δ pts", "number", "renderFn", "greenRed"),
-				col("volume_24h", "Vol 24h $", "number", "formatterFn", "int"), col("liquidity", "Liquidity $", "number", "formatterFn", "int"), col("end", "Ends", "dateString"),
+				col("volume_24h", "Vol 24h $", "number", "formatterFn", "int"), col("liquidity", "Liquidity $", "number", "formatterFn", "int"), col("end", "Ends", "dateString"), col("uma", "Resolution", "text"),
 				col("id", "Market ID", "text", groupBy("market", "id")...)),
 			handler: s.pmSearch},
 		{ID: "mm_pm_chart", Name: "Polymarket — Probability Chart", Description: "Implied probability history for a Polymarket outcome (market id, slug or URL).",
-			Category: "Miramarket", SubCategory: "Polymarket", Type: "chart", Endpoint: "widgets/pm/chart", GridData: grid(20, 12), Source: []string{"Polymarket"},
+			Category: "Miramarket", SubCategory: "Polymarket", Type: "lwc", Endpoint: "widgets/pm/chart", GridData: grid(20, 12), Source: []string{"Polymarket"},
 			Params: []Param{{Name: "market", Value: "", Label: "Market (id / slug / URL)", Type: "text"}, {Name: "outcome", Value: "", Label: "Outcome", Type: "text"},
 				{Name: "interval", Value: "1w", Label: "Window", Type: "text", Options: opts("1 hour=1h", "6 hours=6h", "1 day=1d", "1 week=1w", "1 month=1m", "All=max")}},
 			Refetch: 60000, handler: s.pmChart},
@@ -196,14 +211,18 @@ func (s *Server) Defs() []*Def {
 		{ID: "mm_pm_comments", Name: "Polymarket — Comments", Description: "Latest comments on a market's event (crowd chatter).", Category: "Miramarket", SubCategory: "Polymarket",
 			Type: "newsfeed", Endpoint: "widgets/pm/comments", GridData: grid(14, 14), Source: []string{"Polymarket"},
 			Params: []Param{{Name: "market", Value: "", Label: "Market", Type: "text"}}, handler: s.pmComments},
-		{ID: "mm_hl_perps", Name: "Hyperliquid — Perps Screener", Description: "All Hyperliquid perps: mark, 24h change, funding APR, open interest, volume, max leverage.",
+		{ID: "mm_hl_perps", Name: "Hyperliquid — Perps Screener", Description: "Hyperliquid perps on the main dex and the HIP-3 builder dexes (xyz stocks, indices, commodities, FX, rates, pre-IPO): mark, 24h change, funding APR, open interest, volume, max leverage, taker fee.",
 			Category: "Miramarket", SubCategory: "Hyperliquid", Type: "table", Endpoint: "widgets/hl/perps", GridData: grid(40, 14), Source: []string{"Hyperliquid"},
-			Params: []Param{{Name: "sort", Value: "volume", Label: "Sort", Type: "text", Options: opts("Volume=volume", "Open interest=oi", "Funding APR=funding", "|Funding|=abs_funding", "24h change=change", "|24h change|=abs_change")}, groupParam("coin", "BTC")},
-			Data: cols(col("coin", "Coin", "text", append([]any{"pinned", "left"}, groupBy("coin", "coin")...)...), col("mark", "Mark", "number"), col("change_24h_pct", "24h %", "number", "renderFn", "greenRed"),
-				col("funding_apr_pct", "Funding APR %", "number", "renderFn", "greenRed"), col("oi_usd_m", "OI $M", "number"), col("volume_24h_usd_m", "Vol 24h $M", "number"), col("max_leverage", "Max lev", "number")),
+			Params: []Param{{Name: "sort", Value: "volume", Label: "Sort", Type: "text", Options: opts("Volume=volume", "Open interest=oi", "Funding APR=funding", "|Funding|=abs_funding", "24h change=change", "|24h change|=abs_change")},
+				dexParam(), {Name: "category", Value: "all", Label: "Category", Type: "text", Options: opts("All=all", "Crypto=crypto", "Stocks=stocks", "Indices=indices", "Commodities=commodities", "FX=fx", "Rates=rates", "Pre-IPO=preipo")},
+				groupParam("coin", "BTC")},
+			Data: cols(col("coin", "Coin", "text", append([]any{"pinned", "left"}, groupBy("coin", "coin")...)...), col("dex", "Dex", "text"), col("category", "Category", "text"),
+				col("mark", "Mark", "number"), col("change_24h_pct", "24h %", "number", "renderFn", "greenRed"),
+				col("funding_apr_pct", "Funding APR %", "number", "renderFn", "greenRed"), col("oi_usd_m", "OI $M", "number"), col("volume_24h_usd_m", "Vol 24h $M", "number"), col("max_leverage", "Max lev", "number"),
+				col("taker_fee_bps", "Taker bps", "number"), col("margin", "Margin", "text")),
 			Refetch: 30000, handler: s.hlPerps},
 		{ID: "mm_hl_chart", Name: "Hyperliquid — Candles", Description: "Candlestick chart with volume and SMA20/50 for a Hyperliquid perp.", Category: "Miramarket", SubCategory: "Hyperliquid",
-			Type: "chart", Endpoint: "widgets/hl/chart", GridData: grid(24, 14), Source: []string{"Hyperliquid"},
+			Type: "lwc", Endpoint: "widgets/hl/chart", GridData: grid(24, 14), Source: []string{"Hyperliquid"},
 			Params: []Param{{Name: "coin", Value: "BTC", Label: "Coin", Type: "text"}, {Name: "interval", Value: "1h", Label: "Interval", Type: "text", Options: opts("5m", "15m", "1h", "4h", "1d")},
 				{Name: "days", Value: 7, Label: "Days", Type: "number"}}, Refetch: 60000, handler: s.hlChart},
 		{ID: "mm_hl_funding", Name: "Hyperliquid — Funding", Description: "Hourly funding (annualized) history for a perp.", Category: "Miramarket", SubCategory: "Hyperliquid",
@@ -215,8 +234,8 @@ func (s *Server) Defs() []*Def {
 			Data: cols(col("token", "Token", "text", append([]any{"pinned", "left"}, groupBy("symbol", "token")...)...), col("name", "Name", "text"), col("token_price", "Token $", "number"), col("oracle_price", "Oracle $", "number"),
 				col("premium_bps", "Premium bps", "number", "renderFn", "greenRed"), col("oracle_age_h", "Oracle age h", "number"), col("source", "Condition price", "text"), col("tradable", "Tradable", "boolean")),
 			Refetch: 30000, handler: s.stocks},
-		{ID: "mm_stock_chart", Name: "Tokenized Stocks — Chart", Description: "Token (on-chain pool) vs underlying equity price.", Category: "Miramarket", SubCategory: "Stocks",
-			Type: "chart", Endpoint: "widgets/stocks/chart", GridData: grid(20, 12), Source: []string{"GeckoTerminal", "Yahoo Finance"},
+		{ID: "mm_stock_chart", Name: "Tokenized Stocks — Chart", Description: "Token (on-chain pool) vs underlying equity price, with the HIP-3 perp that trades through nights and weekends.", Category: "Miramarket", SubCategory: "Stocks",
+			Type: "chart", Endpoint: "widgets/stocks/chart", GridData: grid(20, 12), Source: []string{"GeckoTerminal", "Yahoo Finance", "Hyperliquid"},
 			Params: []Param{{Name: "symbol", Value: "TSLA", Label: "Stock", Type: "text", Options: stockOptions()}, {Name: "days", Value: 7, Label: "Days", Type: "number"}}, handler: s.stockChart},
 		{ID: "mm_news", Name: "News Feed", Description: "Google News + crypto outlets for a topic.", Category: "Miramarket", SubCategory: "Research",
 			Type: "newsfeed", Endpoint: "widgets/research/news", GridData: grid(14, 18), Source: []string{"Google News", "CoinDesk", "Cointelegraph", "Decrypt", "The Block"},
@@ -291,7 +310,16 @@ func (s *Server) Defs() []*Def {
 				col("eps_diluted", "EPS (dil.)", "number", "renderFn", "greenRed"), col("free_cash_flow_m", "FCF $M", "number", "renderFn", "greenRed"),
 				col("cash_m", "Cash $M", "number"), col("long_term_debt_m", "LT debt $M", "number")),
 			Refetch: 21600000, handler: s.secFinancials},
+	}, s.extraDefs()...)
+}
+
+// extraDefs are the widget families kept in their own files.
+func (s *Server) extraDefs() []*Def {
+	var out []*Def
+	for _, f := range []func() []*Def{s.runDefs, s.thesisDefs, s.oppDefs, s.flowDefs, s.calendarDefs, s.mapDefs, s.liveDefs, s.accountDefs, s.preflightDefs, s.replayDefs, s.qualityDefs, s.kalshiDefs, s.basisDefs} {
+		out = append(out, f()...)
 	}
+	return out
 }
 
 func stockOptions() []Option {
@@ -320,10 +348,21 @@ func (s *Server) Register(mux *http.ServeMux, wrap func(http.HandlerFunc) http.H
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 			defer cancel()
+			ctx, asOf := httpx.WithAsOf(ctx)
 			v, err := d.handler(ctx, q)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"detail": err.Error()})
 				return
+			}
+			// Freshness for the widget badge: when the oldest upstream data
+			// behind this response was fetched, and where it came from.
+			at, ok := asOf.Time()
+			if !ok {
+				at = time.Now()
+			}
+			w.Header().Set("X-As-Of", at.UTC().Format(time.RFC3339))
+			if len(d.Source) > 0 {
+				w.Header().Set("X-Source", strings.Join(d.Source, ", "))
 			}
 			writeJSON(w, http.StatusOK, v)
 		}))
@@ -366,6 +405,12 @@ func (s *Server) options(w http.ResponseWriter, r *http.Request) {
 		for _, x := range rows {
 			out = append(out, Option{Label: x.Title + " · " + x.CreatedAt.Format("2006-01-02"), Value: x.ID})
 		}
+	case "runs":
+		out = s.runOptions(ctx)
+	case "theses":
+		out = s.thesisOptions(ctx)
+	case "opps":
+		out = s.oppOptions(ctx)
 	case "subjects":
 		ws, _ := s.Store.Watchlist(ctx)
 		for _, x := range ws {
@@ -402,7 +447,7 @@ func pmRows(ms []polymarket.Market) []map[string]any {
 			end = end[:10]
 		}
 		rows = append(rows, map[string]any{"question": m.Question, "yes_pct": r2(m.YesPrice * 100), "change_1d_pts": r2(m.Change1d * 100),
-			"volume_24h": math.Round(m.Volume24h), "liquidity": math.Round(m.Liquidity), "end": end, "id": m.ID, "url": m.URL})
+			"volume_24h": math.Round(m.Volume24h), "liquidity": math.Round(m.Liquidity), "end": end, "uma": m.UMAStatus, "id": m.ID, "url": m.URL})
 	}
 	return rows
 }
@@ -451,30 +496,6 @@ func outcomeIndex(m *polymarket.Market, outcome string) int {
 	return 0
 }
 
-func (s *Server) pmChart(ctx context.Context, q query) (any, error) {
-	m, err := s.resolvePM(ctx, q.s("market", ""))
-	if err != nil {
-		return nil, err
-	}
-	idx := outcomeIndex(m, q.s("outcome", ""))
-	if idx >= len(m.TokenIDs) {
-		return nil, fmt.Errorf("no token for outcome")
-	}
-	pts, err := s.M.PM.History(ctx, m.TokenIDs[idx], q.s("interval", "1w"), 0)
-	if err != nil {
-		return nil, err
-	}
-	x := make([]string, len(pts))
-	y := make([]float64, len(pts))
-	for i, p := range pts {
-		x[i], y[i] = time.Unix(p.T, 0).UTC().Format(time.RFC3339), r2(p.P*100)
-	}
-	f := newFig(q.theme, short(m.Question, 80))
-	f.line(q.theme, "P("+m.Outcomes[idx]+") %", x, y, 0, map[string]any{"fill": "tozeroy", "fillcolor": "rgba(96,165,250,0.08)"})
-	f.Layout["yaxis"].(map[string]any)["ticksuffix"] = "%"
-	return f, nil
-}
-
 func (s *Server) pmBook(ctx context.Context, q query) (any, error) {
 	m, err := s.resolvePM(ctx, q.s("market", ""))
 	if err != nil {
@@ -496,7 +517,7 @@ func (s *Server) pmBook(ctx context.Context, q query) (any, error) {
 		}
 		rows = append(rows, row)
 	}
-	return rows, nil
+	return map[string]any{"rows": rows, "_live": map[string]any{"topics": []string{"pm:book:" + m.TokenIDs[idx]}, "mode": "book", "level": true}}, nil
 }
 
 func (s *Server) pmComments(ctx context.Context, q query) (any, error) {
@@ -517,11 +538,17 @@ func (s *Server) pmComments(ctx context.Context, q query) (any, error) {
 
 // ---------- Hyperliquid ----------
 
+// dexParam picks the perp dexes a widget lists.
+func dexParam() Param {
+	return Param{Name: "dex", Value: "all", Label: "Dex", Type: "text", Options: opts("All dexes=all", "Main (crypto)=main", "HIP-3 only=hip3", "xyz", "para", "mkts", "io")}
+}
+
 func (s *Server) hlPerps(ctx context.Context, q query) (any, error) {
 	ps, err := s.M.HL.Perps(ctx)
 	if err != nil {
 		return nil, err
 	}
+	ps = hyperliquid.FilterCategory(hyperliquid.FilterDex(ps, q.s("dex", "all")), q.s("category", "all"))
 	key := map[string]func(p hyperliquid.Perp) float64{
 		"oi": func(p hyperliquid.Perp) float64 { return p.OIUSD }, "funding": func(p hyperliquid.Perp) float64 { return p.FundingAPR },
 		"abs_funding": func(p hyperliquid.Perp) float64 { return math.Abs(p.FundingAPR) }, "change": func(p hyperliquid.Perp) float64 { return p.Change24hPct },
@@ -532,40 +559,17 @@ func (s *Server) hlPerps(ctx context.Context, q query) (any, error) {
 	}
 	rows := make([]map[string]any, 0, len(ps))
 	for _, p := range ps {
-		rows = append(rows, map[string]any{"coin": p.Coin, "mark": p.MarkPx, "change_24h_pct": p.Change24hPct, "funding_apr_pct": p.FundingAPR,
-			"oi_usd_m": r2(p.OIUSD / 1e6), "volume_24h_usd_m": r2(p.Volume24hUSD / 1e6), "max_leverage": p.MaxLeverage})
+		dex, margin := p.Dex, "cross"
+		if dex == "" {
+			dex = "main"
+		}
+		if p.Isolated() {
+			margin = "isolated"
+		}
+		rows = append(rows, map[string]any{"coin": p.Coin, "dex": dex, "category": p.Category, "mark": p.MarkPx, "change_24h_pct": p.Change24hPct, "funding_apr_pct": p.FundingAPR,
+			"oi_usd_m": r2(p.OIUSD / 1e6), "volume_24h_usd_m": r2(p.Volume24hUSD / 1e6), "max_leverage": p.MaxLeverage, "taker_fee_bps": p.TakerFeeBps, "margin": margin})
 	}
 	return rows, nil
-}
-
-func (s *Server) hlChart(ctx context.Context, q query) (any, error) {
-	coin, _, err := s.M.HL.NormalizeCoin(ctx, q.s("coin", "BTC"))
-	if err != nil {
-		return nil, err
-	}
-	iv := q.s("interval", "1h")
-	end := time.Now()
-	cs, err := s.M.HL.Candles(ctx, coin, iv, end.Add(-time.Duration(q.f("days", 7)*24*float64(time.Hour))), end)
-	if err != nil {
-		return nil, err
-	}
-	n := len(cs)
-	x, o, h, l, c, v := make([]string, n), make([]float64, n), make([]float64, n), make([]float64, n), make([]float64, n), make([]float64, n)
-	for i, k := range cs {
-		x[i], o[i], h[i], l[i], c[i], v[i] = time.UnixMilli(k.T).UTC().Format(time.RFC3339), k.Open, k.High, k.Low, k.Close, k.Volume*k.Close
-	}
-	f := newFig(q.theme, coin+"-PERP "+iv)
-	f.Data = append(f.Data, map[string]any{"type": "candlestick", "name": coin, "x": x, "open": o, "high": h, "low": l, "close": c,
-		"increasing": map[string]any{"line": map[string]any{"color": "#22c55e"}}, "decreasing": map[string]any{"line": map[string]any{"color": "#ef4444"}}})
-	f.line(q.theme, "SMA20", x, quant.SMA(c, 20), 1, nil)
-	f.line(q.theme, "SMA50", x, quant.SMA(c, 50), 4, nil)
-	f.bar(q.theme, "Volume $", x, v, nil, map[string]any{"yaxis": "y2", "opacity": 0.35})
-	f.Layout["xaxis"].(map[string]any)["rangeslider"] = map[string]any{"visible": false}
-	f.Layout["yaxis"].(map[string]any)["domain"] = []float64{0.25, 1}
-	y2 := copyMap(f.Layout["yaxis"].(map[string]any))
-	y2["domain"] = []float64{0, 0.2}
-	f.Layout["yaxis2"] = y2
-	return f, nil
 }
 
 func (s *Server) hlFunding(ctx context.Context, q query) (any, error) {
@@ -793,6 +797,18 @@ func (s *Server) stockChart(ctx context.Context, q query) (any, error) {
 			}
 		}
 		f.line(q.theme, t.Underlying+" (Nasdaq/NYSE)", x, y, 1, map[string]any{"mode": "lines+markers", "marker": map[string]any{"size": 3}})
+	}
+	// The HIP-3 perp trades through nights and weekends.
+	if p, ok := s.M.StockPerp(ctx, t.Underlying); ok {
+		end := time.Now()
+		if cs, err := s.M.HL.Candles(ctx, p.Coin, "1h", end.Add(-time.Duration(days*24*float64(time.Hour))), end); err == nil && len(cs) > 0 {
+			x, y := make([]string, len(cs)), make([]float64, len(cs))
+			for i, c := range cs {
+				x[i], y[i] = time.UnixMilli(c.T).UTC().Format(time.RFC3339), c.Close // bar open, like the other series
+			}
+			_, _, pal := palette(q.theme)
+			f.line(q.theme, p.Coin+" perp (24/7)", x, y, 2, map[string]any{"line": map[string]any{"color": pal[2%len(pal)], "width": 1.4, "dash": "dot"}})
+		}
 	}
 	if len(f.Data) == 0 {
 		return nil, fmt.Errorf("no data for %s", t.Symbol)
@@ -1023,7 +1039,7 @@ func (s *Server) backtestChart(ctx context.Context, q query) (any, error) {
 	if id == "" {
 		rows, _ := s.Store.ListBacktests(ctx, "", 1)
 		if len(rows) == 0 {
-			return nil, fmt.Errorf("no backtests yet")
+			return emptyFig(q.theme, "No backtests yet. Ask the agent to backtest a strategy."), nil
 		}
 		id = rows[0].ID
 	}

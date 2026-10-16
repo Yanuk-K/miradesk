@@ -196,3 +196,23 @@ func TestThirdsAllocationValidates(t *testing.T) {
 		{Venue: "stocks", Market: "TSLA", Outcome: "LONG", AllocationPct: 33.3333},
 	}})
 }
+
+func TestEstimateCapitalFundsChainedBuy(t *testing.T) {
+	a := 100.0
+	s := &Strategy{PrincipalUSD: 50, RootNodeID: "b1",
+		Nodes: []Node{
+			{NodeID: "b1", Type: "ACTION", Action: &Action{ActionType: ActBuy, AllocationPct: &a, Target: Target{Venue: VenuePolymarket, Market: &MarketRef{TokenID: "x"}}}},
+			{NodeID: "c", Type: "CONDITION", Condition: &Condition{Signal: SigProbability, Trigger: "CROSS_ABOVE", Threshold: 0.5}},
+			{NodeID: "b2", Type: "ACTION", Action: &Action{ActionType: ActBuy, AllocationPct: &a, Target: Target{Venue: VenuePolymarket, Market: &MarketRef{TokenID: "y"}}}},
+		},
+		Edges:          []Edge{{FromNodeID: "b1", ToNodeID: "c"}},
+		DecisionGroups: []DecisionGroup{{ConditionNodeID: "c", ActionNodeIDs: []string{"b2"}, Mode: "SINGLE"}},
+	}
+	got := map[string]float64{}
+	for _, f := range EstimateCapital(s) {
+		got[f.NodeID] = f.CapitalUSD
+	}
+	if got["b1"] != 50 || got["b2"] != 50 {
+		t.Fatalf("capital = %v; a BUY below a BUY is funded by selling the position", got)
+	}
+}

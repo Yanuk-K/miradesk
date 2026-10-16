@@ -39,6 +39,14 @@ CREATE INDEX IF NOT EXISTS sentiment_subject ON sentiment_snapshots(subject, ts)
 CREATE TABLE IF NOT EXISTS watchlist (
   subject TEXT PRIMARY KEY, symbol TEXT, crypto INTEGER, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS theses (
+  id TEXT PRIMARY KEY, status TEXT NOT NULL, market_id TEXT, question TEXT, json TEXT NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS theses_status ON theses(status, updated_at);
+CREATE TABLE IF NOT EXISTS opportunities (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, score REAL NOT NULL, json TEXT NOT NULL,
+  found_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS opportunities_status ON opportunities(status, score);
 `
 
 func Open(dir string) (*Store, error) {
@@ -380,4 +388,197 @@ func (s *Store) Get(ctx context.Context, k string) (string, error) {
 func (s *Store) Delete(ctx context.Context, k string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM kv WHERE k=?`, k)
 	return err
+}
+
+// ---- theses (research → forecast → strategy; see internal/thesis) ----
+
+type ThesisRow struct {
+	ID        string
+	Status    string
+	MarketID  string
+	Question  string
+	JSON      json.RawMessage
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+func (s *Store) SaveThesis(ctx context.Context, r *ThesisRow) error {
+	if r.ID == "" {
+		r.ID = NewID("th")
+	}
+	now := time.Now()
+	if r.CreatedAt.IsZero() {
+		r.CreatedAt = now
+	}
+	r.UpdatedAt = now
+	_, err := s.db.ExecContext(ctx, `INSERT INTO theses(id,status,market_id,question,json,created_at,updated_at) VALUES(?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET status=excluded.status, market_id=excluded.market_id, question=excluded.question, json=excluded.json, updated_at=excluded.updated_at`,
+		r.ID, r.Status, r.MarketID, r.Question, string(r.JSON), r.CreatedAt.Unix(), r.UpdatedAt.Unix())
+	return err
+}
+
+func scanThesis(sc interface{ Scan(...any) error }) (*ThesisRow, error) {
+	var r ThesisRow
+	var js string
+	var c, u int64
+	if err := sc.Scan(&r.ID, &r.Status, &r.MarketID, &r.Question, &js, &c, &u); err != nil {
+		return nil, err
+	}
+	r.JSON, r.CreatedAt, r.UpdatedAt = json.RawMessage(js), time.Unix(c, 0).UTC(), time.Unix(u, 0).UTC()
+	return &r, nil
+}
+
+const thesisCols = `id,status,COALESCE(market_id,''),COALESCE(question,''),json,created_at,updated_at`
+
+func (s *Store) GetThesis(ctx context.Context, id string) (*ThesisRow, error) {
+	r, err := scanThesis(s.db.QueryRowContext(ctx, `SELECT `+thesisCols+` FROM theses WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("thesis %s: %w", id, ErrNotFound)
+	}
+	return r, err
+}
+
+// ListTheses returns theses, newest first; statuses filters when non-empty.
+func (s *Store) ListTheses(ctx context.Context, statuses []string, limit int) ([]ThesisRow, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	q := `SELECT ` + thesisCols + ` FROM theses`
+	var args []any
+	if len(statuses) > 0 {
+		q += ` WHERE status IN (` + strings.TrimSuffix(strings.Repeat("?,", len(statuses)), ",") + `)`
+		for _, st := range statuses {
+			args = append(args, st)
+		}
+	}
+	q += ` ORDER BY updated_at DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ThesisRow
+	for rows.Next() {
+		r, err := scanThesis(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// ---- opportunities (scanner hits; see internal/opps) ----
+
+type OpportunityRow struct {
+	ID        string
+	Kind      string
+	Status    string
+	Score     float64
+	JSON      json.RawMessage
+	FoundAt   time.Time
+	UpdatedAt time.Time
+}
+
+// UpsertOpportunity inserts a scanner hit or refreshes its numbers. A known
+// hit keeps its found time and its status, except that an expired one comes
+// back as new.
+func (s *Store) UpsertOpportunity(ctx context.Context, r *OpportunityRow) error {
+	now := time.Now().Unix()
+	_, err := s.db.ExecContext(ctx, `INSERT INTO opportunities(id,kind,status,score,json,found_at,updated_at) VALUES(?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET score=excluded.score, json=excluded.json, updated_at=excluded.updated_at,
+		status=CASE WHEN opportunities.status='expired' THEN 'new' ELSE opportunities.status END`,
+		r.ID, r.Kind, r.Status, r.Score, string(r.JSON), now, now)
+	return err
+}
+
+const oppCols = `id,kind,status,score,json,found_at,updated_at`
+
+func scanOpp(sc interface{ Scan(...any) error }) (*OpportunityRow, error) {
+	var r OpportunityRow
+	var js string
+	var f, u int64
+	if err := sc.Scan(&r.ID, &r.Kind, &r.Status, &r.Score, &js, &f, &u); err != nil {
+		return nil, err
+	}
+	r.JSON, r.FoundAt, r.UpdatedAt = json.RawMessage(js), time.Unix(f, 0).UTC(), time.Unix(u, 0).UTC()
+	return &r, nil
+}
+
+func (s *Store) GetOpportunity(ctx context.Context, id string) (*OpportunityRow, error) {
+	r, err := scanOpp(s.db.QueryRowContext(ctx, `SELECT `+oppCols+` FROM opportunities WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("opportunity %s: %w", id, ErrNotFound)
+	}
+	return r, err
+}
+
+// ListOpportunities returns hits by score; statuses and kinds filter when set.
+func (s *Store) ListOpportunities(ctx context.Context, statuses, kinds []string, limit int) ([]OpportunityRow, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	q := `SELECT ` + oppCols + ` FROM opportunities WHERE 1=1`
+	var args []any
+	in := func(col string, vals []string) {
+		if len(vals) == 0 {
+			return
+		}
+		q += ` AND ` + col + ` IN (` + strings.TrimSuffix(strings.Repeat("?,", len(vals)), ",") + `)`
+		for _, v := range vals {
+			args = append(args, v)
+		}
+	}
+	in("status", statuses)
+	in("kind", kinds)
+	q += ` ORDER BY score DESC, updated_at DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OpportunityRow
+	for rows.Next() {
+		r, err := scanOpp(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetOpportunityStatus(ctx context.Context, id, status string, js json.RawMessage) error {
+	q, args := `UPDATE opportunities SET status=?, updated_at=? WHERE id=?`, []any{status, time.Now().Unix(), id}
+	if js != nil {
+		q, args = `UPDATE opportunities SET status=?, json=?, updated_at=? WHERE id=?`, []any{status, string(js), time.Now().Unix(), id}
+	}
+	res, err := s.db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("opportunity %s: %w", id, ErrNotFound)
+	}
+	return nil
+}
+
+// ExpireOpportunities marks new hits of a kind that the latest scan didn't
+// find again as expired; dismissed and forecast ones keep their status.
+func (s *Store) ExpireOpportunities(ctx context.Context, kind string, keep []string) (int64, error) {
+	q := `UPDATE opportunities SET status='expired', updated_at=? WHERE kind=? AND status='new'`
+	args := []any{time.Now().Unix(), kind}
+	if len(keep) > 0 {
+		q += ` AND id NOT IN (` + strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)`
+		for _, k := range keep {
+			args = append(args, k)
+		}
+	}
+	res, err := s.db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

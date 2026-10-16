@@ -2,7 +2,8 @@
 // historical prices with the same execution semantics as Miramarket's
 // interpreter: sibling conditions race winner-takes-all, CROSS_* triggers
 // fire immediately when already true at arm time, a BUY forwards $0 to its
-// next stage, HOLD re-slices the upstream position and MOVE_TO_WALLET closes
+// next stage (a BUY below it sells its share of that position to fund
+// itself), HOLD re-slices the upstream position and MOVE_TO_WALLET closes
 // its allocation share of it. Perps carry leverage, funding and a simple
 // maintenance-margin liquidation.
 package backtest
@@ -54,9 +55,10 @@ type FundingPoint struct {
 type MarketMeta struct {
 	EndTime       int64              // unix seconds, 0 = unknown
 	Resolved      bool               // closed with final prices
-	ResolvedAt    int64              // best estimate (end time / last trade)
+	ResolvedAt    int64              // when it settled (Gamma closedTime), else the end time
 	FinalPrice    map[string]float64 // token -> settlement price (0 or 1)
 	MaintMarginFr float64            // perps: maintenance margin fraction (default 1/(2*maxLev))
+	FeeScale      float64            // perps: the asset's taker fee ÷ the main dex's (HIP-3 differs); 0 = 1
 }
 
 type Data struct {
@@ -493,6 +495,12 @@ func (sm *sim) execAction(n *strategy.Node, t int64, cash float64, up *position,
 	case strategy.ActBuy:
 		m := a.Target.Market
 		venue := a.Target.Venue
+		// A BUY below another BUY (BUY → condition → BUY) is funded by selling
+		// its allocation share of the upstream position first, as the
+		// runtime's "__autosell" does; capital already provided is used as is.
+		if cash <= 0 && up != nil && !up.closed {
+			cash = sm.close(sm.slice(up, frac), t, n.NodeID+"__autosell", "AUTOSELL")
+		}
 		px, ok := sm.price(m.TokenID, t)
 		if !ok || px <= 0 {
 			sm.event(t, n.NodeID, "BUY skipped: no price for %s", m.TokenID)
@@ -514,7 +522,7 @@ func (sm *sim) execAction(n *strategy.Node, t int64, cash float64, up *position,
 			fill = math.Min(fill, 0.999)
 		}
 		notional := cash * lev
-		fee := notional * sm.p.FeeBps[venue] / 1e4
+		fee := notional * sm.feeBps(venue, m.TokenID) / 1e4
 		// minimums mirrored from Miramarket's runtime
 		switch venue {
 		case strategy.VenuePolymarket:
@@ -644,7 +652,7 @@ func (sm *sim) close(p *position, t int64, node, why string) float64 {
 	} else {
 		gross = p.qty * fill
 	}
-	fee := p.qty * fill * sm.p.FeeBps[p.venue] / 1e4
+	fee := p.qty * fill * sm.feeBps(p.venue, p.token) / 1e4
 	net := math.Max(gross-fee, 0)
 	p.closed = true
 	sm.dropLive(p)
@@ -672,6 +680,16 @@ func (sm *sim) accrueFunding(prev, t int64) {
 			}
 		}
 	}
+}
+
+// feeBps is the venue's taker fee scaled by the asset's own schedule (a
+// HIP-3 perp pays its deployer's multiple of the main dex's fee).
+func (sm *sim) feeBps(venue, token string) float64 {
+	bps := sm.p.FeeBps[venue]
+	if m := sm.d.Meta[token]; m != nil && m.FeeScale > 0 {
+		bps *= m.FeeScale
+	}
+	return bps
 }
 
 func (sm *sim) mmr(p *position) float64 {

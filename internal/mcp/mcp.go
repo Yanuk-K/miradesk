@@ -1,6 +1,6 @@
 // Package mcp serves the Miramarket Research tools over the Model Context
 // Protocol (2025-06-18): Streamable HTTP at /mcp (stateless, JSON responses)
-// and stdio (`mmr mcp`). Any MCP client — FinceptTerminal, LibreChat, Open
+// and stdio (`miradesk mcp`). Any MCP client — FinceptTerminal, LibreChat, Open
 // WebUI, Claude Desktop/Code, Cursor — can then call the market-data,
 // research, sentiment, Jev, strategy and backtest tools, or delegate a whole
 // question to the agent with ask_miramarket_agent.
@@ -73,7 +73,7 @@ func (s *Server) handle(ctx context.Context, req request) *response {
 		}
 		resp.Result = map[string]any{
 			"protocolVersion": version,
-			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
+			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}, "resources": map[string]any{}},
 			"serverInfo":      map[string]any{"name": serverName, "title": "Miramarket Research", "version": s.Version},
 			"instructions":    instructions,
 		}
@@ -94,7 +94,14 @@ func (s *Server) handle(ctx context.Context, req request) *response {
 	case "prompts/list":
 		resp.Result = map[string]any{"prompts": []any{}}
 	case "resources/list":
-		resp.Result = map[string]any{"resources": []any{}}
+		resp.Result = resourcesList()
+	case "resources/read":
+		resp.Result, resp.Error = resourcesRead(req.Params)
+		if resp.Error != nil {
+			resp.Result = nil
+		}
+	case "resources/templates/list":
+		resp.Result = map[string]any{"resourceTemplates": []any{}}
 	default:
 		resp.Error = &rpcError{Code: -32601, Message: "method not found: " + req.Method}
 	}
@@ -114,6 +121,7 @@ func (s *Server) tools() []map[string]any {
 			"deep":     map[string]any{"type": "boolean", "description": "Deep research mode: more tools, saved report"},
 		}, "required": []string{"question"}},
 	})
+	out = append(out, chartToolDef())
 	return out
 }
 
@@ -131,7 +139,7 @@ func (s *Server) call(ctx context.Context, name string, args json.RawMessage) ma
 			return textResult("question is required", true)
 		}
 		if !s.Agent.Configured() {
-			return textResult("The Miramarket agent has no LLM: set LLM_API_KEY on the mmr server and restart it. The other tools work without it.", true)
+			return textResult("The Miramarket agent has no LLM: set LLM_API_KEY on the MiraDesk server and restart it. The other tools work without it.", true)
 		}
 		col := &collector{}
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
@@ -140,6 +148,9 @@ func (s *Server) call(ctx context.Context, name string, args json.RawMessage) ma
 			return textResult("agent error: "+err.Error(), true)
 		}
 		return textResult(col.answer(), false)
+	}
+	if name == "render_chart" {
+		return callChart(args)
 	}
 	col := &collector{}
 	res, isErr := s.Agent.CallTool(ctx, name, args, col)

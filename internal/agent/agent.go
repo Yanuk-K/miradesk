@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Yanuk-K/miradesk/internal/account"
+	"github.com/Yanuk-K/miradesk/internal/links"
+	"github.com/Yanuk-K/miradesk/internal/venues/kalshi"
 	"log/slog"
 	"strings"
 	"sync"
@@ -15,15 +18,19 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Yanuk-K/miradesk/internal/calendar"
 	"github.com/Yanuk-K/miradesk/internal/fred"
 	"github.com/Yanuk-K/miradesk/internal/httpx"
 	"github.com/Yanuk-K/miradesk/internal/llm"
 	"github.com/Yanuk-K/miradesk/internal/markets"
 	"github.com/Yanuk-K/miradesk/internal/miramarket"
+	"github.com/Yanuk-K/miradesk/internal/opps"
 	"github.com/Yanuk-K/miradesk/internal/protocol"
 	"github.com/Yanuk-K/miradesk/internal/research"
+	"github.com/Yanuk-K/miradesk/internal/runs"
 	"github.com/Yanuk-K/miradesk/internal/sec"
 	"github.com/Yanuk-K/miradesk/internal/store"
+	"github.com/Yanuk-K/miradesk/internal/thesis"
 	"github.com/Yanuk-K/miradesk/internal/typesafe"
 )
 
@@ -44,21 +51,30 @@ type Emitter interface {
 }
 
 type Deps struct {
-	LLM        *llm.Client
-	Model      string
-	FastModel  string
-	Widgets    []WidgetInfo // this backend's widget catalog (for dashboard apps)
-	MaxSteps   int
-	MaxTokens  int
-	Markets    *markets.Hub
-	Research   *research.Hub
-	Scorer     *research.Scorer
-	Store      *store.Store
-	Miramarket *miramarket.CLI
-	Jev        *typesafe.Client // optional TypeSafe System One client
-	FRED       *fred.Client
-	SEC        *sec.Client
-	PublicURL  string
+	LLM           *llm.Client
+	Model         string
+	FastModel     string
+	Widgets       []WidgetInfo // this backend's widget catalog (for dashboard apps)
+	MaxSteps      int
+	MaxTokens     int
+	Markets       *markets.Hub
+	Research      *research.Hub
+	Scorer        *research.Scorer
+	Store         *store.Store
+	Miramarket    *miramarket.CLI
+	Runs          *runs.Book    // run history of the Miramarket account
+	Account       *account.Book // holdings across the account's wallets
+	Theses        *thesis.Repo  // tracked theses (research → forecast → strategy)
+	ThesisMonitor *thesis.Monitor
+	Opps          *opps.Repo // opportunity inbox
+	OppScanner    *opps.Scanner
+	Calendar      *calendar.Calendar
+	Kalshi        *kalshi.Client   // public Kalshi quotes (cross-venue checks)
+	Links         *links.Labeler   // cached LLM labels of how two questions relate
+	Jev           *typesafe.Client // optional TypeSafe System One client
+	FRED          *fred.Client
+	SEC           *sec.Client
+	PublicURL     string
 }
 
 type Agent struct {
@@ -66,6 +82,7 @@ type Agent struct {
 	tools   []*Tool
 	byName  map[string]*Tool
 	resumes sync.Map // id -> *suspended
+	data    dataStore
 }
 
 func New(d Deps) *Agent {
@@ -130,6 +147,7 @@ type Run struct {
 	citations []protocol.Citation
 	names     map[string]int
 	suspend   *suspendRequest
+	data      *dataSession
 }
 
 type suspendRequest struct {
@@ -141,10 +159,12 @@ type suspendRequest struct {
 
 var errSuspend = errors.New("suspend for a client function")
 
-// Call is the per-tool-call view of a Run with its own deadline.
+// Call is the per-tool-call view of a Run with its own deadline. Its Out
+// records the tables and charts the tool emits as datasets.
 type Call struct {
 	Ctx context.Context
 	*Run
+	Out  Emitter
 	ID   string
 	tool string
 }
@@ -218,6 +238,11 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 		model = a.d.Model
 	}
 	run := &Run{Ctx: ctx, A: a, Out: out, In: in}
+	session := in.SessionID
+	if session == "" {
+		session = uuid.NewString()
+	}
+	run.data = a.data.session(session)
 
 	var msgs []llm.Message
 	steps := 0
@@ -245,6 +270,10 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 			last := &msgs[len(msgs)-1]
 			last.Content = last.Content + "\n\n<dashboard_context>\n" + clip(in.Context, 30000) + "\n</dashboard_context>"
 		}
+		if cat := run.data.catalog(15); cat != "" && len(msgs) > 1 {
+			last := &msgs[len(msgs)-1]
+			last.Content += "\n\n<datasets>\nResults from earlier in this chat, usable as chart sources:\n" + cat + "</datasets>"
+		}
 	}
 
 	defs := make([]llm.Tool, 0, len(a.tools))
@@ -255,10 +284,6 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 		defs = append(defs, llm.Tool{Name: t.Name, Description: t.Description, Parameters: t.Schema})
 	}
 	var suggestions []string
-	session := in.SessionID
-	if session == "" {
-		session = uuid.NewString()
-	}
 
 	if steps >= a.d.MaxSteps {
 		steps = a.d.MaxSteps - 1 // a resumed turn always gets a final answer step
@@ -379,7 +404,8 @@ func (a *Agent) callTool(run *Run, tc llm.ToolCall) (result string) {
 	}()
 	ctx, cancel := context.WithTimeout(run.Ctx, t.timeout())
 	defer cancel()
-	call := &Call{Ctx: ctx, Run: run, ID: tc.ID, tool: tc.Name}
+	capture := &captureEmitter{Emitter: run.Out, sess: run.data}
+	call := &Call{Ctx: ctx, Run: run, Out: capture, ID: tc.ID, tool: tc.Name}
 	start := time.Now()
 	v, err := t.Handler(call, args)
 	if errors.Is(err, errSuspend) {
@@ -395,7 +421,10 @@ func (a *Agent) callTool(run *Run, tc llm.ToolCall) (result string) {
 	if err != nil {
 		return jsonErr(err)
 	}
-	return clip(string(b), t.maxChars())
+	if !run.In.Client { // only the MiraDesk chat can chart datasets
+		return clip(string(b), t.maxChars())
+	}
+	return withDatasets(clip(string(b), t.maxChars()), capture.added)
 }
 
 func jsonErr(err error) string {
@@ -493,7 +522,7 @@ func (a *Agent) CallTool(ctx context.Context, name string, args json.RawMessage,
 	if len(args) == 0 || string(args) == "null" {
 		args = json.RawMessage("{}")
 	}
-	run := &Run{Ctx: ctx, A: a, Out: out, In: &Input{}}
+	run := &Run{Ctx: ctx, A: a, Out: out, In: &Input{}, data: &dataSession{charts: map[string]protocol.Artifact{}}}
 	res := a.callTool(run, llm.ToolCall{ID: "mcp", Name: name, Arguments: string(args)})
 	return res, strings.HasPrefix(res, `{"error":`)
 }

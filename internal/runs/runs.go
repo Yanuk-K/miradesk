@@ -1,0 +1,595 @@
+// Package runs analyses strategies that already ran on Miramarket (live or
+// demo): cash-flow PnL per leg, fees, timing, failures and plain-English
+// findings, plus a cached track record across every run in the account.
+// Data comes from `miramarket-cli strategies show --verbose`.
+package runs
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Yanuk-K/miradesk/internal/miramarket"
+	"github.com/Yanuk-K/miradesk/internal/venues/basestocks"
+)
+
+// Market describes the instrument behind a token.
+type Market struct {
+	Venue    string `json:"venue"` // polymarket | hyperliquid | base_stocks
+	MarketID string `json:"market_id,omitempty"`
+	Label    string `json:"label"`             // "TSLAc", "Will X…? · Yes", "ETH-PERP"
+	Outcome  string `json:"outcome,omitempty"` // Polymarket outcome bought
+	// Resolved is the payout (1 or 0) once a Polymarket market has closed.
+	Resolved *float64 `json:"resolved,omitempty"`
+	URL      string   `json:"url,omitempty"`
+}
+
+// Labeler looks up markets for (marketID, tokenID) pairs in bulk.
+type Labeler interface {
+	Markets(ctx context.Context, refs []TokenRef) map[string]Market // keyed by token id
+}
+
+type TokenRef struct{ MarketID, TokenID string }
+
+// VenueOf infers the venue from Miramarket's id conventions.
+func VenueOf(marketID, tokenID string) string {
+	id := tokenID
+	if id == "" {
+		id = marketID
+	}
+	switch {
+	case strings.HasPrefix(id, "hl:"):
+		return "hyperliquid"
+	case strings.HasPrefix(strings.ToLower(id), "0x") && len(id) == 42:
+		return "base_stocks"
+	case id != "":
+		return "polymarket"
+	}
+	return ""
+}
+
+func stockLabel(addr string) string {
+	for _, t := range basestocks.Catalog {
+		if strings.EqualFold(t.Address, addr) {
+			return t.Symbol
+		}
+	}
+	return short(addr, 12)
+}
+
+type Trade struct {
+	At       string  `json:"at"`
+	AtMs     int64   `json:"-"`
+	Node     string  `json:"node"`
+	Leg      string  `json:"leg"`
+	Venue    string  `json:"venue"`
+	Side     string  `json:"side"`
+	Status   string  `json:"status"`
+	Price    float64 `json:"price"`
+	Shares   float64 `json:"shares"`
+	USD      float64 `json:"usd"` // cost for buys, proceeds for sells
+	FeeUSD   float64 `json:"fee_usd"`
+	LatencyS float64 `json:"latency_s,omitempty"` // intent → fill
+	Note     string  `json:"note,omitempty"`
+}
+
+type Leg struct {
+	Token       string   `json:"token"`
+	Venue       string   `json:"venue"`
+	Label       string   `json:"label"`
+	Nodes       []string `json:"nodes"`
+	BoughtUSD   float64  `json:"bought_usd"`
+	SoldUSD     float64  `json:"sold_usd"`
+	SettledUSD  float64  `json:"settled_usd"`
+	FeesUSD     float64  `json:"fees_usd"`
+	OpenValue   float64  `json:"open_value_usd"`
+	PnLUSD      float64  `json:"pnl_usd"`
+	ReturnPct   float64  `json:"return_pct"`
+	EntryPrice  float64  `json:"avg_entry"`
+	ExitPrice   float64  `json:"avg_exit,omitempty"`
+	MovePct     float64  `json:"price_move_pct,omitempty"`
+	Shares      float64  `json:"shares_bought"`
+	Exit        string   `json:"exit"` // sold | rotated (sold to fund the next leg) | auto_sell / redeem (settled when the run ended) | open | none
+	HoldMinutes float64  `json:"hold_minutes,omitempty"`
+	Resolved    *float64 `json:"resolved,omitempty"`
+	// EdgeAtEntry = resolution payout - entry price (Polymarket, resolved).
+	EdgeAtEntry *float64 `json:"edge_at_entry,omitempty"`
+	firstAt     int64
+	lastAt      int64
+	soldShares  float64
+	soldValue   float64 // Σ fill price × shares sold
+	// unknownShares: a buy's share count is missing, so prices per share
+	// can't be derived.
+	unknownShares bool
+}
+
+type Failure struct {
+	Node     string `json:"node"`
+	Category string `json:"category"`
+	Message  string `json:"message"`
+}
+
+type Analysis struct {
+	StrategyID       string   `json:"strategy_id"`
+	Name             string   `json:"name"`
+	Mode             string   `json:"mode"` // live | demo
+	RunID            string   `json:"run_id"`
+	RunStatus        string   `json:"run_status"`
+	RunCount         int      `json:"run_count"`
+	Source           string   `json:"source"`
+	SettlementPolicy string   `json:"settlement_policy,omitempty"`
+	StartedAt        string   `json:"started_at,omitempty"`
+	EndedAt          string   `json:"ended_at,omitempty"`
+	DurationMin      float64  `json:"duration_min"`
+	PrincipalUSD     float64  `json:"principal_usd"`
+	RealizedPnLUSD   *float64 `json:"realized_pnl_usd"` // Miramarket's figure
+	CashFlowPnLUSD   float64  `json:"cash_flow_pnl_usd"`
+	OpenValueUSD     float64  `json:"open_value_usd"`
+	PnLUSD           float64  `json:"pnl_usd"` // realized (Miramarket's when given) + open value at last mark
+	ReturnPct        float64  `json:"return_pct"`
+	FeesUSD          float64  `json:"fees_usd"`
+	FeesPctPrincipal float64  `json:"fees_pct_of_principal"`
+	Venues           []string `json:"venues"`
+	Legs             []Leg    `json:"legs"`
+	Trades           []Trade  `json:"trades"`
+	Failure          *Failure `json:"failure,omitempty"`
+	Findings         []string `json:"findings"`
+}
+
+func f(p *float64) float64 {
+	if p == nil || math.IsNaN(*p) {
+		return 0
+	}
+	return *p
+}
+
+func msTime(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	return time.UnixMilli(ms).UTC().Format("2006-01-02 15:04:05")
+}
+
+func isoTime(s string) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	return t, err == nil
+}
+
+// Refs lists the instruments a run touched, for the labeler.
+func Refs(d *miramarket.StrategyDetail) []TokenRef {
+	seen := map[string]bool{}
+	var out []TokenRef
+	add := func(m, t string) {
+		if t == "" || seen[t] {
+			return
+		}
+		seen[t] = true
+		out = append(out, TokenRef{MarketID: m, TokenID: t})
+	}
+	for _, n := range d.NodeResults {
+		add(n.MarketID, n.TokenID)
+	}
+	for _, t := range d.Trades {
+		add("", t.TokenID)
+	}
+	return out
+}
+
+// Analyze turns one `show --verbose` payload into an Analysis. labels may be
+// nil; venues and stock symbols are still inferred.
+func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
+	a := &Analysis{StrategyID: d.ID, Name: d.Name, RunID: d.RunID, RunStatus: d.RunStatus, RunCount: d.RunCount, Source: d.Source,
+		SettlementPolicy: d.SettlementPolicy, PrincipalUSD: d.PrincipalUSD, RealizedPnLUSD: d.RealizedPnlUSD, Mode: "live",
+		Legs: []Leg{}, Trades: []Trade{}, Findings: []string{}, Venues: []string{}}
+	run := d.Run
+	if run == nil {
+		run = &miramarket.RunInfo{}
+	}
+	if run.IsDemo {
+		a.Mode = "demo"
+	}
+	start, okS := isoTime(run.StartedAt)
+	end, okE := isoTime(run.SettledAt)
+	if !okE {
+		end, okE = isoTime(run.CompletedAt)
+	}
+	if okS {
+		a.StartedAt = start.UTC().Format("2006-01-02 15:04:05")
+	}
+	if okE {
+		a.EndedAt = end.UTC().Format("2006-01-02 15:04:05")
+	}
+	if okS && okE {
+		a.DurationMin = round(end.Sub(start).Minutes(), 1)
+	}
+
+	// Market metadata per token: labeler first, then id conventions.
+	market := func(marketID, token string) Market {
+		if m, ok := labels[token]; ok && m.Label != "" {
+			return m
+		}
+		m := Market{Venue: VenueOf(marketID, token), MarketID: marketID}
+		switch m.Venue {
+		case "base_stocks":
+			m.Label = stockLabel(token)
+		case "hyperliquid":
+			m.Label = strings.TrimPrefix(token, "hl:") + "-PERP"
+		default:
+			m.Label = "market " + marketID
+			if marketID == "" {
+				m.Label = "token " + short(token, 10)
+			}
+		}
+		return m
+	}
+	nodeMarket := map[string]string{} // token -> market id
+	for _, n := range d.NodeResults {
+		if n.TokenID != "" && n.MarketID != "" {
+			nodeMarket[n.TokenID] = n.MarketID
+		}
+	}
+
+	legs := map[string]*Leg{}
+	var order []string
+	leg := func(token string) *Leg {
+		l := legs[token]
+		if l == nil {
+			m := market(nodeMarket[token], token)
+			l = &Leg{Token: token, Venue: m.Venue, Label: m.Label, Exit: "none", Resolved: m.Resolved}
+			legs[token] = l
+			order = append(order, token)
+		}
+		return l
+	}
+	addNode := func(l *Leg, node string) {
+		node = strings.TrimSuffix(node, "__autosell")
+		if !slices.Contains(l.Nodes, node) {
+			l.Nodes = append(l.Nodes, node)
+		}
+	}
+
+	trades := append([]miramarket.RunTrade(nil), d.Trades...)
+	sort.SliceStable(trades, func(i, j int) bool { return trades[i].At < trades[j].At })
+	// A buy left "pending" whose token was sold later did fill (a recovery
+	// sold the shares): count the USDC it was sent with as its cost.
+	soldLater := map[string]int64{}
+	for _, t := range trades {
+		if t.Side == "sell" && t.Status == "completed" {
+			soldLater[t.TokenID] = t.At
+		}
+	}
+	var pending, failed []miramarket.RunTrade
+	assumed := 0
+	autosold := []string{}
+	for _, t := range trades {
+		l := leg(t.TokenID)
+		tr := Trade{At: msTime(t.At), AtMs: t.At, Node: t.NodeKey, Leg: l.Label, Venue: l.Venue, Side: t.Side, Status: t.Status,
+			Price: round(f(t.FillPriceUSD), 6), Shares: round(t.ShareSize, 6), FeeUSD: round(f(t.FeePaidUSD), 5)}
+		if t.IntentAt > 0 && t.At > t.IntentAt {
+			tr.LatencyS = round(float64(t.At-t.IntentAt)/1000, 1)
+		}
+		if strings.HasSuffix(t.NodeKey, "__autosell") {
+			tr.Note = "auto-sold to fund the next leg"
+		}
+		if msg := firstLine(t.Error + " " + t.FailureReason); msg != "" {
+			tr.Note = strings.TrimSpace(tr.Note + " " + msg)
+		}
+		switch t.Status {
+		case "completed", "filled", "":
+		case "pending":
+			if amt, ok := atomicUSD(t.IntentAmountAtomic); ok && t.Side == "buy" && soldLater[t.TokenID] > t.At {
+				t.CostBasisUSD = &amt
+				tr.Note = strings.TrimSpace(tr.Note + " still pending, but its shares were sold later: cost taken from the order amount")
+				assumed++
+				break
+			}
+			pending = append(pending, t)
+			a.Trades = append(a.Trades, tr)
+			continue
+		default:
+			failed = append(failed, t)
+			a.Trades = append(a.Trades, tr)
+			continue
+		}
+		addNode(l, t.NodeKey)
+		if l.firstAt == 0 {
+			l.firstAt = t.At
+		}
+		l.lastAt = t.At
+		l.FeesUSD += f(t.FeePaidUSD)
+		if t.Side == "sell" {
+			tr.USD = round(f(t.ProceedsUSD), 6)
+			l.SoldUSD += f(t.ProceedsUSD)
+			l.soldShares += t.ShareSize
+			l.soldValue += f(t.FillPriceUSD) * t.ShareSize
+			l.Exit = "sold"
+			if strings.HasSuffix(t.NodeKey, "__autosell") {
+				l.Exit = "rotated" // sold to fund the next leg
+				autosold = append(autosold, l.Label)
+			}
+		} else {
+			tr.USD = round(f(t.CostBasisUSD), 6)
+			l.BoughtUSD += f(t.CostBasisUSD)
+			l.Shares += t.ShareSize
+			if t.ShareSize == 0 && f(t.CostBasisUSD) > 0 {
+				l.unknownShares = true
+			}
+		}
+		a.Trades = append(a.Trades, tr)
+	}
+	for _, s := range d.Settlement {
+		l := leg(s.TokenID)
+		addNode(l, s.NodeKey)
+		l.SettledUSD += f(s.ProceedsUSD)
+		l.FeesUSD += f(s.FeePaidUSD)
+		switch held := l.Shares - l.soldShares; {
+		case l.soldShares > 0:
+		case s.FillPriceUSD != nil:
+			l.ExitPrice = *s.FillPriceUSD
+		case s.Method == "redeem" && l.Resolved != nil:
+			l.ExitPrice = *l.Resolved
+		case held > 0 && s.ProceedsUSD != nil: // price before the settlement fee
+			l.ExitPrice = (f(s.ProceedsUSD) + f(s.FeePaidUSD)) / held
+		}
+		if s.Method != "" {
+			l.Exit = s.Method
+		}
+	}
+	// Open positions: shares still held at the last mark.
+	for key, n := range d.NodeResults {
+		if f(n.Shares) > 0 && n.Side == "buy" && n.LastMarkPriceUSD != nil && !strings.HasSuffix(key, "__autosell") {
+			l := leg(n.TokenID)
+			l.OpenValue += f(n.Shares) * f(n.LastMarkPriceUSD)
+			if l.Exit == "none" {
+				l.Exit = "open"
+			}
+		}
+	}
+
+	venues := map[string]bool{}
+	for _, tok := range order {
+		l := legs[tok]
+		if l.BoughtUSD == 0 && l.SoldUSD == 0 && l.SettledUSD == 0 && l.OpenValue == 0 {
+			continue // only failed/pending activity
+		}
+		if l.Shares > 0 && l.BoughtUSD > 0 && !l.unknownShares {
+			l.EntryPrice = l.BoughtUSD / l.Shares
+		}
+		if l.soldShares > 0 {
+			l.ExitPrice = l.soldValue / l.soldShares
+		}
+		if l.Resolved != nil && l.EntryPrice > 0 {
+			e := round(*l.Resolved-l.EntryPrice, 4)
+			l.EdgeAtEntry = &e
+		}
+		if l.EntryPrice > 0 && l.ExitPrice > 0 {
+			l.MovePct = round((l.ExitPrice/l.EntryPrice-1)*100, 2)
+		}
+		l.PnLUSD = l.SoldUSD + l.SettledUSD + l.OpenValue - l.BoughtUSD - l.FeesUSD
+		if l.BoughtUSD > 0 {
+			l.ReturnPct = round(l.PnLUSD/l.BoughtUSD*100, 2)
+		}
+		if l.firstAt > 0 && l.lastAt > l.firstAt {
+			l.HoldMinutes = round(float64(l.lastAt-l.firstAt)/60000, 1)
+		}
+		a.CashFlowPnLUSD += l.SoldUSD + l.SettledUSD - l.BoughtUSD - l.FeesUSD
+		a.OpenValueUSD += l.OpenValue
+		a.FeesUSD += l.FeesUSD
+		for _, p := range []*float64{&l.BoughtUSD, &l.SoldUSD, &l.SettledUSD, &l.FeesUSD, &l.OpenValue, &l.PnLUSD, &l.EntryPrice, &l.ExitPrice} {
+			*p = round(*p, 6)
+		}
+		l.Shares = round(l.Shares, 6)
+		venues[l.Venue] = true
+		a.Legs = append(a.Legs, *l)
+	}
+	for v := range venues {
+		a.Venues = append(a.Venues, v)
+	}
+	sort.Strings(a.Venues)
+	a.CashFlowPnLUSD = round(a.CashFlowPnLUSD, 6)
+	a.OpenValueUSD = round(a.OpenValueUSD, 6)
+	a.FeesUSD = round(a.FeesUSD, 6)
+	a.PnLUSD = a.CashFlowPnLUSD + a.OpenValueUSD
+	if d.RealizedPnlUSD != nil {
+		a.PnLUSD = *d.RealizedPnlUSD + a.OpenValueUSD
+	}
+	a.PnLUSD = round(a.PnLUSD, 6)
+	if a.PrincipalUSD > 0 {
+		a.ReturnPct = round(a.PnLUSD/a.PrincipalUSD*100, 2)
+		a.FeesPctPrincipal = round(a.FeesUSD/a.PrincipalUSD*100, 2)
+	}
+
+	if run.FailedNodeKey != "" || d.RunStatus == "failed" {
+		msg := cleanError(run.Error)
+		for _, t := range failed {
+			if m := firstLine(t.Error + " " + t.FailureReason); m != "" && msg == "" {
+				msg = m
+			}
+		}
+		a.Failure = &Failure{Node: run.FailedNodeKey, Message: msg, Category: Classify(msg)}
+	}
+	a.Findings = findings(a, pending, failed, autosold)
+	if assumed > 0 {
+		a.Findings = append(a.Findings, fmt.Sprintf("%d buy(s) never confirmed but their shares were sold later. Their cost is taken from the order amount, so this PnL is an estimate.", assumed))
+	}
+	return a
+}
+
+func atomicUSD(s string) (float64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v / 1e6, true
+}
+
+var recovered = regexp.MustCompile(`;?\s*recovered:\S+`)
+
+// cleanError keeps the first meaningful line of a runtime error.
+func cleanError(s string) string {
+	s = recovered.ReplaceAllString(s, "")
+	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), ";"))
+	s = strings.TrimPrefix(s, "Error: ")
+	s = strings.TrimPrefix(s, "Uncaught Error: ")
+	return firstLine(s)
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	return short(strings.TrimSpace(s), 240)
+}
+
+// Classify buckets a failure message.
+func Classify(msg string) string {
+	m := strings.ToLower(msg)
+	switch {
+	case m == "":
+		return "unknown"
+	case containsAny(m, "region", "geoblock", "restricted", "not available in"):
+		return "region"
+	case containsAny(m, "minimum", "min size", "min_size", "too small", "notional"):
+		return "order minimums"
+	case containsAny(m, "insufficient", "balance", "not enough", "allowance", "capital"):
+		return "balance / allowance"
+	case containsAny(m, "privy", "transaction hash", "nonce", "gas", "revert", "rpc", "signature", "delegat", "in flight", "not mined", "has not mined", "never broadcast"):
+		return "wallet / transaction"
+	case containsAny(m, "liquidity", "no orders", "orderbook", "order book", "slippage", "fok", "no match"):
+		return "liquidity"
+	case containsAny(m, "timeout", "timed out", "rate limit", "429", "503", "502", "fetch failed", "econn"):
+		return "infrastructure"
+	case containsAny(m, "closed", "resolved", "not accepting", "inactive", "expired"):
+		return "market closed"
+	}
+	return "other"
+}
+
+func containsAny(s string, subs ...string) bool {
+	for _, x := range subs {
+		if strings.Contains(s, x) {
+			return true
+		}
+	}
+	return false
+}
+
+func findings(a *Analysis, pending, failed []miramarket.RunTrade, autosold []string) []string {
+	var out []string
+	usd := func(v float64) string {
+		if math.Abs(v) < 1 {
+			return fmt.Sprintf("$%.3f", v)
+		}
+		return fmt.Sprintf("$%.2f", v)
+	}
+	if a.Mode == "demo" {
+		out = append(out, "Demo (paper) run: fills are simulated from live prices, so slippage and failures can differ live.")
+	}
+	if a.Failure != nil {
+		s := fmt.Sprintf("The run failed (%s)", a.Failure.Category)
+		if a.Failure.Message != "" {
+			s += ": " + a.Failure.Message
+		}
+		out = append(out, s+".")
+		if a.Failure.Category == "wallet / transaction" {
+			out = append(out, "Wallet/transaction failures are infrastructure, not strategy logic. Check the Miramarket app for the order's real state before re-running.")
+		}
+	}
+	if len(pending) > 0 {
+		out = append(out, fmt.Sprintf("%d trade(s) never confirmed (status pending); they may or may not have been submitted.", len(pending)))
+	}
+	if len(failed) > 0 && a.Failure == nil {
+		out = append(out, fmt.Sprintf("%d trade(s) failed during the run.", len(failed)))
+	}
+	if a.FeesUSD > 0 && a.PrincipalUSD > 0 {
+		s := fmt.Sprintf("Fees were %s (%.1f%% of principal)", usd(a.FeesUSD), a.FeesPctPrincipal)
+		switch {
+		case a.PnLUSD < 0 && a.FeesUSD >= -a.PnLUSD*0.5:
+			s += fmt.Sprintf(", %.0f%% of the loss: before fees the run was %s", math.Min(100, a.FeesUSD/-a.PnLUSD*100), signed(a.PnLUSD+a.FeesUSD))
+		case a.PnLUSD > 0:
+			s += fmt.Sprintf(", %.0f%% of gross profit", a.FeesUSD/(a.PnLUSD+a.FeesUSD)*100)
+		}
+		out = append(out, s+".")
+		if a.FeesPctPrincipal > 3 && a.PrincipalUSD < 20 {
+			out = append(out, "On a small principal, fees and per-order minimums dominate. Fewer, larger orders cut that drag.")
+		}
+	}
+	if len(autosold) > 0 {
+		out = append(out, fmt.Sprintf("Capital moved between legs: %s was auto-sold to fund the next leg, which adds a round trip of fees and spread.", strings.Join(dedupe(autosold), ", ")))
+	}
+	quick := 0
+	for _, l := range a.Legs {
+		if l.Exit != "open" && l.Exit != "none" && l.HoldMinutes > 0 && l.HoldMinutes < 3 {
+			quick++
+		}
+	}
+	if quick > 0 {
+		out = append(out, "A position was entered and exited within minutes. If that was not intended, a trigger was probably already true when it armed (CROSS_* and threshold conditions fire immediately), or the next node fired on the first tick.")
+	}
+	for _, l := range a.Legs {
+		switch {
+		case l.EdgeAtEntry != nil:
+			res := "NO"
+			if *l.Resolved >= 0.5 {
+				res = "YES"
+			}
+			out = append(out, fmt.Sprintf("%s resolved %s for this outcome: entry %.3f → payout %.0f, edge at entry %+.3f.", l.Label, res, l.EntryPrice, *l.Resolved, *l.EdgeAtEntry))
+		case l.MovePct != 0 && l.Venue != "polymarket":
+			out = append(out, fmt.Sprintf("%s moved %+.2f%% between entry %.4g and exit %.4g.", l.Label, l.MovePct, l.EntryPrice, l.ExitPrice))
+		case l.MovePct != 0:
+			out = append(out, fmt.Sprintf("%s: bought at %.3f, exited at %.3f (%+.1f pts).", l.Label, l.EntryPrice, l.ExitPrice, (l.ExitPrice-l.EntryPrice)*100))
+		}
+	}
+	if a.RealizedPnLUSD != nil && math.Abs(*a.RealizedPnLUSD-a.CashFlowPnLUSD) > 0.01+0.01*math.Abs(*a.RealizedPnLUSD) {
+		out = append(out, fmt.Sprintf("Miramarket reports realized PnL %s, but fills and settlements add up to %s. Some cash flow (e.g. a pending trade) isn't in the trade list.", signed(*a.RealizedPnLUSD), signed(a.CashFlowPnLUSD)))
+	}
+	if a.OpenValueUSD > 0 {
+		out = append(out, fmt.Sprintf("Still holding positions worth %s at the last mark.", usd(a.OpenValueUSD)))
+	}
+	return out
+}
+
+func signed(v float64) string {
+	if math.Abs(v) < 1 {
+		return fmt.Sprintf("%+.3f USD", v)
+	}
+	return fmt.Sprintf("%+.2f USD", v)
+}
+
+func dedupe(xs []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, x := range xs {
+		if !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func round(v float64, p int) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	m := math.Pow(10, float64(p))
+	return math.Round(v*m) / m
+}
+
+func short(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}

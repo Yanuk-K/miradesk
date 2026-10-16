@@ -1,0 +1,534 @@
+// Package thesis turns research on a Polymarket market into a tracked,
+// scoreable thesis: resolution framing, evidence with odds scrubbed out,
+// several blind forecasts (price withheld), a blend with the market price
+// done in code, edge net of fees, quarter-Kelly sizing, red-team
+// invalidations that compile into strategy exits, and a Brier post-mortem
+// once the market resolves.
+//
+// Evidence base: LLM forecasters improve most from retrieval and from
+// aggregating several samples (Halawi et al. 2024; AIA Forecaster 2025). On
+// liquid markets they lose to the crowd alone but beat it blended with it,
+// and blending in code beats showing the model the price (Schoenegger et al.
+// 2024). Hence: the price never reaches the forecasters, and p_blend is what
+// edge and sizing use.
+package thesis
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Yanuk-K/miradesk/internal/strategy"
+)
+
+const (
+	StatusForecast    = "forecast"    // forecast made, no strategy yet
+	StatusDrafted     = "drafted"     // linked to a strategy draft
+	StatusLive        = "live"        // the linked strategy is running on Miramarket
+	StatusInvalidated = "invalidated" // an invalidation triggered before any strategy
+	StatusKilled      = "killed"      // closed by the user
+	StatusResolved    = "resolved"    // market resolved and scored
+)
+
+// Open statuses are watched by the monitor.
+var Open = []string{StatusForecast, StatusDrafted, StatusLive, StatusInvalidated}
+
+type Resolution struct {
+	Criteria  string   `json:"criteria"`
+	Source    string   `json:"source,omitempty"`
+	Deadline  string   `json:"deadline,omitempty"`
+	EdgeCases []string `json:"edge_cases,omitempty"`
+	StatusQuo string   `json:"status_quo,omitempty"` // what happens if nothing changes
+}
+
+type Evidence struct {
+	Title     string `json:"title"`
+	URL       string `json:"url,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Published string `json:"published,omitempty"`
+	Snippet   string `json:"snippet,omitempty"`
+	BaseRate  bool   `json:"base_rate,omitempty"` // found by the reference-class search
+}
+
+type Sample struct {
+	Model      string   `json:"model"`
+	View       string   `json:"view"` // outside | inside | jev
+	P          float64  `json:"p"`
+	Rationale  string   `json:"rationale,omitempty"`
+	KeyFactors []string `json:"key_factors,omitempty"`
+	Err        string   `json:"error,omitempty"`
+}
+
+// Invalidation is a condition that breaks the thesis. Price and date kinds
+// compile into strategy exits; news kinds are watched only.
+type Invalidation struct {
+	Kind        string  `json:"kind"` // price | date | news
+	Description string  `json:"description"`
+	Venue       string  `json:"venue,omitempty"` // polymarket | hyperliquid | base_stocks
+	Market      string  `json:"market,omitempty"`
+	MarketID    string  `json:"market_id,omitempty"` // resolved Polymarket id
+	Label       string  `json:"label,omitempty"`
+	Outcome     string  `json:"outcome,omitempty"`
+	Op          string  `json:"op,omitempty"` // above | below
+	Threshold   float64 `json:"threshold,omitempty"`
+	Date        string  `json:"date,omitempty"` // YYYY-MM-DD
+	CoveredBy   string  `json:"covered_by,omitempty"`
+	Triggered   string  `json:"triggered_at,omitempty"`
+	Unresolved  bool    `json:"unresolved,omitempty"` // market could not be found: watched as news
+}
+
+type Catalyst struct {
+	Date   string `json:"date"`
+	Event  string `json:"event"`
+	Passed bool   `json:"passed,omitempty"`
+}
+
+type Scores struct {
+	Outcome     float64  `json:"outcome"` // 1 = YES
+	BrierBlind  float64  `json:"brier_blind"`
+	BrierExt    float64  `json:"brier_extremized"`
+	BrierMarket float64  `json:"brier_market"`
+	BrierBlend  float64  `json:"brier_blend"`
+	PnLUSD      *float64 `json:"pnl_usd,omitempty"` // from the linked run, when known
+}
+
+type Note struct {
+	At   string `json:"at"`
+	Text string `json:"text"`
+}
+
+type Thesis struct {
+	ID         string   `json:"id"`
+	ParentID   string   `json:"parent_id,omitempty"`
+	Status     string   `json:"status"`
+	Claim      string   `json:"claim"`
+	MarketID   string   `json:"market_id"`
+	Question   string   `json:"question"`
+	EventID    string   `json:"event_id,omitempty"`
+	EventTitle string   `json:"event_title,omitempty"`
+	URL        string   `json:"url,omitempty"`
+	Outcomes   []string `json:"outcomes"`
+	TokenIDs   []string `json:"token_ids,omitempty"`
+	EndDate    string   `json:"end_date,omitempty"`
+
+	Resolution     Resolution `json:"resolution"`
+	ReferenceClass string     `json:"reference_class,omitempty"`
+	BaseRate       *float64   `json:"base_rate,omitempty"`
+	SubQuestions   []string   `json:"sub_questions,omitempty"`
+	Evidence       []Evidence `json:"evidence"`
+	Lessons        []string   `json:"lessons_used,omitempty"`
+
+	Samples []Sample `json:"samples"`
+	PBlind  float64  `json:"p_blind"`      // median of samples, P(YES)
+	PExt    float64  `json:"p_extremized"` // log-odds × √3, kept for calibration
+	IQR     float64  `json:"samples_iqr"`
+
+	PMarket     float64 `json:"p_market"` // YES mid at forecast time
+	AskYes      float64 `json:"ask_yes"`
+	AskNo       float64 `json:"ask_no"`
+	Liquidity   float64 `json:"liquidity_usd"`
+	Volume24h   float64 `json:"volume_24h_usd"`
+	DaysLeft    float64 `json:"days_left"`
+	BlendWeight float64 `json:"blend_weight"` // weight on the model
+	PBlend      float64 `json:"p_blend"`
+	FeeRate     float64 `json:"fee_rate"` // per side, as a fraction of notional
+
+	Side          string   `json:"side"` // YES | NO | PASS
+	EdgeYes       float64  `json:"edge_yes"`
+	EdgeNo        float64  `json:"edge_no"`
+	Edge          float64  `json:"edge"`           // chosen side, per $1 share, net of fees
+	ReturnPct     float64  `json:"return_pct"`     // edge / cost, if held to resolution
+	AnnualizedPct float64  `json:"annualized_pct"` // compounding over days left
+	Kelly         float64  `json:"kelly_fraction"` // quarter Kelly, share of bankroll
+	BankrollUSD   float64  `json:"bankroll_usd,omitempty"`
+	SizeUSD       float64  `json:"size_usd,omitempty"`
+	Flags         []string `json:"flags,omitempty"`
+
+	Risks         []string       `json:"risks,omitempty"`
+	KillCriteria  string         `json:"kill_criteria,omitempty"`
+	Invalidations []Invalidation `json:"invalidations,omitempty"`
+	Catalysts     []Catalyst     `json:"catalysts,omitempty"`
+
+	StrategyID    string         `json:"strategy_id,omitempty"`   // local draft
+	MiramarketID  string         `json:"miramarket_id,omitempty"` // posted strategy
+	SuggestedSpec *strategy.Spec `json:"suggested_spec,omitempty"`
+
+	Scores     *Scores  `json:"scores,omitempty"`
+	Lesson     string   `json:"lesson,omitempty"`
+	Notes      []Note   `json:"notes,omitempty"`
+	Models     []string `json:"models,omitempty"`
+	ForecastAt string   `json:"forecast_at"`
+	ResolvedAt string   `json:"resolved_at,omitempty"`
+	CreatedAt  string   `json:"created_at,omitempty"`
+}
+
+func (t *Thesis) AddNote(text string) {
+	t.Notes = append(t.Notes, Note{At: time.Now().UTC().Format("2006-01-02 15:04"), Text: text})
+	if len(t.Notes) > 50 {
+		t.Notes = t.Notes[len(t.Notes)-50:]
+	}
+}
+
+// OutcomeLabel is the market's label for a side ("Yes"/"No" or the two
+// outcome names of a binary market).
+func (t *Thesis) OutcomeLabel(side string) string {
+	i := 0
+	if side == "NO" {
+		i = 1
+	}
+	if i < len(t.Outcomes) {
+		return t.Outcomes[i]
+	}
+	return map[string]string{"YES": "Yes", "NO": "No"}[side]
+}
+
+// ---- aggregation & pricing (all in code, never in the model) ----
+
+// Aggregate takes the median of valid samples, their interquartile range and
+// the extremized median (log-odds × d, d = √3 per the AIA Forecaster).
+func Aggregate(samples []Sample) (median, iqr, ext float64, n int) {
+	var ps []float64
+	for _, s := range samples {
+		if s.Err == "" && s.P > 0 && s.P < 1 {
+			ps = append(ps, s.P)
+		}
+	}
+	if len(ps) == 0 {
+		return math.NaN(), 0, math.NaN(), 0
+	}
+	sort.Float64s(ps)
+	median = quantile(ps, 0.5)
+	iqr = quantile(ps, 0.75) - quantile(ps, 0.25)
+	return median, iqr, Extremize(median, math.Sqrt(3)), len(ps)
+}
+
+func quantile(sorted []float64, q float64) float64 {
+	if len(sorted) == 1 {
+		return sorted[0]
+	}
+	pos := q * float64(len(sorted)-1)
+	lo := int(math.Floor(pos))
+	hi := int(math.Ceil(pos))
+	return sorted[lo] + (sorted[hi]-sorted[lo])*(pos-float64(lo))
+}
+
+func Extremize(p, d float64) float64 {
+	p = clamp(p, 0.001, 0.999)
+	return 1 / (1 + math.Exp(-d*math.Log(p/(1-p))))
+}
+
+// BlendWeight is the weight on the model: about a third on liquid markets
+// (where the crowd beats the model alone), more on thin ones, less at the
+// extremes where LLM forecasters are weakest.
+func BlendWeight(liquidity, pMarket float64) float64 {
+	w := 0.5
+	switch {
+	case liquidity >= 100_000:
+		w = 0.3
+	case liquidity >= 10_000:
+		w = 0.4
+	}
+	if pMarket < 0.05 || pMarket > 0.95 {
+		w = math.Min(w, 0.2)
+	}
+	return w
+}
+
+// Pricing computes edges, side, return and quarter-Kelly for a blended
+// probability against the asks, net of a per-side fee, held to resolution.
+type Pricing struct {
+	EdgeYes, EdgeNo, Edge, ReturnPct, AnnualizedPct, Kelly float64
+	Side                                                   string
+}
+
+func Price(pBlend, askYes, askNo, fee, daysLeft, minEdge float64) Pricing {
+	var pr Pricing
+	costY, costN := askYes*(1+fee), askNo*(1+fee)
+	pr.EdgeYes = pBlend - costY
+	pr.EdgeNo = (1 - pBlend) - costN
+	pr.Side = "PASS"
+	cost, p := 0.0, 0.0
+	switch {
+	case pr.EdgeYes >= pr.EdgeNo && pr.EdgeYes >= minEdge && askYes > 0:
+		pr.Side, pr.Edge, cost, p = "YES", pr.EdgeYes, costY, pBlend
+	case pr.EdgeNo > pr.EdgeYes && pr.EdgeNo >= minEdge && askNo > 0:
+		pr.Side, pr.Edge, cost, p = "NO", pr.EdgeNo, costN, 1-pBlend
+	default:
+		pr.Edge = math.Max(pr.EdgeYes, pr.EdgeNo)
+		return pr
+	}
+	if cost > 0 && cost < 1 {
+		pr.ReturnPct = pr.Edge / cost * 100
+		if daysLeft >= 1 {
+			pr.AnnualizedPct = (math.Pow(1+pr.Edge/cost, 365/daysLeft) - 1) * 100
+		}
+		// Kelly for a contract paying 1 at cost c with win probability p.
+		pr.Kelly = math.Max(0, (p-cost)/(1-cost)) / 4
+	}
+	return pr
+}
+
+// Size turns the Kelly fraction into dollars, capped at 2% of the book's
+// liquidity and checked against Polymarket's minimums ($1 and 5 shares).
+func Size(kelly, bankroll, liquidity, cost float64) (usd float64, note string) {
+	if bankroll <= 0 || kelly <= 0 {
+		return 0, ""
+	}
+	usd = bankroll * kelly
+	if liquidity > 0 && usd > liquidity*0.02 {
+		usd, note = liquidity*0.02, "capped at 2% of the market's liquidity"
+	}
+	if min := math.Max(1, 5*cost); usd < min {
+		return 0, fmt.Sprintf("Kelly size $%.2f is below the Polymarket minimum of $%.2f (5 shares, $1); skip or accept a larger-than-Kelly stake", usd, min)
+	}
+	return usd, note
+}
+
+// Flags explain why a forecast deserves less trust.
+func Flags(t *Thesis, resolvedTheses int) []string {
+	var f []string
+	if n := len(t.Evidence); n < 5 {
+		f = append(f, fmt.Sprintf("thin evidence (%d items): the edge may be mechanical", n))
+	}
+	if t.PMarket < 0.05 || t.PMarket > 0.95 {
+		f = append(f, "extreme market price: LLM forecasts are least reliable below 5% and above 95%")
+	}
+	if t.IQR > 0.15 {
+		f = append(f, fmt.Sprintf("forecasts disagree (IQR %.2f): consider one targeted search on the disputed point", t.IQR))
+	}
+	if math.Abs(t.PBlind-t.PMarket) > 0.25 {
+		f = append(f, "the blind forecast is far from the market: check for missed news or a misread of the resolution rules before trusting it")
+	}
+	if t.Liquidity > 0 && t.Liquidity < 5000 {
+		f = append(f, "illiquid market (< $5k): fills will move the price")
+	}
+	if t.DaysLeft > 0 && t.DaysLeft < 2 {
+		f = append(f, "resolves within 2 days")
+	}
+	if resolvedTheses < 30 {
+		f = append(f, fmt.Sprintf("uncalibrated: only %d resolved theses so far, so don't treat this edge as proven", resolvedTheses))
+	}
+	return f
+}
+
+// ---- strategy linkage ----
+
+// SuggestSpec drafts a strategy for the thesis: buy the chosen side, take
+// profit when the market reaches the blended fair value, the floor-rule stop,
+// and exits for every price/date invalidation that names a resolved market.
+func SuggestSpec(t *Thesis, principal float64) *strategy.Spec {
+	if t.Side != "YES" && t.Side != "NO" {
+		return nil
+	}
+	if principal <= 0 {
+		principal = 10
+	}
+	fair := t.PBlend
+	if t.Side == "NO" {
+		fair = 1 - t.PBlend
+	}
+	leg := strategy.LegSpec{Venue: "polymarket", Market: t.MarketID, Outcome: t.OutcomeLabel(t.Side), AllocationPct: 100,
+		StopLoss: &strategy.ExitSpec{Threshold: 0}} // 0 = floor rule p/2
+	if fair < 0.97 {
+		leg.TakeProfits = []strategy.ExitSpec{{Threshold: round(fair, 2)}}
+	}
+	var earliest string
+	for _, inv := range t.Invalidations {
+		switch inv.Kind {
+		case "price":
+			if c, ok := invCond(inv); ok {
+				leg.ExitWhen = append(leg.ExitWhen, c)
+			}
+		case "date":
+			if inv.Date != "" && (earliest == "" || inv.Date < earliest) {
+				earliest = inv.Date
+			}
+		}
+	}
+	if earliest != "" {
+		leg.TimeExit = &strategy.CondSpec{Venue: "polymarket", Market: t.MarketID, Signal: "at_time", At: earliest + "T00:00:00Z"}
+	}
+	return &strategy.Spec{Name: "Thesis: " + short(t.Question, 60), PrincipalUSD: round(principal, 2), Legs: []strategy.LegSpec{leg}}
+}
+
+func invCond(inv Invalidation) (strategy.CondSpec, bool) {
+	if inv.Op != "above" && inv.Op != "below" || inv.Threshold <= 0 {
+		return strategy.CondSpec{}, false
+	}
+	switch inv.Venue {
+	case "polymarket", "":
+		if inv.MarketID == "" {
+			return strategy.CondSpec{}, false
+		}
+		out := inv.Outcome
+		if out == "" {
+			out = "Yes"
+		}
+		return strategy.CondSpec{Venue: "polymarket", Market: inv.MarketID, Outcome: out, Signal: "probability", Op: inv.Op, Threshold: inv.Threshold}, true
+	case "hyperliquid", "base_stocks":
+		if inv.Market == "" {
+			return strategy.CondSpec{}, false
+		}
+		return strategy.CondSpec{Venue: inv.Venue, Market: inv.Market, Signal: "price", Op: inv.Op, Threshold: inv.Threshold}, true
+	}
+	return strategy.CondSpec{}, false
+}
+
+// Coverage marks which invalidations the strategy exits on and returns the
+// ones it misses. Price invalidations need a condition on the same market in
+// the same direction with a threshold within 0.03 (probabilities) or 3%
+// (prices); date invalidations need an absolute-time trigger no later than
+// a day after the date. News invalidations are watched, not compiled.
+func Coverage(t *Thesis, s *strategy.Strategy) (missing []Invalidation) {
+	for i := range t.Invalidations {
+		inv := &t.Invalidations[i]
+		inv.CoveredBy = ""
+		for _, n := range s.Nodes {
+			c := n.Condition
+			if n.Type != "CONDITION" || c == nil {
+				continue
+			}
+			switch inv.Kind {
+			case "price":
+				id := inv.MarketID
+				if id == "" {
+					id = inv.Market
+				}
+				if id == "" || !strings.EqualFold(c.Watch.MarketID, id) && !strings.EqualFold(strings.TrimPrefix(c.Watch.MarketID, "hl:"), id) {
+					continue
+				}
+				if inv.Outcome != "" && c.Watch.OutcomeToken != "" && !strings.EqualFold(c.Watch.OutcomeToken, inv.Outcome) {
+					continue // the other side of the market
+				}
+				want := map[string]string{"above": "CROSS_ABOVE", "below": "CROSS_BELOW"}[inv.Op]
+				tol := 0.03
+				if inv.Threshold > 1 {
+					tol = inv.Threshold * 0.03
+				}
+				if c.Trigger == want && math.Abs(c.Threshold-inv.Threshold) <= tol {
+					inv.CoveredBy = n.NodeID
+				}
+			case "date":
+				if c.Timing == nil || c.Timing.Mode != "ABSOLUTE_TIME" || inv.Date == "" {
+					continue
+				}
+				at, err1 := time.Parse(time.RFC3339, c.Timing.AbsoluteTimeISO)
+				d, err2 := time.Parse("2006-01-02", inv.Date)
+				if err1 == nil && err2 == nil && !at.After(d.Add(24*time.Hour)) {
+					inv.CoveredBy = n.NodeID
+				}
+			}
+			if inv.CoveredBy != "" {
+				break
+			}
+		}
+		if inv.CoveredBy == "" && inv.Kind != "news" {
+			missing = append(missing, *inv)
+		}
+	}
+	return missing
+}
+
+// ---- scoring & calibration ----
+
+func Score(t *Thesis, outcome float64) *Scores {
+	sq := func(p float64) float64 { return round((p-outcome)*(p-outcome), 4) }
+	return &Scores{Outcome: outcome, BrierBlind: sq(t.PBlind), BrierExt: sq(t.PExt), BrierMarket: sq(t.PMarket), BrierBlend: sq(t.PBlend)}
+}
+
+type Bucket struct {
+	Range     string  `json:"range"`
+	N         int     `json:"n"`
+	MeanBlind float64 `json:"mean_p_blind"`
+	MeanBlend float64 `json:"mean_p_blend"`
+	MeanMkt   float64 `json:"mean_p_market"`
+	HitRate   float64 `json:"hit_rate"`
+}
+
+type Calibration struct {
+	Resolved    int      `json:"resolved"`
+	BrierBlind  float64  `json:"brier_blind"`
+	BrierExt    float64  `json:"brier_extremized"`
+	BrierMarket float64  `json:"brier_market"`
+	BrierBlend  float64  `json:"brier_blend"`
+	SkillBlend  float64  `json:"skill_blend_vs_market"` // 1 - BS_blend/BS_market
+	Buckets     []Bucket `json:"buckets"`
+	Traded      int      `json:"traded"`
+	WinRatePct  float64  `json:"traded_win_rate_pct,omitempty"`
+	Note        string   `json:"note,omitempty"`
+}
+
+// Calibrate scores resolved theses: Brier per forecast type and a 5-bucket
+// reliability table on the blind forecast.
+func Calibrate(ts []Thesis) Calibration {
+	var c Calibration
+	type acc struct{ n, hits, sb, sbl, sm float64 }
+	buckets := make([]acc, 5)
+	wins := 0
+	for _, t := range ts {
+		if t.Scores == nil {
+			continue
+		}
+		s := t.Scores
+		c.Resolved++
+		c.BrierBlind += s.BrierBlind
+		c.BrierExt += s.BrierExt
+		c.BrierMarket += s.BrierMarket
+		c.BrierBlend += s.BrierBlend
+		i := min(int(t.PBlind*5), 4)
+		buckets[i].n++
+		buckets[i].hits += s.Outcome
+		buckets[i].sb += t.PBlind
+		buckets[i].sbl += t.PBlend
+		buckets[i].sm += t.PMarket
+		if t.Side == "YES" || t.Side == "NO" {
+			c.Traded++
+			if (t.Side == "YES") == (s.Outcome >= 0.5) {
+				wins++
+			}
+		}
+	}
+	if c.Resolved == 0 {
+		c.Note = "No resolved theses yet."
+		return c
+	}
+	n := float64(c.Resolved)
+	c.BrierBlind, c.BrierExt, c.BrierMarket, c.BrierBlend = round(c.BrierBlind/n, 4), round(c.BrierExt/n, 4), round(c.BrierMarket/n, 4), round(c.BrierBlend/n, 4)
+	if c.BrierMarket > 0 {
+		c.SkillBlend = round(1-c.BrierBlend/c.BrierMarket, 3)
+	}
+	if c.Traded > 0 {
+		c.WinRatePct = round(float64(wins)/float64(c.Traded)*100, 1)
+	}
+	for i, b := range buckets {
+		if b.n == 0 {
+			continue
+		}
+		c.Buckets = append(c.Buckets, Bucket{Range: fmt.Sprintf("%d–%d%%", i*20, i*20+20), N: int(b.n), MeanBlind: round(b.sb/b.n, 3),
+			MeanBlend: round(b.sbl/b.n, 3), MeanMkt: round(b.sm/b.n, 3), HitRate: round(b.hits/b.n, 3)})
+	}
+	if c.Resolved < 30 {
+		c.Note = fmt.Sprintf("Only %d resolved theses: these scores are noise until about 30.", c.Resolved)
+	}
+	return c
+}
+
+func clamp(v, lo, hi float64) float64 { return math.Max(lo, math.Min(hi, v)) }
+
+func round(v float64, p int) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	m := math.Pow(10, float64(p))
+	return math.Round(v*m) / m
+}
+
+func short(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}

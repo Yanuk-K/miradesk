@@ -51,3 +51,19 @@ func TestCacheSharesSuccessfulLoad(t *testing.T) {
 		t.Fatalf("loaded %d times, want 1", calls)
 	}
 }
+
+func TestAsOfReportsWhenCachedDataWasFetched(t *testing.T) {
+	c := NewCache(8)
+	_, first, _ := c.GetOrLoadAt("k", time.Minute, func() ([]byte, error) { return []byte("v"), nil })
+	time.Sleep(5 * time.Millisecond)
+	_, again, _ := c.GetOrLoadAt("k", time.Minute, func() ([]byte, error) { return []byte("v2"), nil })
+	if !again.Equal(first) {
+		t.Fatalf("a cache hit must report the original fetch time: %v vs %v", again, first)
+	}
+	ctx, ao := WithAsOf(context.Background())
+	Note(ctx, first.Add(time.Second))
+	Note(ctx, first)
+	if got, ok := ao.Time(); !ok || !got.Equal(first) {
+		t.Fatalf("as-of = %v, want the oldest note %v", got, first)
+	}
+}

@@ -102,11 +102,12 @@ func dashboardTools() []*Tool {
 	return []*Tool{
 		{
 			Name: "dashboard_add_widget", Label: "Adding widget to dashboard", ClientOnly: true,
-			Description: "Pin a result to the user's open MiraDesk dashboard tab as a new widget: a table or chart (rows) or a note/html (string). Use when the user asks to add, pin or save something to the dashboard. Needs an open dashboard.",
-			Schema: schema([]string{"widget_type", "name", "data"}, map[string]string{
+			Description: "Pin a result to the user's open MiraDesk dashboard tab as a new widget: a chart already shown in this chat (chart_name), a table or chart (rows), or a note/html (string). Use when the user asks to add, pin or save something to the dashboard. Needs an open dashboard.",
+			Schema: schema([]string{"widget_type", "name"}, map[string]string{
 				"widget_type": "string(table,chart,note,html)|",
 				"name":        "string|Widget title",
 				"description": "string|",
+				"chart_name":  "string|Title of a chart already shown in this chat (from the chart tool or any charting tool) to pin exactly as shown; data and chart are then not needed",
 				"data":        `{"description":"Rows (array of flat objects) for table/chart; a markdown or HTML string for note/html","anyOf":[{"type":"array","items":{"type":"object"}},{"type":"string"}]}`,
 				"chart":       `{"type":"object","description":"Required for chart","properties":{"type":{"type":"string","enum":["line","bar","scatter","pie","donut"]},"x":{"type":"string"},"y":{"type":"array","items":{"type":"string"}}},"required":["type","x","y"]}`,
 			}),
@@ -133,6 +134,7 @@ func dashboardAddWidget(c *Call, args json.RawMessage) (any, error) {
 		Name        string          `json:"name"`
 		Description string          `json:"description"`
 		Data        json.RawMessage `json:"data"`
+		ChartName   string          `json:"chart_name"`
 		Chart       *struct {
 			Type string   `json:"type"`
 			X    string   `json:"x"`
@@ -148,6 +150,22 @@ func dashboardAddWidget(c *Call, args json.RawMessage) (any, error) {
 	input := map[string]any{"widget_type": a.WidgetType, "name": a.Name}
 	if a.Description != "" {
 		input["description"] = a.Description
+	}
+	if a.ChartName != "" {
+		art, ok := c.data.chart(a.ChartName)
+		if !ok {
+			return nil, fmt.Errorf("no chart named %q in this chat; use the exact chart title", a.ChartName)
+		}
+		input["widget_type"], input["data"] = "chart", art.Content
+		if art.Figure != nil {
+			input["figure"] = art.Figure
+		} else if art.ChartParams != nil {
+			input["chart_params"] = art.ChartParams
+		}
+		if a.Name == "" {
+			input["name"] = art.Name
+		}
+		return nil, c.SuspendFunction("add_generative_widget", input)
 	}
 	switch a.WidgetType {
 	case "note", "html":

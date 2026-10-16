@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -59,7 +60,8 @@ func strategyTools() []*Tool {
 			Description: "Create (or replace) a Miramarket strategy and save it locally as a draft. Prefer `spec` (compact: entry gates, legs, tiered take-profits, stop-loss, time exit) which compiles into a valid ConditionalActionStrategy graph with real market ids. Use `graph` only for advanced hand-built graphs. Returns the strategy id, a plain-English flow, validation errors/warnings and estimated capital per action.",
 			Schema: schema(nil, map[string]string{"spec": specSchema, "graph": `{"type":"object","description":"Raw ConditionalActionStrategy JSON (advanced)"}`,
 				"name": "string|Display name (defaults to spec.name)", "replace_id": "string|Existing local strategy id to overwrite",
-				"user_request": "string|The user's own words describing the strategy (used to resolve free-text markets with Jev and to critic-check the result)"}),
+				"user_request": "string|The user's own words describing the strategy (used to resolve free-text markets with Jev and to critic-check the result)",
+				"thesis_id":    "string|Thesis this strategy implements (th_…): links them and checks that the exits cover the thesis's invalidations"}),
 			Handler: strategyCreate, Timeout: 60 * time.Second,
 		},
 		{
@@ -69,7 +71,8 @@ func strategyTools() []*Tool {
 				"start": "string|RFC3339 start (overrides days)", "end": "string|RFC3339 end (default now)",
 				"fee_bps":      `{"type":"object","description":"Per-venue taker fee bps override, keys POLYMARKET/HYPERLIQUID/BASE_STOCKS","additionalProperties":{"type":"number"}}`,
 				"slippage_bps": `{"type":"object","description":"Per-venue slippage bps override","additionalProperties":{"type":"number"}}`,
-				"stock_source": "string(token,underlying)|Price source for stocks (default token for ≤40d, else underlying)"}),
+				"stock_source": "string(token,underlying)|Price source for stocks (default token for ≤40d, else underlying)",
+				"calibrated":   "boolean|Use the fees and slippage measured on the account's live fills where available (default true; see strategy_runs action=calibration)"}),
 			Handler: strategyBacktest, Timeout: 120 * time.Second,
 		},
 		{
@@ -108,6 +111,21 @@ func validateStrategy(c *Call, s *strategy.Strategy, name string) Validation {
 		return Validation{Valid: local.Valid, Validator: "built-in port (miramarket-cli unavailable: " + short(err.Error(), 160) + ")", Errors: local.Errors, Warnings: local.Warnings}
 	}
 	v := Validation{Valid: cli.Valid, Validator: "miramarket-cli", Errors: append([]string{}, cli.Errors...), Warnings: append(cli.Warnings, local.Warnings...)}
+	// A miramarket-cli built before HIP-3 support (prediction_market #419)
+	// rejects hl:<dex>:<COIN>; Miramarket's server takes it. Keep the draft
+	// for backtests and pre-flight, and say what posting needs.
+	if !cli.Valid && local.Valid {
+		var rest []string
+		for _, e := range v.Errors {
+			if !staleHIP3Error(e) {
+				rest = append(rest, e)
+			}
+		}
+		if len(rest) == 0 {
+			v.Valid, v.Errors = true, []string{}
+			v.Warnings = append(v.Warnings, "Your miramarket-cli predates HIP-3 perps and rejects hl:<dex>:<COIN> ids, so this draft can be backtested and pre-flighted here but not posted until the CLI is rebuilt (prediction_market: npm --prefix services/miramarket-cli run build).")
+		}
+	}
 	if cli.Valid && !local.Valid {
 		// The CLI accepts it, but the runtime would execute it wrongly.
 		v.Valid = false
@@ -117,6 +135,13 @@ func validateStrategy(c *Call, s *strategy.Strategy, name string) Validation {
 	}
 	return v
 }
+
+// staleHIP3Error is an old CLI's complaint about a HIP-3 perp id.
+func staleHIP3Error(e string) bool {
+	return strings.Contains(e, "which is not a Hyperliquid perp id") && hip3IDRe.MatchString(e)
+}
+
+var hip3IDRe = regexp.MustCompile(`names hl:[a-z0-9]{1,8}:[A-Za-z0-9]{1,16},`)
 
 type savedStrategy struct {
 	row    *store.StrategyRow
@@ -145,6 +170,7 @@ func strategyCreate(c *Call, args json.RawMessage) (any, error) {
 		Name        string          `json:"name"`
 		ReplaceID   string          `json:"replace_id"`
 		UserRequest string          `json:"user_request"`
+		ThesisID    string          `json:"thesis_id"`
 	}](args)
 	if err != nil {
 		return nil, err
@@ -203,6 +229,13 @@ func strategyCreate(c *Call, args json.RawMessage) (any, error) {
 	_ = c.Out.Table(c.Name("Strategy flow: "+short(a.Name, 40)), desc, flowRows(s, labels))
 	out := map[string]any{"saved": true, "strategy_id": row.ID, "name": a.Name, "flow": desc, "validator": rep.Validator, "warnings": rep.Warnings,
 		"capital_estimate": capRows, "nodes": nodeIndex(s), "next": "Backtest with strategy_backtest; push to Miramarket only when the user asks (miramarket_push)."}
+	if a.ThesisID != "" && c.A.d.Theses != nil {
+		if t, err := c.A.d.Theses.Get(c.Ctx, a.ThesisID); err != nil {
+			out["thesis_error"] = err.Error()
+		} else if link, err := linkThesis(c, t, row.ID, s); err == nil {
+			out["thesis"] = link
+		}
+	}
 	if cr := critic(c, a.UserRequest, desc, s.PrincipalUSD); cr != nil {
 		out["jev_critic"] = cr
 		if v, ok := cr["matches_request"].(float64); ok && v < 0.5 {
@@ -262,6 +295,7 @@ func nodeIndex(s *strategy.Strategy) []map[string]any {
 }
 
 type btArgs struct {
+	Calibrated  *bool              `json:"calibrated"`
 	StrategyID  string             `json:"strategy_id"`
 	Days        float64            `json:"days"`
 	Start       string             `json:"start"`
@@ -329,6 +363,7 @@ func strategyBacktest(c *Call, args json.RawMessage) (any, error) {
 		return nil, err
 	}
 	p := a.params(start, end)
+	notes = append(notes, calibrate(c, &p, a)...)
 	res, err := backtest.Run(ss.s, data, p)
 	if err != nil {
 		return nil, err
@@ -437,6 +472,8 @@ func strategySweep(c *Call, args json.RawMessage) (any, error) {
 		return nil, err
 	}
 	orig := node.Condition.Threshold
+	p := bt.params(start, end)
+	calNotes := calibrate(c, &p, bt)
 	var rows []map[string]any
 	for _, v := range a.Values {
 		node.Condition.Threshold = v
@@ -444,7 +481,7 @@ func strategySweep(c *Call, args json.RawMessage) (any, error) {
 			rows = append(rows, map[string]any{"threshold": v, "error": strings.Join(rep.Errors, "; ")})
 			continue
 		}
-		res, err := backtest.Run(ss.s, data, bt.params(start, end))
+		res, err := backtest.Run(ss.s, data, p)
 		if err != nil {
 			rows = append(rows, map[string]any{"threshold": v, "error": err.Error()})
 			continue
@@ -467,7 +504,7 @@ func strategySweep(c *Call, args json.RawMessage) (any, error) {
 			protocol.ChartParams{ChartType: "bar", XKey: "threshold", YKey: []string{"return_pct", "max_dd_pct"}})
 	}
 	return map[string]any{"node": a.NodeID, "original_threshold": orig, "window": []string{start.Format(time.RFC3339), end.Format(time.RFC3339)}, "results": rows,
-		"note": "In-sample results; beware overfitting. To adopt a level, recreate the strategy with strategy_create (replace_id)."}, nil
+		"costs": calNotes, "note": "In-sample results; beware overfitting. To adopt a level, recreate the strategy with strategy_create (replace_id)."}, nil
 }
 
 func toF(v any) float64 {
@@ -518,4 +555,39 @@ func strategyGet(c *Call, args json.RawMessage) (any, error) {
 		out["recent_backtests"] = list
 	}
 	return out, nil
+}
+
+// calibrate sets backtest fees and slippage per venue to what the account's
+// live fills paid (fee rate from ≥1 leg, median slippage from ≥3 fills),
+// unless the caller overrode them or turned calibration off.
+func calibrate(c *Call, p *backtest.Params, a btArgs) []string {
+	if c.A.d.Runs == nil || (a.Calibrated != nil && !*a.Calibrated) {
+		return nil
+	}
+	cal, err := c.A.d.Runs.Calibration(c.Ctx, c.A.d.Markets, false)
+	if err != nil {
+		return nil
+	}
+	overridden := func(m map[string]float64, venue string) bool {
+		for k := range m {
+			if strategy.NormalizeVenue(k) == venue {
+				return true
+			}
+		}
+		return false
+	}
+	var notes []string
+	for venue, key := range map[string]string{strategy.VenuePolymarket: "polymarket", strategy.VenueHyperliquid: "hyperliquid", strategy.VenueBaseStocks: "base_stocks"} {
+		vc := cal.Venue(key)
+		if vc.FeeLegs >= 1 && !overridden(a.FeeBps, venue) {
+			p.FeeBps[venue] = vc.FeeRate * 1e4
+			notes = append(notes, fmt.Sprintf("%s fee %.2f%% per side, as paid on %d live leg(s).", key, vc.FeeRate*100, vc.FeeLegs))
+		}
+		if vc.Fills >= 3 && !overridden(a.SlippageBps, venue) {
+			p.SlippageBps[venue] = math.Max(vc.MedianBps, 0)
+			notes = append(notes, fmt.Sprintf("%s slippage %.0f bps: median of %d live fills against the price at intent.", key, math.Max(vc.MedianBps, 0), vc.Fills))
+		}
+	}
+	sort.Strings(notes)
+	return notes
 }

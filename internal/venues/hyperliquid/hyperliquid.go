@@ -1,11 +1,12 @@
 // Package hyperliquid reads Hyperliquid perp market data from the public
-// /info endpoint: universe + live contexts, candles, funding, books.
+// /info endpoint: universe + live contexts, candles, funding, books, on the
+// main dex and the HIP-3 builder dexes (dex.go).
 package hyperliquid
 
 import (
 	"context"
 	"fmt"
-	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,8 +32,13 @@ func (c *Client) info(ctx context.Context, body any, ttl time.Duration, out any)
 }
 
 type Perp struct {
-	Coin          string  `json:"coin"`
-	AssetIndex    int     `json:"asset_index"`
+	Coin          string  `json:"coin"`               // the exchange's spelling: BTC, kPEPE, xyz:NVDA
+	Dex           string  `json:"dex,omitempty"`      // HIP-3 dex ("xyz"); empty on the main dex
+	DexName       string  `json:"dex_name,omitempty"` // the deployer's name ("XYZ")
+	Ticker        string  `json:"ticker"`             // the coin without its dex prefix
+	Category      string  `json:"category,omitempty"` // crypto, stocks, indices, commodities, fx, rates, preipo
+	AssetIndex    int     `json:"asset_index"`        // position in its dex's universe
+	AssetID       int     `json:"asset_id"`           // what orders carry
 	MarkPx        float64 `json:"mark_px"`
 	MidPx         float64 `json:"mid_px"`
 	OraclePx      float64 `json:"oracle_px"`
@@ -47,85 +53,60 @@ type Perp struct {
 	MaxLeverage   int     `json:"max_leverage"`
 	SzDecimals    int     `json:"sz_decimals"`
 	OnlyIsolated  bool    `json:"only_isolated,omitempty"`
+	TakerFeeBps   float64 `json:"taker_fee_bps"` // base tier
+	GrowthMode    bool    `json:"growth_mode,omitempty"`
 }
 
-// Perps returns every listed (non-delisted) main-dex perp with live context.
-func (c *Client) Perps(ctx context.Context) ([]Perp, error) {
-	var raw []jsonAny
-	if err := c.info(ctx, map[string]string{"type": "metaAndAssetCtxs"}, 10*time.Second, &raw); err != nil {
-		return nil, err
+// Isolated reports whether positions are isolated-margin only: every HIP-3
+// perp (its margin sits on its own dex) and main-dex coins that say so.
+func (p Perp) Isolated() bool { return p.Dex != "" || p.OnlyIsolated }
+
+// FeeScale is the taker fee as a multiple of the main dex's.
+func (p Perp) FeeScale() float64 {
+	if p.TakerFeeBps <= 0 {
+		return 1
 	}
-	if len(raw) < 2 {
-		return nil, fmt.Errorf("hyperliquid: unexpected metaAndAssetCtxs shape")
-	}
-	var meta struct {
-		Universe []struct {
-			Name         string `json:"name"`
-			SzDecimals   int    `json:"szDecimals"`
-			MaxLeverage  int    `json:"maxLeverage"`
-			OnlyIsolated bool   `json:"onlyIsolated"`
-			IsDelisted   bool   `json:"isDelisted"`
-		} `json:"universe"`
-	}
-	var ctxs []struct {
-		Funding      venues.Num `json:"funding"`
-		OpenInterest venues.Num `json:"openInterest"`
-		PrevDayPx    venues.Num `json:"prevDayPx"`
-		DayNtlVlm    venues.Num `json:"dayNtlVlm"`
-		Premium      venues.Num `json:"premium"`
-		OraclePx     venues.Num `json:"oraclePx"`
-		MarkPx       venues.Num `json:"markPx"`
-		MidPx        venues.Num `json:"midPx"`
-	}
-	if err := raw[0].decode(&meta); err != nil {
-		return nil, err
-	}
-	if err := raw[1].decode(&ctxs); err != nil {
-		return nil, err
-	}
-	out := make([]Perp, 0, len(meta.Universe))
-	for i, u := range meta.Universe {
-		if u.IsDelisted || i >= len(ctxs) {
-			continue
-		}
-		x := ctxs[i]
-		p := Perp{
-			Coin: u.Name, AssetIndex: i, MarkPx: x.MarkPx.F(), MidPx: x.MidPx.F(), OraclePx: x.OraclePx.F(),
-			PrevDayPx: x.PrevDayPx.F(), FundingHourly: x.Funding.F(), Premium: x.Premium.F(),
-			OpenInterest: x.OpenInterest.F(), Volume24hUSD: x.DayNtlVlm.F(), MaxLeverage: u.MaxLeverage,
-			SzDecimals: u.SzDecimals, OnlyIsolated: u.OnlyIsolated,
-		}
-		p.OIUSD = p.OpenInterest * p.MarkPx
-		p.FundingAPR = venues.Round(p.FundingHourly*24*365*100, 2)
-		if p.PrevDayPx > 0 {
-			p.Change24hPct = venues.Round((p.MarkPx/p.PrevDayPx-1)*100, 2)
-		}
-		out = append(out, p)
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Volume24hUSD > out[j].Volume24hUSD })
-	return out, nil
+	return p.TakerFeeBps / BaseTakerFeeBps
 }
 
-// NormalizeCoin maps user input ("bitcoin", "hl:BTC", "pepe") to a universe
-// symbol, verifying it exists.
+// Market is the strategy id of a perp ("hl:BTC", "hl:xyz:NVDA").
+func (p Perp) Market() string { return "hl:" + p.Coin }
+
+// NormalizeCoin maps user input ("bitcoin", "hl:BTC", "pepe", "xyz:NVDA",
+// "hl:xyz:nvda", "NVDA-PERP") to the exchange's spelling, verifying it is
+// listed. A bare ticker that is not on the main dex resolves to its HIP-3
+// listing with the most volume, as Miramarket's resolver does.
 func (c *Client) NormalizeCoin(ctx context.Context, in string) (string, *Perp, error) {
-	s := strings.TrimSpace(in)
-	s = strings.TrimPrefix(strings.TrimPrefix(s, "hl:"), "HL:")
-	s = strings.TrimSuffix(strings.ToUpper(s), "-PERP")
+	dex, s := SplitCoin(in)
+	s = strings.TrimSuffix(strings.ToUpper(strings.TrimSpace(s)), "-PERP")
 	s = strings.TrimSuffix(s, "USDT")
-	if a, ok := aliases[s]; ok {
+	if a, ok := aliases[s]; ok && dex == "" {
 		s = a
 	}
 	perps, err := c.Perps(ctx)
 	if err != nil {
 		return "", nil, err
 	}
+	if dex != "" {
+		want := dex + ":" + s
+		for i := range perps {
+			if strings.EqualFold(perps[i].Coin, want) {
+				return perps[i].Coin, &perps[i], nil
+			}
+		}
+		return "", nil, fmt.Errorf("hyperliquid perp %q not found (no %s listing on the %s dex)", in, s, dex)
+	}
 	for i := range perps {
-		if strings.EqualFold(perps[i].Coin, s) {
+		if perps[i].Dex == "" && strings.EqualFold(perps[i].Coin, s) {
 			return perps[i].Coin, &perps[i], nil
 		}
 	}
-	return "", nil, fmt.Errorf("hyperliquid perp %q not found", in)
+	for i := range perps { // by volume, so the busiest HIP-3 listing wins
+		if perps[i].Dex != "" && strings.EqualFold(perps[i].Ticker, s) {
+			return perps[i].Coin, &perps[i], nil
+		}
+	}
+	return "", nil, fmt.Errorf("hyperliquid perp %q not found on the main dex or a HIP-3 dex", in)
 }
 
 type Candle struct {
@@ -313,6 +294,39 @@ func (c *Client) PredictedFundings(ctx context.Context) ([]PredictedFunding, err
 			pf.Rates[name], pf.Hours[name] = d.FundingRate.F(), d.IntervalHrs.F()
 		}
 		out = append(out, pf)
+	}
+	return out, nil
+}
+
+// Trade is one fill from the public tape.
+type Trade struct {
+	Time  int64   `json:"time"` // ms
+	Side  string  `json:"side"` // BUY | SELL (taker)
+	Price float64 `json:"price"`
+	Size  float64 `json:"size"`
+}
+
+// RecentTrades returns the latest public fills for a perp, newest first.
+func (c *Client) RecentTrades(ctx context.Context, coin string) ([]Trade, error) {
+	var raw []struct {
+		Side string `json:"side"`
+		Px   string `json:"px"`
+		Sz   string `json:"sz"`
+		Time int64  `json:"time"`
+	}
+	if err := c.info(ctx, map[string]any{"type": "recentTrades", "coin": coin}, 5*time.Second, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]Trade, 0, len(raw))
+	for i := len(raw) - 1; i >= 0; i-- {
+		r := raw[i]
+		side := "BUY"
+		if r.Side == "A" {
+			side = "SELL"
+		}
+		px, _ := strconv.ParseFloat(r.Px, 64)
+		sz, _ := strconv.ParseFloat(r.Sz, 64)
+		out = append(out, Trade{Time: r.Time, Side: side, Price: px, Size: sz})
 	}
 	return out, nil
 }

@@ -223,6 +223,9 @@ func (h *Hub) LoadBacktestData(ctx context.Context, s *strategy.Strategy, o Load
 							}
 						}
 						meta.ResolvedAt = meta.EndTime
+						if t, ok := polymarket.ParseTime(m.ResolvedAt); ok {
+							meta.ResolvedAt = t.Unix() // markets often resolve before (or after) their end date
+						}
 					}
 				}
 				mu.Lock()
@@ -260,8 +263,17 @@ func (h *Hub) LoadBacktestData(ctx context.Context, s *strategy.Strategy, o Load
 					fps = append(fps, backtest.FundingPoint{T: f.Time / 1000, Rate: f.Rate})
 				}
 				meta := &backtest.MarketMeta{}
-				if _, p, err := h.HL.NormalizeCoin(ctx, coin); err == nil && p.MaxLeverage > 0 {
-					meta.MaintMarginFr = 1 / (2 * float64(p.MaxLeverage))
+				if _, p, err := h.HL.NormalizeCoin(ctx, coin); err == nil {
+					if p.MaxLeverage > 0 {
+						meta.MaintMarginFr = 1 / (2 * float64(p.MaxLeverage))
+					}
+					meta.FeeScale = p.FeeScale()
+					if p.Dex != "" {
+						mu.Lock()
+						notes = append(notes, fmt.Sprintf("%s is a HIP-3 perp on the %s dex: isolated margin, taker fee %.2g bps (%.2gx the main dex's). It trades 24/7, so bars outside the underlying's trading hours come from the perp's own book.",
+							coin, p.Dex, p.TakerFeeBps, p.FeeScale()))
+						mu.Unlock()
+					}
 				}
 				mu.Lock()
 				d.Series[r.token], d.Funding[r.token], d.Meta[r.token] = se, fps, meta
@@ -337,6 +349,8 @@ func fillBars(se *backtest.Series, bars []basestocks.Bar, barSec int64) {
 
 func perpInterval(span time.Duration) string {
 	switch {
+	case span <= 6*time.Hour: // replays of short live runs
+		return "1m"
 	case span <= 3*24*time.Hour:
 		return "5m"
 	case span <= 14*24*time.Hour:

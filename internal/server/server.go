@@ -21,6 +21,7 @@ import (
 	"github.com/Yanuk-K/miradesk/internal/protocol"
 	"github.com/Yanuk-K/miradesk/internal/research"
 	"github.com/Yanuk-K/miradesk/internal/store"
+	"github.com/Yanuk-K/miradesk/internal/stream"
 	"github.com/Yanuk-K/miradesk/internal/ui"
 	"github.com/Yanuk-K/miradesk/internal/widgets"
 )
@@ -32,6 +33,7 @@ type Server struct {
 	Widgets *widgets.Server
 	Store   *store.Store
 	Res     *research.Hub
+	Stream  *stream.Hub // live venue data over SSE (nil disables /v1/stream)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -43,6 +45,7 @@ func (s *Server) Handler() http.Handler {
 	(&ui.Server{Store: s.Store, AuthNeeded: len(s.Cfg.APIKeys) > 0}).Register(mux, s.auth)
 	mux.HandleFunc("GET /v1/agent", s.auth(s.agentInfo))
 	mux.HandleFunc("POST /v1/query", s.auth(s.query))
+	mux.HandleFunc("GET /v1/stream", s.auth(s.streamSSE))
 	if s.MCP != nil {
 		mux.HandleFunc("/mcp", s.auth(s.originGuard(s.MCP.ServeHTTP)))
 	}
@@ -264,6 +267,9 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 		_ = stream.Chunk("I didn't receive a question.")
 		return
 	}
+	if fc := req.Focus.Context(); fc != "" && in.ResumeID == "" {
+		extraContext = append(extraContext, fc)
+	}
 	in.Context = strings.Join(extraContext, "\n\n")
 	if err := s.Agent.Handle(ctx, in, stream); err != nil && ctx.Err() == nil {
 		slog.Error("agent", "err", err)
@@ -366,4 +372,62 @@ func clip(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…[truncated]"
+}
+
+// streamSSE relays venue WebSocket topics (see internal/stream) as SSE:
+// GET /v1/stream?topics=hl:mids,pm:book:<token>; each event is named after
+// its topic.
+func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request) {
+	if s.Stream == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"detail": "streaming is off"})
+		return
+	}
+	var topics []string
+	seen := map[string]bool{}
+	for _, t := range strings.Split(r.URL.Query().Get("topics"), ",") {
+		if t = strings.TrimSpace(t); t != "" && !seen[t] {
+			seen[t] = true
+			topics = append(topics, t)
+		}
+	}
+	if len(topics) == 0 || len(topics) > 40 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "give 1–40 topics"})
+		return
+	}
+	ch, stop, err := s.Stream.Subscribe(topics)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"detail": err.Error()})
+		return
+	}
+	defer stop()
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": "streaming unsupported"})
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, "retry: 3000\n\n")
+	fl.Flush()
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ping.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			fl.Flush()
+		case ev := <-ch:
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Topic, ev.Data); err != nil {
+				return
+			}
+			fl.Flush()
+		}
+	}
 }

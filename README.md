@@ -1,156 +1,272 @@
-# MiraDesk — Miramarket research desk, agent & MCP server (Go)
+# MiraDesk
 
-A single Go binary (`mmr`) for researching **Polymarket**, **Hyperliquid perps** and **tokenized stocks on Base**, and for turning ideas into **Miramarket strategies**. You can use it in three ways:
+**A research desk for Miramarket traders.** MiraDesk is a single Go binary for researching **Polymarket**, **Hyperliquid perps** (including the HIP-3 stock, index and commodity perps) and **tokenized stocks on Base**. It finds trades, forecasts them, and turns ideas into **Miramarket strategies** that you can backtest, check against today's order books and post to your account as drafts.
 
-1. **MiraDesk**, the built-in web UI at `http://localhost:7070`. It has dashboard tabs of live widgets (tables, Plotly charts, news feeds) on a 40-column grid with linked parameters. A docked AI agent streams answers, charts, tables and sources, and can pin results to the board.
-2. An **MCP server** (`/mcp` over HTTP, or `mmr mcp` over stdio). Its market, macro, filings, research and strategy tools, plus the whole agent, work in Claude Code / Claude Desktop, Cursor, FinceptTerminal, LibreChat or any other MCP client.
-3. The **terminal**: `mmr ask "…"`.
+You can use it in three ways:
 
-The agent uses market data, US macro data (FRED), SEC filings, news, social media and LLM/Jev sentiment. It draws charts and tables, writes reports, and **builds, backtests and drafts Miramarket strategies** through the official `miramarket-cli`. The stack is pure Go, with no Python or cgo. The HTTP layer is pooled and does request coalescing, TTL caching and per-host pacing, so most widgets answer in 0.1–0.8 s.
+- **In the browser.** MiraDesk is a live trading-desk UI with 15 dashboard tabs, 60 widgets and an AI agent docked beside them.
+- **From an MCP client.** Its 46 tools work in Claude Code, Claude Desktop, Cursor and any other MCP client.
+- **From the terminal**, with `miradesk ask "…"`.
 
-```
- MiraDesk UI  (/)                          MCP clients
-   │ dashboards + agent dock                 │ /mcp  ·  mmr mcp (stdio)
-   ▼                                         ▼
- /v1/query ── agent loop ───────────────── tools ──┐      /widgets/*  (24 widgets, Plotly)
-   (OpenCode Go LLM, streaming)                    ▼           │
-         ┌──────────── markets ─────────────┐   research ──────────────┐   strategy ───────────┐
-         │ Polymarket Gamma/CLOB/data-api   │   Google News, crypto RSS │   spec → graph compiler│
-         │ Hyperliquid /info                │   GDELT, Finnhub*, CP*    │   miramarket-cli login │
-         │ Base stocks (Miramarket API,     │   Reddit, Bluesky, HN,    │   validate, generate,  │
-         │   GeckoTerminal, Yahoo)          │   StockTwits, X*          │   post --no-start, pull│
-         │ FRED macro, SEC EDGAR filings    │   web search*, page fetch │   backtester           │
-         └──────────────────────────────────┘   Jev* / LLM sentiment    └────────────────────────┘
-                                                                  SQLite: strategies, backtests,
-                                                                  reports, sentiment, dashboards
- (* optional)
+It is pure Go, with no Python, no cgo and no frontend build step. The HTTP layer pools connections, coalesces duplicate requests, caches with a TTL and paces each host, so most widgets load in under a second.
+
+> [!IMPORTANT]
+> MiraDesk never starts a live strategy. It only posts **drafts**, and only when you ask. You review and start them in the Miramarket app. See [Safety boundary](#miramarket-account--safety-boundary).
+
+## Contents
+
+- [Highlights](#highlights)
+- [Quick start](#quick-start)
+- [The desk](#the-desk)
+- [The agent](#the-agent)
+- [MCP server](#mcp-server)
+- [Feature guide](#feature-guide)
+- [Miramarket account & safety boundary](#miramarket-account--safety-boundary)
+- [Configuration](#configuration)
+- [Agent protocol & API](#agent-protocol--api)
+- [Development](#development)
+- [Notes & limitations](#notes--limitations)
+
+## Highlights
+
+| | |
+|---|---|
+| **Live desk** | Dashboards of linked widgets on a 40-column grid. Hyperliquid and Polymarket data streams in over WebSockets. A ⌘K command palette takes you to any symbol, and every widget shows how fresh its data is. |
+| **AI agent** | Streams answers, tables, charts and sources. It can draw charts from the data it gathered, query that data with SQL, read the widgets on your screen and pin results to the board. |
+| **Opportunity scanner** | Ten scanners covering sum-to-one, ladder and linked-market arbitrage, settlement carry, Polymarket vs Kalshi, crypto markets vs a volatility model, longshots, funding extremes, news lag and whale flow. Arbitrage hits are re-priced from live order books. |
+| **Theses** | Blind forecasts from several models, which never see the market price, blended with the market in code. Edge after fees, quarter-Kelly sizing, a red team, and invalidations that compile into strategy exits. Brier-scored once the market resolves. |
+| **Strategies** | A compact spec compiles to a validated Miramarket graph. The backtester follows Miramarket's execution semantics. A pre-flight X-ray walks today's order books before you post. |
+| **Run analysis** | Your track record on Miramarket, per-leg PnL rebuilt from real fills, replay vs live diffs, and slippage and fees measured from your own fills, which backtests then charge by default. |
+| **Account** | Your holdings across both Miramarket wallets (the CLOB V2 deposit wallet and the owner wallet), including Hyperliquid positions on every HIP-3 dex. |
+| **Research** | News, social media, web search, FRED macro data, SEC filings and financials, LLM and Jev sentiment, and Jev fair-value checks with the market price withheld. |
+
+```mermaid
+flowchart LR
+  UI["MiraDesk web UI<br/>dashboards + agent dock"] --> SRV
+  MCPC["MCP clients<br/>Claude, Cursor, …"] --> SRV
+  TERM["Terminal<br/>miradesk ask"] --> AG
+  subgraph SRV["miradesk serve"]
+    AG["Agent loop<br/>(OpenAI-compatible LLM)"]
+    WG["60 widgets + live streams"]
+    BG["Background jobs<br/>scanner, watchlist, thesis monitor"]
+  end
+  AG --> TOOLS["Tools"]
+  WG --> TOOLS
+  BG --> TOOLS
+  TOOLS --> MK["Markets<br/>Polymarket, Hyperliquid + HIP-3,<br/>Base stocks, Kalshi"]
+  TOOLS --> RS["Research<br/>news, social, web, FRED, SEC, Jev"]
+  TOOLS --> ST["Strategy<br/>compiler, backtester, pre-flight"]
+  ST --> CLI["miramarket-cli<br/>(drafts only)"]
+  SRV --- DB[("SQLite")]
 ```
 
 ## Quick start
 
-```bash
-cp .env.example .env          # add LLM_API_KEY (your OpenCode Go key); everything else is optional
-npm install -g @miramarket/cli   # account features run through the official Miramarket CLI
-make build                    # -> bin/mmr   (Go 1.24+)
-./bin/mmr serve               # open http://localhost:7070
-```
-
-Without `LLM_API_KEY`, the widgets and MCP data tools still work; only the agent asks for a key. The server listens on loopback (`127.0.0.1:7070`) by default; see `MMR_ADDR` before exposing it.
-
-From the terminal:
+**Requirements:** Go 1.24 or newer. For account features (login, posting drafts, run analysis, holdings) you also need Node.js and the official Miramarket CLI. For the agent you need an API key for an OpenAI-compatible LLM; [OpenCode Go](https://opencode.ai) is the default.
 
 ```bash
-./bin/mmr ask "What's driving HYPE funding this week and how crowded is the long side?"
-./bin/mmr ask -v "Build a strategy: long ETH 3x if Polymarket odds of an ETH ETF staking approval pass 70%, stop at -8%, take half at +10%"
-./bin/mmr tools               # list agent tools
-./bin/mmr miramarket account status   # any miramarket-cli command, passed through
+git clone https://github.com/Yanuk-K/miradesk.git && cd miradesk
+cp .env.example .env              # set LLM_API_KEY; everything else is optional
+npm install -g @miramarket/cli    # optional: account features
+make build                        # -> bin/miradesk
+./bin/miradesk serve              # open http://localhost:7070
 ```
 
-## MiraDesk (built-in UI)
+Then connect your Miramarket account, either with `./bin/miradesk miramarket login` or by asking the agent to "connect my Miramarket account".
 
-`mmr serve` serves it at `/`. It is embedded in the binary, with no build step and no Node.
+- Without `LLM_API_KEY`, the widgets and the MCP data tools still work. Only the agent needs the key.
+- The server listens on loopback (`127.0.0.1:7070`) by default. Set `MMR_API_KEYS` before you expose it, because the agent spends your LLM key and can post drafts.
+- SEC tools need `SEC_USER_AGENT` set to your name and email, as the SEC requires. Until it is set, they explain how.
 
-- **Dashboards:** starts from the *Miramarket Research* app (Overview, Polymarket, Hyperliquid, Tokenized Stocks, Macro, Sentiment & News, Strategies). Add tabs and dashboards, drag and resize widgets, and change parameters per widget. Edits are saved to SQLite, so they survive restarts and browsers.
-- **Linked widgets:** clicking a market, coin, stock, macro indicator, strategy or backtest row drives every widget in the same group (e.g. a stock row updates its chart, SEC filings and financials). Market question and strategy name cells send a ready-made prompt to the agent.
-- **Widget library (＋ Widget):** every widget, searchable and filterable by area (Polymarket, Hyperliquid, Stocks, FRED, SEC, Research, Strategies, Reports).
-- **Agent dock:** streaming Markdown, a reasoning tape of tool steps, inline tables and charts you can **Pin** to the board, generated dashboards you can **Open as dashboard**, sources, follow-up chips, a model picker, a deep-research toggle, and Stop. **Attach** sends a widget's live data with your question. The agent can also read any widget on the open tab by itself.
-- **Ticker:** Hyperliquid movers and Polymarket top markets, refreshed every minute.
-- If `MMR_API_KEYS` is set, MiraDesk asks for a key once and keeps it in the browser.
+### Command line
+
+```bash
+miradesk serve                            # web UI, agent, widgets and MCP over HTTP (the default)
+miradesk ask [-v] [-model m] [-deep] "…"  # run the agent in the terminal
+miradesk mcp                              # MCP server on stdio
+miradesk miramarket <args…>               # any miramarket-cli command, e.g. login, account status
+miradesk scan                             # score the sentiment watchlist once
+miradesk tools                            # list the agent's tools
+```
+
+```bash
+./bin/miradesk ask "What's driving HYPE funding this week and how crowded is the long side?"
+./bin/miradesk ask -v "Build a strategy: long ETH 3x if Polymarket odds of an ETH ETF staking approval pass 70%, stop at -8%, take half at +10%"
+```
+
+### Docker
+
+```bash
+make docker
+docker run --rm -p 127.0.0.1:7070:7070 -v miradesk-data:/data \
+  --env-file .env -e MMR_ADDR=:7070 -e MMR_DATA_DIR=/data miradesk
+```
+
+The image is distroless and does not include `miramarket-cli`. Market data, research, the agent, backtests and the built-in strategy validator all work in it, but account features need the native binary.
+
+## The desk
+
+`miradesk serve` serves the desk at `/`. It is embedded in the binary, so there is no build step and no Node needed for the UI. It opens on the **Miramarket Research** dashboard:
+
+| Tab | What's on it |
+|---|---|
+| **Overview** | Top Polymarket markets, Hyperliquid perps screener, news, sentiment watchlist, crypto Fear & Greed |
+| **Polymarket** | Search, probability chart, order book, Polymarket vs Kalshi, comments |
+| **Hyperliquid** | Candles with SMAs and volume, funding history, a perps screener covering the main dex and the HIP-3 dexes |
+| **Tokenized Stocks** | Base tokens vs Chainlink oracle, token vs HIP-3 perp vs listed close, price charts, SEC filings and financials, social feed |
+| **Macro** | Key FRED indicators (rates, inflation, jobs, growth, liquidity) and a chart of any FRED series |
+| **Sentiment & News** | Sentiment watchlist and history, news and social feeds |
+| **Live** | Streaming candles, order books and tapes for one perp and one Polymarket market |
+| **Market Map** | Treemaps of Polymarket events by volume and move, and of Hyperliquid perps by open interest. Click a tile to load it. |
+| **Calendar** | FOMC, US macro releases, earnings for tokenized stocks, large resolutions, your thesis dates |
+| **Flow** | Polymarket whale trades, leaderboard, trader drill-down, top holders, tape |
+| **Opportunities** | Scanner status, a ranked inbox of opportunities, and a detail view with legs, depth and a basket spec |
+| **Theses** | Forecast record, thesis pipeline, thesis cards, forecast samples vs market, calibration |
+| **Strategies** | Drafts, strategy detail (flow, warnings, JSON), pre-flight X-ray, backtests and equity curves, research reports |
+| **Runs** | Track record, every run on your account, run analysis, fills on price, cumulative PnL, trading quality, replay vs live, execution calibration |
+| **Account** | Cash, positions, activity and settled positions across both wallets |
+
+You can add tabs and dashboards, drag and resize widgets, and change each widget's parameters. Layouts are saved in SQLite, so they survive restarts and work in any browser. When a new version adds a tab or a widget, it is added once to your saved dashboards, and stays deleted if you remove it.
+
+- **Linked widgets.** Clicking a market, coin, stock, indicator, strategy or run updates every widget in the same group. For example, a stock row updates its chart, filings and financials. Market questions and strategy names also send a ready-made prompt to the agent.
+- **Widget library (＋ Widget).** Lists all 60 widgets, searchable and filterable by area.
+- **Freshness badges.** Each widget header shows its data source and how old the data is, measured from when the upstream data was fetched, cache included. The badge turns amber when a widget falls behind its refresh cadence and red when a refresh fails; the last good data stays on screen. Streaming widgets show "live".
+- **Ticker.** Hyperliquid movers and the top Polymarket markets, refreshed every minute.
+
+### Command palette (⌘K / Ctrl K)
+
+Type a symbol and a function to point every linked widget at that symbol and open the right tab:
+
+| Example | Opens |
+|---|---|
+| `HL:BTC GP` | Candles, SMAs and funding |
+| `HL:ETH BOOK` | Live order book and tape |
+| `HL:NVDA GP` | Finds the HIP-3 perp `xyz:NVDA` |
+| `PM:fed cut KAL` | Searches Polymarket, then opens the Kalshi comparison |
+| `TSLA FIN` | Reported financials |
+| `RUN <name> REPLAY` | Replay vs live for a run |
+| `STRAT <name> XRAY` | Pre-flight X-ray for a draft |
+
+The functions are `GP BOOK TAPE FUND MAP HOLD FLOW KAL LIVE FIN SEC DES XRAY RUN REPLAY LEGS`. Typing a tab or widget name jumps there or adds the widget, and `? your question` asks the agent.
+
+If `MMR_API_KEYS` is set, the desk asks for a key once and keeps it in the browser.
+
+## The agent
+
+The agent sits in a dock beside the dashboards. It streams Markdown and shows each tool step as it runs. It puts tables and charts inline, and you can **Pin** them to the board or download them as **CSV**. It also cites sources and suggests follow-up questions. Other dock features:
+
+- A model picker, a **deep research** toggle and a Stop button.
+- **Attach** sends a widget's live data along with your question. The agent can also read any widget on the open tab on its own.
+- Every table or chart a tool returns becomes a dataset (`d1`, `d2`, …) for the rest of the chat. The agent charts datasets by id rather than copying numbers, joins and resamples them with SQL, and edits charts in place.
+- **Chart focus.** If you zoom or box-select a chart in the chat, that range or those points are attached to your next message, so a question like "why did it drop here?" works.
+- Generated dashboards come with an **Open as dashboard** button.
+
+The agent has 50 tools. The 44 that don't need the browser are also served over MCP.
+
+<details>
+<summary><b>All agent tools</b></summary>
+
+| Area | Tools |
+|---|---|
+| Polymarket | `polymarket_search`, `polymarket_top`, `polymarket_market` (rules, book depth, large trades, holders, fee schedule, UMA resolution state), `polymarket_history`, `polymarket_comments`, `polymarket_flow` |
+| Hyperliquid | `hyperliquid_perps` (main dex plus the HIP-3 dexes xyz, para, mkts and io), `hyperliquid_chart` (candles, SMA, RSI, ATR, realized vol), `hyperliquid_funding` (history and predicted funding vs Binance and Bybit), `hyperliquid_orderbook` |
+| Stocks | `stocks_overview` (Base token vs oracle vs HIP-3 perp vs listed equity, and whether the US session is open), `stock_chart` |
+| Cross-venue | `compare_assets` (aligned series, return correlations, lead/lag), `kalshi` (Kalshi prices as a second opinion) |
+| Macro & filings | `fred_series`, `fred_search`, `sec_filings`, `sec_financials`, `sec_search` |
+| Research | `news_search`, `social_search`, `web_search`, `read_url`, `crypto_fear_greed`, `sentiment_analysis`, `sentiment_history`, `watchlist` |
+| Jev | `polymarket_judge` (P(YES) with the price withheld, then edge and a trade or pass decision in code), `market_drivers` (related markets, scenario table, hedge leg) |
+| Forecasting | `thesis_forecast`, `thesis`, `opportunities`, `calendar` |
+| Strategies | `strategy_create`, `strategy_backtest`, `strategy_sweep`, `strategy_get`, `strategy_preflight`, `strategy_runs` |
+| Miramarket | `miramarket_account` (status, connect, list, show, pull, portfolio), `miramarket_generate` (Miramarket's own text-to-strategy pipeline), `miramarket_push` (drafts only) |
+| Reports | `report_save`, `report_get` |
+| Charts & data (desk only) | `chart`, `data_query`, `update_chart` |
+| Dashboard (desk only) | `dashboard_widget_read`, `dashboard_add_widget`, `create_dashboard_app` |
+
+</details>
 
 ## MCP server
 
-The same tools the agent uses are exposed over the Model Context Protocol:
+The agent's tools are exposed over the Model Context Protocol in two ways:
 
-- **Streamable HTTP:** `POST http://127.0.0.1:7070/mcp`, served by `mmr serve`. It is stateless and replies with JSON. Browser origins other than loopback and `MMR_CORS_ORIGINS` are refused, as a guard against DNS rebinding.
-- **stdio:** `mmr mcp`. It finds `.env` and `data/` next to the binary's project folder (`bin/..`), so it works from any working directory. Set `MMR_ENV_FILE` to point it elsewhere.
+- **Streamable HTTP** at `POST http://127.0.0.1:7070/mcp`, served by `miradesk serve`. It is stateless and replies with JSON. To guard against DNS rebinding, it refuses browser origins other than loopback and `MMR_CORS_ORIGINS`.
+- **stdio** with `miradesk mcp`. It finds `.env` and `data/` in the project folder (`bin/..`), so it works from any working directory. Set `MMR_ENV_FILE` to point it elsewhere.
 
-There are 36 tools: Polymarket, Hyperliquid, tokenized stocks, cross-venue comparison, FRED macro, SEC filings/financials/search, news, social, web search, sentiment, Jev judgments, strategy create/backtest/sweep, the Miramarket CLI, and reports. One more, **`ask_miramarket_agent`**, delegates a whole question to the agent (that one needs `LLM_API_KEY`). Charts and tables come back as JSON text. The safety boundary below applies to MCP too: `miramarket_push` creates drafts only.
+There are 46 tools: the 44 data, research, strategy and account tools, plus **`ask_miramarket_agent`**, which hands a whole question to the agent (this one needs `LLM_API_KEY`), and **`render_chart`**, which returns a chart that MCP Apps hosts render inline through a `ui://miradesk/chart.html` view. The safety boundary applies to MCP too: `miramarket_push` creates drafts only.
 
 ```bash
 # Claude Code
-claude mcp add --transport http miramarket http://127.0.0.1:7070/mcp   # while `mmr serve` runs
-claude mcp add miramarket -- /path/to/miradesk/bin/mmr mcp            # or stdio, no server needed
+claude mcp add --transport http miramarket http://127.0.0.1:7070/mcp    # while `miradesk serve` runs
+claude mcp add miramarket -- /path/to/miradesk/bin/miradesk mcp        # or over stdio, no server needed
 ```
 
 ```jsonc
 // Claude Desktop (claude_desktop_config.json), Cursor (.cursor/mcp.json) and most other clients
-{ "mcpServers": { "miramarket": { "command": "/path/to/miradesk/bin/mmr", "args": ["mcp"] } } }
+{ "mcpServers": { "miramarket": { "command": "/path/to/miradesk/bin/miradesk", "args": ["mcp"] } } }
 
-// HTTP clients (FinceptTerminal, LibreChat, …): URL http://127.0.0.1:7070/mcp, transport "streamable-http";
-// with MMR_API_KEYS set, add the header  "Authorization": "Bearer <key>"
+// HTTP clients (FinceptTerminal, LibreChat, …): URL http://127.0.0.1:7070/mcp, transport "streamable-http".
+// With MMR_API_KEYS set, add the header  "Authorization": "Bearer <key>"
 ```
 
-Tested with the official MCP Python SDK (2.3) over both transports.
+## Feature guide
 
-## Configuration
+### Markets, research and sentiment
 
-Everything is set through environment variables or `.env`; see `.env.example` for the full list.
+- **Polymarket.** Search, top markets by category, full market detail (rules, order-book depth, large trades, top holders, the taker fee schedule) and the UMA resolution state: proposed outcome, expected settlement and disputes.
+- **Hyperliquid.** A screener for funding, open interest, movers and taker fees across the main dex and the HIP-3 builder dexes Miramarket trades (stocks, indices, commodities, FX, rates and pre-IPO, with ids like `hl:xyz:NVDA`). Also candles with technicals, funding history and order books.
+- **Tokenized stocks.** Each stock across venues: the Base token, its Chainlink oracle, the 24/7 HIP-3 perp and the listed equity's last price, with the gaps between them.
+- **Sentiment.** `sentiment_analysis` gathers news, social posts and optionally Polymarket comments, and scores each item toward a subject. It uses Jev, falling back to the LLM and then a lexicon. Scores are weighted by relevance and engagement and split by source, and each run is saved. A background scanner builds history for your watchlist.
+- **Jev fair value.** `polymarket_judge` estimates P(YES) with the market price withheld, and redacts odds quoted in the evidence too ("traders give it 62%"). Code then computes the edge against the live ask and makes a trade or pass decision, with take-profit and stop levels. `market_drivers` maps related markets, rates how much each one moves the target, and suggests a hedge leg and a thesis-break exit.
+- **Free sources by default.** Google News, CoinDesk, Cointelegraph, Decrypt, The Block, GDELT, Reddit, Bluesky, Hacker News, StockTwits, FRED and SEC EDGAR all work without keys. Finnhub, CryptoPanic, X and paid web search are optional.
 
-| Area | Variables | Notes |
+### Charts and live data
+
+- **Agent charts.** These are compiled on the server from a small spec into Plotly. Types: line, step, area, bar, stacked bar, scatter with a trendline, histogram, box, candlestick with volume, heatmap, treemap, correlation matrix, pie and waterfall. Series from different venues can share a chart, for example a perp price against a Polymarket probability on a second axis.
+- **Streaming.** `/v1/stream` is a Server-Sent Events (SSE) endpoint. It fans out one Hyperliquid WebSocket, and one WebSocket per Polymarket token, to every subscriber. It carries mid prices, order books, trades and candles. Upstream sockets open with the first subscriber and close a minute after the last one leaves.
+- **Candle and probability widgets.** These use TradingView Lightweight Charts™ and keep the last bar current from the stream.
+
+### Opportunity scanner
+
+The scanner runs in the background, every 15 minutes by default, and fills the **Opportunities** inbox. The three **arbitrage** kinds are re-priced from the live order books after your actual fee rate. They come with a ready-made basket strategy, the number of baskets the top of the book can fill, and the smallest principal that meets every leg's minimum. The other kinds are **leads**: link one to a thesis with `thesis_forecast opportunity_id=…`.
+
+<details>
+<summary><b>Scanner kinds</b></summary>
+
+| Kind | Type | What it looks for |
 |---|---|---|
-| LLM | `LLM_API_KEY`, `LLM_BASE_URL` (default `https://opencode.ai/zen/go/v1`), `LLM_MODEL` (default `kimi-k3`), `LLM_FAST_MODEL`, `LLM_MODELS` | Works with OpenCode Go and any OpenAI-compatible API. Models that OpenCode serves via `/messages` (Qwen, MiniMax, Claude) are detected automatically. It sends `x-opencode-session` and a distinct User-Agent, as OpenCode Go asks. |
-| Jev | `TYPESAFE_API_KEY`, `TYPESAFE_MODEL` (`jev-latest`) | Enables Jev sentiment, market ranking, `polymarket_judge`, `market_drivers` and the strategy critic. |
-| Web search | `TAVILY_API_KEY` / `EXA_API_KEY` / `BRAVE_API_KEY` | The first one configured wins. DuckDuckGo is the fallback. |
-| News / social | `FINNHUB_API_KEY`, `CRYPTOPANIC_API_KEY`, `X_BEARER_TOKEN`, `REDDIT_CLIENT_ID`/`SECRET` | All optional. Free sources work without keys: Google News, CoinDesk, Cointelegraph, Decrypt, The Block, GDELT, Reddit RSS, Bluesky, HN, StockTwits, Polymarket comments. |
-| Macro & filings | `FRED_API_KEY`, `SEC_USER_AGENT` | FRED series work without a key; a free key adds search across all FRED series. SEC EDGAR requires `SEC_USER_AGENT` set to your name and contact email (`"Jane Doe jane@example.com"`); the SEC tools and widgets explain this until it's set. |
-| Miramarket | `MIRAMARKET_CLI` (default `miramarket-cli`), `MIRAMARKET_CONFIG_DIR`, `MIRAMARKET_API_URL`, `MIRAMARKET_WEB_URL` | Account and strategy operations shell out to the official CLI. By default it shares your CLI login (`~/.config/miramarket-cli`). Other `MIRAMARKET_*` variables pass through to the CLI unchanged. |
-| Server | `MMR_ADDR` (default `127.0.0.1:7070`), `MMR_PUBLIC_URL`, `MMR_API_KEYS`, `MMR_CORS_ORIGINS`, `MMR_DATA_DIR`, `MMR_ENV_FILE`, `MMR_WATCH_INTERVAL_MINUTES` | Set `MMR_API_KEYS` before binding beyond loopback: the agent spends your LLM key and can post Miramarket drafts. Relative `MMR_DATA_DIR` resolves against the `.env` folder. |
+| `sum_to_one` | Arbitrage | Mutually exclusive outcomes whose YES asks sum below $1 (buy every YES; only when the outcomes are exhaustive), or whose YES bids sum above $1 (buy every NO). |
+| `ladder` | Arbitrage | Nested markets priced out of order, such as "by Oct 31" above "by Dec 31", or a higher strike above a lower one. YES on the wider rung plus NO on the narrower one pays at least $1. |
+| `logical` | Arbitrage | Markets in *different* events that constrain each other ("Trump wins" implies "a Republican wins"). Pairs come from a word index and an LLM labels them; only labels with at least 80% confidence count. |
+| `settlement_carry` | Lead | An outcome has been proposed to UMA and still trades under 0.99 while the dispute window runs out. The risk is a dispute. |
+| `cross_venue` | Lead | Polymarket vs Kalshi on the same question, flagged when the gap is at least 3 points after fees. Kalshi can't be traded from Miramarket. |
+| `crypto_threshold` | Lead | Polymarket crypto price markets vs a lognormal model built from the Hyperliquid mark price and 30-day realized volatility. An edge that disappears when volatility moves ±25% is flagged as fragile. |
+| `longshot` | Lead | YES at 12% or less, within 60 days and not rising. It shows what NO returns after fees if nothing changes. |
+| `funding` | Lead | Perps with over $10M of open interest and funding at least 2.5σ from its 30-day mean and above 20% APR. |
+| `news_lag` | Lead | A burst of news on a liquid market whose price hasn't moved. |
+| `flow` | Lead | Unusual whale trades from the Flow scanner. |
 
-## What the agent can do
+</details>
 
-**Market data**
-- `polymarket_search` / `polymarket_top`
-- `polymarket_market`: rules, books, depth, large trades, top holders
-- `polymarket_history`
-- `polymarket_comments`
-- `hyperliquid_perps`: a screener for funding, OI, movers
-- `hyperliquid_chart`: SMA, RSI, ATR, realized vol
-- `hyperliquid_funding`: history plus predicted funding vs Binance/Bybit
-- `hyperliquid_orderbook`
-- `stocks_overview`: token vs Chainlink oracle vs underlying, premium, oracle age
-- `stock_chart`: token or underlying, any Yahoo ticker
-- `compare_assets`: cross-venue alignment, return correlations, lead/lag. For example, "does this Fed market lead BTC?"
+### Theses: from research to a strategy
 
-**Research**
-- `news_search`, `social_search`, `web_search`, `read_url`, `crypto_fear_greed`
-- `sentiment_analysis`: gathers news and social posts (optionally Polymarket comments) and scores each item toward a *subject*, using Jev, then the LLM, then a lexicon as fallbacks. It weights by relevance and engagement, splits news vs social and by source, draws a timeline chart, and stores a snapshot.
-- `sentiment_history` and `watchlist`: a background scanner builds sentiment history per subject.
-- **Jev** `polymarket_judge`: estimates P(YES) with the **market price withheld** and evaluates the evidence's direction, strength, mood, hype and recency. Code then computes the edge vs the live ask and makes a trade/pass decision with floor-rule take-profit and stop levels. This is a port of Miramarket's `mira_jev` prototype.
-- **Jev** `market_drivers`: Miramarket's relationship map. It rates related markets by influence, filters out same-question and bracket markets, then runs a scenario table. That gives the driver-implied probability, each driver's effect and the thesis-break risk, plus a suggested hedge leg and a thesis-break `exit_when`.
+`thesis_forecast` turns a Polymarket market into a tracked thesis in five steps:
 
-**Strategies**
-- `strategy_create`: compiles a compact **spec** into a valid Miramarket `ConditionalActionStrategy`. Market ids are resolved for real: Gamma numeric ids and CLOB token ids, `hl:COIN`, B20 addresses. It's then validated by **`miramarket-cli validate`** (the authority) plus built-in runtime lint for footguns the CLI accepts, described in plain English, critic-checked by Jev against the user's words, and saved. Without the CLI, a built-in port of the validator is the fallback.
-- `strategy_backtest`: replays the graph with Miramarket's execution semantics and shows metrics, equity vs buy & hold, and the trade log. The semantics are: sibling races, a BUY forwards $0, HOLD re-slices the position, immediate fire when a trigger is already true, Polymarket $1 / 5-share minimums, perp $10 notional, leverage, hourly funding and liquidation.
-- `strategy_sweep`: threshold sweeps for robustness.
-- `strategy_get`
-- `miramarket_generate`: runs `miramarket-cli strategies generate` (the in-app text-to-strategy pipeline), including its market-question follow-up (`--choose/--selection`), and saves the result for backtesting.
-- `miramarket_account`: `status` (auth and `account status` blockers), `connect` (CLI device login), `list`, `show`, and `pull` (download a posted strategy to backtest it).
-- `miramarket_push`: `miramarket-cli post --no-start`, which posts a **draft** (see the safety section).
+1. **Frame:** resolution criteria and source, edge cases, the status quo, a reference class and a base rate.
+2. **Evidence:** news and web results. Prediction-market sites are dropped and quoted odds are redacted.
+3. **Blind forecasts:** each model forecasts from an outside view and from an inside view, and Jev joins when configured. No model sees the market price. The median becomes `p_blind`.
+4. **Pricing, in code:** the forecast is blended with the market price, weighting the market more when it is liquid. From that come the edge per side after your real fee rate, the return to resolution, and quarter-Kelly sizing on your Miramarket cash, capped by liquidity.
+5. **Red team:** risks, kill criteria, catalysts and invalidations. Price and date invalidations name real markets, so they compile into strategy exits.
 
-**Macro & filings** (free official sources)
-- `fred_series`: up to 6 FRED series as levels, changes or year-over-year %, with latest, previous and year-ago values. Covers rates, inflation, jobs, growth, dollar, oil, VIX and Fed liquidity, which drive Fed, CPI and recession markets.
-- `fred_search`: finds series ids. Without `FRED_API_KEY` it searches a curated list of about 40 market-moving series.
-- `sec_filings`: recent 10-K/10-Q, 8-K events (with item numbers), Form 4 insider trades and offerings for a ticker, tokenized symbol (`TSLAc`), CIK or name.
-- `sec_financials`: reported revenue, margins, EPS, cash flow, FCF, cash and debt per year or quarter from XBRL, with a chart.
-- `sec_search`: EDGAR full-text search across all filings.
+Each thesis comes with a suggested strategy spec. `strategy_create … thesis_id=…` links the two and checks that every invalidation has a matching exit. A background monitor scores theses when their markets resolve. It records Brier scores for the blind, market and blended forecasts, and notes invalidations and catalysts as they happen. `thesis action=calibration` shows whether the forecaster beats the market. The method follows the forecasting literature (Halawi et al. 2024; Schoenegger et al. 2024; AIA Forecaster 2025); sources are in [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
-**Dashboards** (MiraDesk)
-- Widgets you attach to the chat are fetched first.
-- `dashboard_widget_read` pulls any widget on your dashboard, with parameter overrides, through the `get_widget_data` round trip. The turn is suspended and resumed.
-- `dashboard_add_widget` pins a table, chart, note or HTML to the open tab; `create_dashboard_app` builds a whole dashboard from this backend's widgets.
-- `report_save` / `report_get`: saved reports appear in the **Research Reports** widget.
+### Strategies
 
-### Agent protocol
+`strategy_create` compiles a compact **spec** into a Miramarket `ConditionalActionStrategy` and resolves every market id for real: Gamma numeric ids, CLOB token ids, `hl:COIN` and B20 addresses. The result is then:
 
-MiraDesk talks to the agent over a small HTTP + SSE protocol (`internal/protocol`):
-
-- `GET /v1/agent` gives the agent's name and the model picker (`LLM_MODELS`).
-- `POST /v1/query` takes `{messages, widgets, dashboard, model, deep, timezone}` and streams `chunk`, `status` (reasoning steps), `artifact` (tables, charts, HTML, dashboard apps), `citations` and `suggestions` (follow-up chips) events.
-- When the agent needs the client (reading a dashboard widget, pinning a widget), it emits `function_call` and ends the stream. MiraDesk runs it and re-POSTs with a `tool` message; the turn resumes where it stopped, keyed by `extra_state.mmr_resume`.
-
-If you set `MMR_API_KEYS`, every API route needs `Authorization: Bearer <key>` (or `X-API-KEY`).
-
-### Strategy spec (what the agent writes)
+- validated by **`miramarket-cli validate`**, with a built-in port of the validator as a fallback;
+- linted for runtime pitfalls that the CLI accepts;
+- described in plain English;
+- checked by Jev against what you asked for;
+- saved locally as a draft.
 
 ```jsonc
 {
@@ -167,69 +283,138 @@ If you set `MMR_API_KEYS`, every API route needs `Authorization: Bearer <key>` (
     "stop_loss": {"threshold": 2500},
     "exit_when": [{"venue": "polymarket", "market": "…", "outcome": "Yes", "signal": "probability", "op": "below", "threshold": 0.4}]
   }]
-  // or "branches": [{ "when": {...}, "legs": [...] }, ...]   — either/or entries
+  // or "branches": [{ "when": {...}, "legs": [...] }, ...]   for either/or entries
 }
 ```
 
-Polymarket thresholds are probabilities from 0 to 1. Stocks and perps use USD prices. A Polymarket threshold of `0` means *auto*, using Miramarket's floor rule: take-profit at `(p+1)/2`, stop at `p/2`. `ROI_PCT` and `PNL_USD` are never emitted, because Miramarket's runtime doesn't evaluate them.
+Polymarket thresholds are probabilities from 0 to 1, while stocks and perps use USD prices. A Polymarket threshold of `0` means *auto*, using Miramarket's floor rule: take profit at `(p+1)/2` and stop at `p/2`. MiraDesk never emits `ROI_PCT` or `PNL_USD` conditions, because Miramarket's runtime doesn't evaluate them.
+
+- **`strategy_backtest`** replays the graph with Miramarket's execution semantics: sibling races, a BUY forwards $0, HOLD re-slices the position, a trigger that is already true fires at once, Polymarket's $1 / 5-share minimums, the $10 perp minimum, leverage, hourly funding and liquidation. It reports metrics, equity vs buy-and-hold and a trade log. By default it charges the fees and slippage measured on your live fills.
+- **`strategy_sweep`** varies a threshold to test how robust the strategy is.
+- **`miramarket_generate`** runs Miramarket's own text-to-strategy pipeline and saves the result for backtesting.
+
+### Pre-flight X-ray
+
+`strategy_preflight`, also shown in the **Pre-flight X-ray** widget, checks a draft against today's markets and gives a verdict of ok, warn or fail:
+
+- **Liquidity:** walks each BUY's live order book for the capital it would receive and reports the average and worst fill, impact, unfilled size and the cost of selling back into today's bids.
+- **Rules:** spreads, the $1 / 5-share and $10 minimums (after lot rounding), closed or ending markets, triggers that are already true, positions with no exit, leveraged perps without a stop, leverage limits, distance to liquidation, adverse funding, concentration, and round-trip costs as a share of principal.
+- **Resolution:** a BUY on a disputed market, or against an outcome that has already been proposed, fails.
+- **HIP-3:** open-interest caps, isolated margin, the asset's own taker fee, and whether the underlying market is closed.
+
+`miramarket_push` runs the X-ray automatically and returns its findings with the draft.
+
+### Run analysis
+
+`strategy_runs` and the **Runs** tab analyse the strategies that already ran on your Miramarket account:
+
+- **Summary:** your track record, with live and demo runs kept apart. It covers PnL, win rate, profit factor, fees and failure rate by venue, mode and failure cause, plus a cumulative PnL chart.
+- **Analyze:** one run in depth. PnL per leg is rebuilt from real fills and settlements and reconciled with Miramarket's own figures. You also get hold times, fill latency, a fills table, a PnL waterfall and plain-English findings such as "fees were 90% of the loss".
+- **Replay:** backtests the graph that ran over the run's exact window and diffs it node by node. The PnL gap is split into **execution**, meaning fill prices, and **logic**, meaning everything else.
+- **Calibration:** compares every live fill with the market price when the order was decided, giving slippage and fee rates per venue. Backtests charge these by default.
+- **Quality:** the worst and best move while each leg was held (MAE and MFE), closing-line value, the funding you actually paid, distance to liquidation, the Brier score of your entry prices, and Sharpe and Sortino once there are 30 days of finished runs.
+
+Finished runs are cached in SQLite after one sync. The first sync runs in the background, because the CLI takes about 1.5 s per strategy.
+
+### Account
+
+`miramarket_account action=portfolio` and the **Account** tab show your holdings. Since Miramarket moved to Polymarket's CLOB V2, Polymarket fills land in a deposit ("proxy") wallet, while the owner wallet holds stocks, Hyperliquid margin and older positions. MiraDesk reads both wallets and tags each row with its wallet. It shows the CLI's balances and cash, and Hyperliquid positions on every dex with leverage, liquidation price and funding paid. Positions on markets with a proposed or disputed outcome are flagged. Resolved losers count as realized losses once, and redeemable winners are listed separately.
 
 ## Miramarket account & safety boundary
 
-Everything that touches your Miramarket account runs through the **official `miramarket-cli`** as a subprocess, with `--json` envelopes and exit codes. There is no separate API client. That covers login, validation, text-to-strategy, posting, listing and pulling, so the integration follows whatever CLI version you install.
+Everything that touches your Miramarket account runs through the **official `miramarket-cli`** as a subprocess, using its `--json` output and exit codes. MiraDesk has no separate API client, so the integration follows whatever CLI version you install.
 
-- **Login:** `mmr miramarket login` passes straight through to `miramarket-cli login`; any CLI command works the same way, e.g. `mmr miramarket account status`. You can also ask the agent to "connect my Miramarket account": it runs the CLI's device login in the background and shows you the approval link and code. Logins are shared with your normal CLI usage unless you set `MIRAMARKET_CONFIG_DIR`. Calls are serialized because the CLI rotates the Privy refresh token on every command.
+- **Login:** `miradesk miramarket login`, or ask the agent to "connect my Miramarket account". The agent runs the CLI's device login and shows you the approval link and code. MiraDesk shares your normal CLI login unless you set `MIRAMARKET_CONFIG_DIR`.
 - **Drafts only:** the agent posts with `miramarket-cli post --no-start`, only when you explicitly ask, and never starts a live run. You review and start drafts in the Miramarket app. A *demo* (paper) run can be started for strategies created with `demo: true`.
-- **Readiness:** `miramarket_account action=status` relays the CLI's `account status` blockers (wallet delegation, policies, region, capital). Those need you, not the agent.
+- **Readiness:** `miramarket_account action=status` relays the CLI's account blockers (wallet delegation, policies, region, capital). You have to resolve those yourself; the agent can't.
 
-## Widgets
+## Configuration
 
-| Area | Widgets |
-|---|---|
-| Polymarket | Top Markets, Search, Probability Chart, Order Book, Comments (newsfeed) |
-| Hyperliquid | Perps Screener, Candles (Plotly candlestick + volume + SMAs), Funding |
-| Stocks | Tokenized Stocks Overview, Token vs Underlying chart, SEC Filings, SEC Financials |
-| Macro | Key Indicators (FRED: rates, inflation, jobs, growth, markets, liquidity), FRED Chart (any series, level/change/YoY) |
-| Research | News Feed, Social Feed, Sentiment History, Sentiment Watchlist, Crypto Fear & Greed |
-| Strategies | Strategy Drafts, Strategy Detail (flow, warnings, backtests, JSON), Backtests, Backtest Equity, Research Reports |
+Everything is set through environment variables or `.env`. See [`.env.example`](.env.example) for the full annotated list.
+
+| Area | Variables | Notes |
+|---|---|---|
+| LLM | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_FAST_MODEL`, `LLM_MODELS`, `LLM_MAX_TOKENS`, `AGENT_MAX_STEPS` | Defaults to OpenCode Go (`kimi-k3`). Any OpenAI-compatible API works. Models that OpenCode serves via `/messages` (Qwen, MiniMax, Claude) are detected automatically. `LLM_MODELS` fills the model picker. |
+| Jev | `TYPESAFE_API_KEY`, `TYPESAFE_MODEL` | Enables Jev sentiment, market ranking, `polymarket_judge`, `market_drivers` and the strategy critic. |
+| Web search | `TAVILY_API_KEY`, `EXA_API_KEY`, `BRAVE_API_KEY` | The first one configured is used. DuckDuckGo is the fallback. |
+| News & social | `FINNHUB_API_KEY`, `CRYPTOPANIC_API_KEY`, `X_BEARER_TOKEN`, `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` | All optional. |
+| Macro & filings | `FRED_API_KEY`, `SEC_USER_AGENT` | FRED series work without a key; a free key adds search across all series. SEC EDGAR requires `SEC_USER_AGENT`, e.g. `"Jane Doe jane@example.com"`. |
+| Miramarket | `MIRAMARKET_CLI`, `MIRAMARKET_CONFIG_DIR`, `MIRAMARKET_API_URL`, `MIRAMARKET_WEB_URL` | `MIRAMARKET_CLI` defaults to `miramarket-cli` and can also be e.g. `node /path/to/miramarket-cli/bin/run.js`. Other `MIRAMARKET_*` variables pass through to the CLI unchanged. |
+| Server | `MMR_ADDR`, `MMR_PUBLIC_URL`, `MMR_API_KEYS`, `MMR_CORS_ORIGINS`, `MMR_DATA_DIR`, `MMR_ENV_FILE`, `MMR_LOG_LEVEL` | Binds `127.0.0.1:7070` by default. Set `MMR_API_KEYS` before binding beyond loopback. A relative `MMR_DATA_DIR` resolves against the `.env` folder. |
+| Background jobs | `MMR_WATCH_INTERVAL_MINUTES` (default 60), `MMR_OPPS_INTERVAL_MINUTES` (default 15) | Sentiment watchlist and opportunity scanner intervals. `0` turns a job off. |
+
+## Agent protocol & API
+
+The desk talks to the agent over a small HTTP and SSE protocol (`internal/protocol`):
+
+- `GET /v1/agent` returns the agent's name and the models for the picker.
+- `POST /v1/query` takes `{messages, widgets, dashboard, model, deep, timezone}` and streams these events: `chunk`, `status` (reasoning steps), `artifact` (tables, charts, HTML, dashboards), `citations` and `suggestions`.
+- When the agent needs the browser, for example to read or pin a widget, it emits `function_call` and ends the stream. The desk runs the call and posts the result back as a `tool` message, and the turn resumes where it stopped.
+- `GET /widgets.json`, `GET /apps.json` and `/widgets/*` serve the widget catalog, the default dashboard and the widget data. `/v1/stream` serves the live SSE streams.
+
+If `MMR_API_KEYS` is set, every API route needs `Authorization: Bearer <key>` or `X-API-KEY: <key>`.
 
 ## Development
 
 ```bash
-make test        # unit + protocol tests (mock LLM, mock Jev, synthetic backtests)
-make live        # smoke tests against the real public APIs (network)
+make test           # unit and protocol tests (mock LLM, mock Jev, synthetic backtests)
+make live           # smoke tests against the real public APIs (needs network)
+make lint           # go vet
 go test -race ./...
 ```
 
-Layout:
+<details>
+<summary><b>Project layout</b></summary>
 
 ```
-cmd/mmr/                 entrypoint: serve | ask | mcp | miramarket | scan | tools
-internal/agent/          agent loop, system prompt, tools (market, research, jev, data, strategy, dashboard, misc)
-internal/ui/             MiraDesk: embedded static UI and dashboards API
-internal/mcp/            MCP server (Streamable HTTP + stdio)
+cmd/miradesk/            entrypoint: serve | ask | mcp | miramarket | scan | tools
+internal/agent/          agent loop, system prompt, tools, chat datasets
+internal/ui/             the desk: embedded static UI and dashboards API
+internal/mcp/            MCP server (Streamable HTTP + stdio) and MCP Apps chart view
 internal/protocol/       agent wire protocol (query request, SSE events, client function calls)
-internal/server/         HTTP routes, CORS/auth, history conversion, widget round trip
-internal/widgets/        widgets.json / apps.json / widget endpoints (Plotly)
-internal/scanner/        background watchlist sentiment scans
+internal/server/         HTTP routes, CORS/auth, widget round trip
+internal/widgets/        widget catalog, default dashboards, widget endpoints
+internal/viz/            chart spec → Plotly compiler
+internal/stream/         venue WebSockets (Hyperliquid, Polymarket) fanned out over SSE
+internal/opps/           opportunity scanner
+internal/links/          related-question matching and cached LLM relation labels
+internal/thesis/         thesis pipeline, monitor and calibration
+internal/flow/           whale scoring, net flow, trader lookups
+internal/calendar/       FOMC, FRED releases, earnings, resolutions, thesis dates
 internal/strategy/       Miramarket strategy model, validator, spec compiler, describer
 internal/backtest/       event-driven simulator with Miramarket semantics
-internal/markets/        cross-venue resolver (+ Jev ranking) and backtest data loading
-internal/research/       news, social, web search, fetch, sentiment (Jev / LLM / lexicon)
-internal/fred/           FRED macro series (keyless CSV, optional API key for search)
+internal/preflight/      pre-flight X-ray of a draft against today's books
+internal/runs/           run analysis, track record, slippage calibration, MAE/MFE/CLV/Brier
+internal/replay/         replay vs live, diffed node by node
+internal/account/        holdings across the deposit (proxy) and owner wallets
+internal/markets/        cross-venue resolver, stock basis, backtest data loading
+internal/research/       news, social, web search, fetch, sentiment
+internal/scanner/        background watchlist sentiment scans
+internal/fred/           FRED macro series
 internal/sec/            SEC EDGAR: company lookup, filings, XBRL financials, full-text search
 internal/typesafe/       TypeSafe System One (Jev) client
-internal/miramarket/     miramarket-cli wrapper (auth, validate, generate, post --no-start, list/show/pull, login)
-internal/venues/         Polymarket, Hyperliquid, Base stocks clients
-internal/llm/            streaming chat-completions + Anthropic messages with tool calls
+internal/miramarket/     miramarket-cli wrapper
+internal/venues/         Polymarket, Hyperliquid (incl. HIP-3), Base stocks, Kalshi (read-only)
+internal/llm/            streaming chat completions + Anthropic messages with tool calls
 internal/store/          SQLite (pure Go)
 internal/httpx/          pooled HTTP client, TTL cache, singleflight, pacing, retries
 ```
 
+</details>
+
+What's next is tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
 ## Notes & limitations
 
-- Backtests are approximate. Fills use bar closes, or the trigger level on an intrabar touch, plus slippage. Polymarket history is close-only. Stock history uses the on-chain pool for windows of 40 days or less, otherwise the underlying from Yahoo as a proxy. `ABSOLUTE_TIME` triggers are replayed relative to the backtest start.
-- Miramarket validates `conjuncts`, `stabilizers` and `risk_guards` but drops them at import. The validator warns about them.
-- SEC financials come from XBRL "frames" (calendar-aligned periods), so fiscal years that don't end in December are labeled by the calendar year they mostly cover, and quarterly cash-flow items are often missing because 10-Qs report them year-to-date.
-- GDELT is rate-limited (1 request per 5 s) and occasionally slow, so it is optional in `sentiment_analysis`. Reddit uses public RSS unless OAuth keys are set. X needs a paid API tier.
-- MiraDesk loads its fonts from Google Fonts and falls back to system fonts offline. Plotly, marked and DOMPurify are vendored, pinned and embedded.
-- Research output is not financial advice.
+- **Backtests are approximate.** Fills use bar closes, or the trigger level when a bar touches it, plus slippage. Polymarket history is close-only. Stock history uses the on-chain pool for windows of 40 days or less, and the underlying equity from Yahoo for longer ones. `ABSOLUTE_TIME` triggers are replayed relative to the backtest start. Polymarket positions settle at the market's actual close time, which is often days away from its listed end date.
+- **Replays** have bar-level timing (1-minute bars at best). A replay pulls the strategy as it is now, so a strategy edited after it ran replays the edited version.
+- **Miramarket** validates `conjuncts`, `stabilizers` and `risk_guards` but drops them at import, so the validator warns about them.
+- **HIP-3 perps** need a `miramarket-cli` recent enough to accept ids like `hl:xyz:NVDA`. With an older CLI, MiraDesk still saves, backtests and pre-flights the draft, with a warning, but can't post it.
+- **LLM-labelled relations** (linked markets and Kalshi matches) only produce hits when the label is confident. Still, read both rulebooks before trading one, because a wrong label loses money.
+- **SEC financials** come from calendar-aligned XBRL frames, so fiscal years that don't end in December are labelled by the calendar year they mostly cover. Quarterly cash-flow items are often missing.
+- **Scraped sources:** earnings dates come from Nasdaq and macro release times from FRED's release calendar. Both are best effort and cached for 12 hours. GDELT is rate-limited and slow, so it is optional. X needs a paid API tier.
+- **Offline:** fonts load from Google Fonts and fall back to system fonts. Plotly, Lightweight Charts (Apache-2.0, license included), marked and DOMPurify are vendored and embedded.
+
+---
+
+MiraDesk is a research tool. Nothing it produces is financial advice.

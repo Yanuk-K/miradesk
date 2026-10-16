@@ -6,7 +6,10 @@ import { streamSSE, getJSON, esc, uid, toast, storage } from "./api.js";
 import { md, renderTable, renderPlotly, renderHTML, chartFromRows } from "./widgets.js";
 import * as board from "./board.js";
 
-const S = { history: storage.get("mmr.chat", []), busy: false, abort: null, attached: [], traceId: uid("uuid") };
+// traceId keys the server-side chat session (datasets the agent can chart),
+// so it survives reloads along with the history.
+const S = { history: storage.get("mmr.chat", []), busy: false, abort: null, attached: [], traceId: storage.get("mmr.trace", "") || uid("uuid") };
+storage.set("mmr.trace", S.traceId);
 const $ = id => document.getElementById(id);
 
 export async function init() {
@@ -26,7 +29,7 @@ export async function init() {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!S.busy) send($("prompt").value); }
   });
   $("prompt").addEventListener("input", autosize);
-  $("new-chat").onclick = () => { if (S.busy) stop(); S.history = []; S.traceId = uid("uuid"); storage.set("mmr.chat", []); $("chips").innerHTML = ""; renderThread(); };
+  $("new-chat").onclick = () => { if (S.busy) stop(); S.history = []; S.traceId = uid("uuid"); storage.set("mmr.trace", S.traceId); storage.set("mmr.chat", []); $("chips").innerHTML = ""; renderThread(); };
   $("deep-toggle").checked = storage.get("mmr.deep", false);
   $("deep-toggle").onchange = e => storage.set("mmr.deep", e.target.checked);
   renderThread();
@@ -134,6 +137,7 @@ export async function send(text) {
         deep: $("deep-toggle").checked,
         model: $("model-select").value || undefined,
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        focus: S.focus || undefined,
       };
       await streamSSE("/v1/query", body, (ev, data) => {
         switch (ev) {
@@ -164,6 +168,7 @@ export async function send(text) {
     view.mdEl.classList.remove("streaming");
     finishTape(view);
     if (view.text.trim()) S.history.push({ role: "ai", content: view.text });
+    setFocus(null); // a focus applies to the message it was sent with
     storage.set("mmr.chat", S.history.slice(-40));
     setBusy(false);
   }
@@ -195,11 +200,13 @@ function finishTape(view) {
 function artifact(view, a) {
   const box = document.createElement("div");
   box.className = "art";
-  const kind = a.type === "chart" ? `${a.chart_params?.chartType || ""} chart` : a.type;
-  box.innerHTML = `<div class="art-head"><b>${esc(a.name)}</b><span class="kind">${esc(kind)}</span>${a.type !== "app" ? `<button class="mini-btn" data-pin>Pin</button>` : ""}</div><div class="art-body"></div>`;
+  const kind = a.type === "chart" ? `${(a.chart_params?.chartType || a.figure?.data?.[0]?.type || "").replace(/_/g, " ")} chart` : a.type;
+  const rows = Array.isArray(a.content) && a.content.length ? a.content : null;
+  box.innerHTML = `<div class="art-head"><b>${esc(a.name)}</b><span class="kind">${esc(kind)}</span>${rows ? `<button class="mini-btn" data-csv title="Download the data as CSV">CSV</button>` : ""}${a.type !== "app" ? `<button class="mini-btn" data-pin>Pin</button>` : ""}</div><div class="art-body"></div>`;
   const body = box.querySelector(".art-body");
   const ctx = { onSendToAgent: text => send(text) };
   if (a.type === "table" && Array.isArray(a.content)) renderTable(body, a.content, null, ctx, { maxRows: 200 });
+  else if (a.type === "chart" && a.figure) { body.classList.add("chart"); renderPlotly(body, a.figure, { select: true, onPlot: plot => wireFocus(plot, a.name) }); }
   else if (a.type === "chart" && Array.isArray(a.content)) { body.classList.add("chart"); renderPlotly(body, chartFromRows(a.content, a.chart_params || {})); }
   else if (a.type === "html") { body.classList.add("html"); renderHTML(body, String(a.content || "")); }
   else if (a.type === "app" && a.app) {
@@ -210,10 +217,57 @@ function artifact(view, a) {
     body.querySelector("[data-open]").onclick = () => board.openApp(a.app);
   } else { const d = document.createElement("div"); d.className = "md"; d.innerHTML = md(typeof a.content === "string" ? a.content : JSON.stringify(a.content)); body.append(d); }
   box.querySelector("[data-pin]")?.addEventListener("click", () => {
-    board.addGenerated({ widget_type: a.type === "text" ? "note" : a.type, name: a.name, description: a.description, data: a.content, chart_params: a.chart_params });
+    board.addGenerated({ widget_type: a.type === "text" ? "note" : a.type, name: a.name, description: a.description, data: a.content, chart_params: a.chart_params, figure: a.figure });
     toast(`Pinned “${a.name}” to the dashboard`);
   });
+  box.querySelector("[data-csv]")?.addEventListener("click", () => downloadCSV(a.name, rows));
   view.arts.append(box);
+}
+
+// ---------- chart focus: a zoomed range or a box selection rides along with
+// the next message, so "why did it drop here?" has a "here".
+
+function fmtX(v) { return typeof v === "string" ? v.replace("T", " ").slice(0, 16) : (typeof v === "number" ? +v.toPrecision(6) : v); }
+
+function wireFocus(plot, chart) {
+  plot.on("plotly_relayout", ev => {
+    if (!ev) return;
+    if (ev["xaxis.autorange"] || ev.autosize) { if (S.focus?.chart === chart && !S.focus.points) setFocus(null); return; }
+    const x0 = ev["xaxis.range[0]"], x1 = ev["xaxis.range[1]"];
+    const y0 = ev["yaxis.range[0]"], y1 = ev["yaxis.range[1]"];
+    if (x0 === undefined && y0 === undefined) return;
+    setFocus({ chart, x_range: x0 !== undefined ? [fmtX(x0), fmtX(x1)] : undefined, y_range: y0 !== undefined ? [fmtX(y0), fmtX(y1)] : undefined });
+  });
+  plot.on("plotly_selected", ev => {
+    const pts = (ev?.points || []).slice(0, 60).map(p => ({ series: p.data?.name, x: fmtX(p.x), y: typeof p.y === "number" ? +p.y.toPrecision(6) : p.y, ...(p.text ? { label: p.text } : {}) }));
+    if (!pts.length) return;
+    const r = ev.range;
+    setFocus({ chart, points: pts, x_range: r?.x ? r.x.map(fmtX) : undefined, y_range: r?.y ? r.y.map(fmtX) : undefined });
+  });
+}
+
+function setFocus(f) {
+  S.focus = f;
+  const el = $("focus");
+  if (!el) return;
+  if (!f) { el.hidden = true; el.innerHTML = ""; return; }
+  const parts = [];
+  if (f.x_range) parts.push(`x ${f.x_range[0]} → ${f.x_range[1]}`);
+  if (f.points) parts.push(`${f.points.length} point${f.points.length > 1 ? "s" : ""}`);
+  el.innerHTML = `<span title="Sent with your next message">Focus: <b>${esc(f.chart)}</b> · ${esc(parts.join(" · "))}</span><button type="button" title="Clear">✕</button>`;
+  el.hidden = false;
+  el.querySelector("button").onclick = () => setFocus(null);
+}
+
+function downloadCSV(name, rows) {
+  const cols = [...new Set(rows.flatMap(r => Object.keys(r)))];
+  const cell = v => { const t = v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+  const csv = [cols.join(","), ...rows.map(r => cols.map(c => cell(r[c])).join(","))].join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = `${name.replace(/[^\w.-]+/g, "_").slice(0, 80) || "data"}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
 function citations(view, cs) {

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	_ "time/tzdata" // US session hours; containers may lack zoneinfo
 
 	"github.com/Yanuk-K/miradesk/internal/httpx"
 	"github.com/Yanuk-K/miradesk/internal/venues"
@@ -261,4 +262,23 @@ func deref(xs []*float64, i int) float64 {
 		return *xs[i]
 	}
 	return 0
+}
+
+var newYork = func() *time.Location {
+	if l, err := time.LoadLocation("America/New_York"); err == nil {
+		return l
+	}
+	return time.FixedZone("ET", -4*3600)
+}()
+
+// USMarketOpen reports whether t falls in the regular US equity session,
+// 9:30–16:00 New York time on a weekday. Exchange holidays are not
+// modelled; callers that have a quote's time should check it is fresh.
+func USMarketOpen(t time.Time) bool {
+	n := t.In(newYork)
+	if wd := n.Weekday(); wd == time.Saturday || wd == time.Sunday {
+		return false
+	}
+	m := n.Hour()*60 + n.Minute()
+	return m >= 9*60+30 && m < 16*60
 }

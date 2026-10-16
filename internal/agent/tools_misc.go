@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Yanuk-K/miradesk/internal/miramarket"
+	"github.com/Yanuk-K/miradesk/internal/preflight"
 	"github.com/Yanuk-K/miradesk/internal/protocol"
 	"github.com/Yanuk-K/miradesk/internal/store"
 	"github.com/Yanuk-K/miradesk/internal/strategy"
@@ -36,8 +37,8 @@ func miscTools() []*Tool {
 		},
 		{
 			Name: "miramarket_account", Label: "Checking Miramarket account",
-			Description: "The user's Miramarket account via the official miramarket-cli. action=status: login + trading readiness (wallet delegation, policies, region, capital, blockers). action=connect: start the CLI's device login and return a URL + code for the USER to open and approve (never ask for passwords or keys). action=list: strategies in the account. action=show: one strategy's status (needs strategy_id). action=pull: download a posted strategy as JSON and save it locally so it can be backtested (needs strategy_id).",
-			Schema:      schema([]string{"action"}, map[string]string{"action": "string(status,connect,list,show,pull)|", "strategy_id": "string|Miramarket strategy id for show/pull"}),
+			Description: "The user's Miramarket account via the official miramarket-cli. action=status: login + trading readiness (per-venue region availability, wallet delegation, policies, capital, blockers); relay its summary, which covers every venue, and do not guess what the restrictions leave unaffected. action=connect: start the CLI's device login and return a URL + code for the USER to open and approve (never ask for passwords or keys). action=list: strategies in the account. action=show: one strategy's status (needs strategy_id). action=pull: download a posted strategy as JSON and save it locally so it can be backtested (needs strategy_id). action=portfolio: holdings across BOTH account wallets (Miramarket trades Polymarket through a CLOB V2 deposit/proxy wallet; the owner wallet holds stocks, perps and older positions): cash, open positions with PnL, resolved positions awaiting redemption, realized PnL, recent fills, each tagged proxy/owner.",
+			Schema:      schema([]string{"action"}, map[string]string{"action": "string(status,connect,list,show,pull,portfolio)|", "strategy_id": "string|Miramarket strategy id for show/pull"}),
 			Handler:     miramarketAccount, Timeout: 60 * time.Second,
 		},
 		{
@@ -134,6 +135,8 @@ func miramarketAccount(c *Call, args json.RawMessage) (any, error) {
 	}
 	mm := c.A.d.Miramarket
 	switch a.Action {
+	case "portfolio":
+		return accountPortfolio(c)
 	case "connect":
 		if mm.Connected(c.Ctx) {
 			return map[string]any{"connected": true}, nil
@@ -204,13 +207,138 @@ func miramarketAccount(c *Call, args json.RawMessage) (any, error) {
 			out["last_login"] = st
 		}
 		if auth.Authenticated {
-			if acct, err := mm.AccountStatus(c.Ctx); err == nil {
-				out["ready_to_trade"] = acct["ready"]
-				out["blockers"] = acct["blockers"]
+			st, err := mm.AccountStatus(c.Ctx)
+			if err != nil {
+				out["account_status_error"] = err.Error()
+				return out, nil
+			}
+			for k, v := range accountReadiness(st) {
+				out[k] = v
 			}
 		}
 		return out, nil
 	}
+}
+
+// miradeskVenues are the CLI geo providers MiraDesk has market data and
+// strategy support for, in display order.
+var miradeskVenues = []struct{ id, name string }{
+	{"polymarket", "Polymarket"}, {"hyperliquid", "Hyperliquid"}, {"base_stocks", "Base tokenized stocks"},
+}
+
+// accountReadiness turns `account status` into per-venue readiness plus a
+// plain-English summary. The CLI's REGION_RESTRICTED blocker only reflects
+// Polymarket, so region is reported per venue from the geo check instead.
+func accountReadiness(st *miramarket.AccountStatus) map[string]any {
+	var sb strings.Builder
+	blockers := []miramarket.Blocker{}
+	for _, b := range st.Blockers {
+		if b.Code != "REGION_RESTRICTED" || st.Venues == nil {
+			blockers = append(blockers, b)
+		}
+	}
+	region := st.Region
+	if region == "" {
+		region = "your region"
+	}
+
+	tradable := []string{}
+	var venues []map[string]any
+	if st.Venues == nil {
+		fmt.Fprintf(&sb, "Venue availability is unknown: the region check failed (%s). ", st.CheckErrors["geo"])
+	} else {
+		byID := map[string]miramarket.VenueAccess{}
+		for _, v := range st.Venues {
+			byID[v.Venue] = v
+		}
+		var open, closed []string
+		for _, mv := range miradeskVenues {
+			v, ok := byID[mv.id]
+			if !ok {
+				continue
+			}
+			venues = append(venues, map[string]any{"venue": mv.id, "name": mv.name, "available": v.Available, "reason": v.Reason, "supported_by_miradesk": true})
+			if v.Available {
+				open = append(open, mv.name)
+				if len(blockers) == 0 {
+					tradable = append(tradable, mv.id)
+				}
+			} else {
+				closed = append(closed, fmt.Sprintf("%s (%s)", mv.name, strings.TrimSpace(v.Reason)))
+			}
+		}
+		var other []string
+		for _, v := range st.Venues {
+			supported := false
+			for _, mv := range miradeskVenues {
+				supported = supported || mv.id == v.Venue
+			}
+			if supported {
+				continue
+			}
+			venues = append(venues, map[string]any{"venue": v.Venue, "available": v.Available, "reason": v.Reason, "supported_by_miradesk": false})
+			if v.Available {
+				other = append(other, v.Venue)
+			}
+		}
+		switch {
+		case len(open) == 0 && len(closed) > 0:
+			fmt.Fprintf(&sb, "Live trading from %s is blocked on every venue MiraDesk supports: %s. ", region, strings.Join(closed, "; "))
+		case len(closed) > 0:
+			fmt.Fprintf(&sb, "From %s, live trading is available on %s but blocked on %s. ", region, strings.Join(open, ", "), strings.Join(closed, "; "))
+		case len(open) > 0:
+			fmt.Fprintf(&sb, "From %s, live trading is available on %s. ", region, strings.Join(open, ", "))
+		}
+		if len(other) > 0 {
+			fmt.Fprintf(&sb, "Also available to this account, but not supported by MiraDesk: %s. ", strings.Join(other, ", "))
+		}
+	}
+	for _, b := range blockers {
+		fmt.Fprintf(&sb, "Blocker %s: %s", b.Code, strings.TrimSuffix(b.Message, "."))
+		if b.RequiredAction != "" {
+			fmt.Fprintf(&sb, " (fix: %s)", strings.TrimSuffix(b.RequiredAction, "."))
+		}
+		sb.WriteString(". ")
+	}
+	if st.WalletDelegated != nil && *st.WalletDelegated {
+		sb.WriteString("Wallet delegated. ")
+	}
+	if st.PoliciesAccepted != nil && *st.PoliciesAccepted {
+		sb.WriteString("Policies accepted. ")
+	}
+	if st.CashUSD != nil {
+		fmt.Fprintf(&sb, "Cash $%.2f", *st.CashUSD)
+		if st.LockedUSD != nil && *st.LockedUSD > 0 {
+			fmt.Fprintf(&sb, ", $%.2f locked", *st.LockedUSD)
+		}
+		if st.PendingWithdrawalUSD != nil && *st.PendingWithdrawalUSD > 0 {
+			fmt.Fprintf(&sb, ", $%.2f pending withdrawal", *st.PendingWithdrawalUSD)
+		}
+		sb.WriteString(". ")
+	}
+	for _, name := range []string{"policies", "wallet", "capital"} {
+		if e := st.CheckErrors[name]; e != "" {
+			fmt.Fprintf(&sb, "Could not check %s: %s. ", name, e)
+		}
+	}
+
+	ready := len(tradable) > 0
+	if st.Venues == nil {
+		ready = st.Ready
+	}
+	summary := strings.TrimSpace(sb.String())
+	if !ready {
+		summary = "Not ready to trade live. " + summary
+	}
+	out := map[string]any{"ready_to_trade": ready, "tradable_venues": tradable, "summary": summary,
+		"blockers": blockers, "region": st.Region, "venues": venues}
+	if st.DepositWallet != "" {
+		out["deposit_wallet"] = st.DepositWallet
+	}
+	if st.CashUSD != nil {
+		out["cash_usd"] = *st.CashUSD
+	}
+	return out
 }
 
 // saveExternalStrategy stores a strategy JSON produced by the CLI (generate
@@ -253,6 +381,9 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// X-ray the draft against today's books first; the result travels with
+	// the post so the user sees blocking issues before starting it.
+	pre := preflight.Run(c.Ctx, ss.s, ss.row.Name, ss.labels, preflight.Inputs{Markets: c.A.d.Markets, Fees: c.feeFunc()})
 	raw, _ := json.Marshal(ss.s)
 	res, env, err := mm.Post(c.Ctx, raw, ss.row.Name, ss.s.IsDemo, a.DemoRun && ss.s.IsDemo)
 	if err != nil {
@@ -274,6 +405,11 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 	}
 	if res.RunID != "" {
 		out["demo_run_id"] = res.RunID
+	}
+	out["preflight"] = map[string]any{"verdict": pre.Verdict, "summary": pre.Summary, "est_cost_pct_of_principal": pre.CostPct, "checks": pre.Checks}
+	if pre.Verdict != preflight.OK {
+		emitPreflight(c, pre)
+		out["preflight_note"] = "Tell the user about the pre-flight findings before they start this draft in the app."
 	}
 	c.CiteWeb("Miramarket strategy "+ss.row.Name, mm.StrategyURL(res.StrategyID))
 	return out, nil
@@ -372,4 +508,36 @@ func findWidget(wc *protocol.WidgetCollection, key string) *protocol.Widget {
 		}
 	}
 	return nil
+}
+
+func accountPortfolio(c *Call) (any, error) {
+	if c.A.d.Account == nil {
+		return nil, errors.New("account view is not configured")
+	}
+	sn, err := c.A.d.Account.Snapshot(c.Ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	var rows []map[string]any
+	for _, p := range sn.Positions {
+		if p.Status != "open" && p.Status != "redeemable" {
+			continue
+		}
+		rows = append(rows, map[string]any{"wallet": p.Wallet, "venue": p.Venue, "market": p.Market, "outcome": p.Outcome, "size": p.Size,
+			"avg_price": p.AvgPrice, "price": p.Price, "value_usd": p.ValueUSD, "pnl_usd": p.PnLUSD, "pnl_pct": p.PnLPct, "status": p.Status})
+	}
+	if len(rows) > 0 {
+		_ = c.Out.Table(c.Name("Account positions"), "Open positions across the proxy and owner wallets", rows)
+	}
+	act := sn.Activity
+	if len(act) > 15 {
+		act = act[:15]
+	}
+	settled := sn.Settled
+	if len(settled) > 15 {
+		settled = settled[:15]
+	}
+	return map[string]any{"shown_to_user": len(rows) > 0, "wallets": sn.Wallets, "cash_usd": sn.CashUSD, "balances": sn.Balances,
+		"positions_value_usd": sn.PositionsUSD, "open_pnl_usd": sn.OpenPnLUSD, "redeemable_usd": sn.RedeemableUSD, "realized_pnl_usd": sn.RealizedUSD,
+		"by_wallet": sn.ByWallet, "positions": rows, "recent_activity": act, "recent_settled": settled, "perps": sn.Perps, "notes": sn.Notes}, nil
 }

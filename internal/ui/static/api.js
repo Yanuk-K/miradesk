@@ -7,6 +7,8 @@ function storedKey() {
   try { return localStorage.getItem(KEY) || ""; } catch { return ""; }
 }
 
+export function apiKey() { return storedKey(); }
+
 export function setKey(k) {
   try { localStorage.setItem(KEY, k); } catch { /* private mode */ }
 }
@@ -19,10 +21,18 @@ export function authHeaders(extra = {}) {
 let onUnauthorized = () => {};
 export function handleUnauthorized(fn) { onUnauthorized = fn; }
 
-export async function getJSON(url, { signal } = {}) {
+export async function getJSON(url, opts = {}) {
+  return (await getJSONMeta(url, opts)).body;
+}
+
+// getJSONMeta also returns the freshness headers widget endpoints send:
+// asOf (when the oldest upstream data was fetched) and source.
+export async function getJSONMeta(url, { signal } = {}) {
   const res = await fetch(url, { headers: authHeaders({ Accept: "application/json" }), signal });
   if (res.status === 401) { onUnauthorized(); throw new Error("API key required"); }
-  if (res.status === 204) return null;
+  const asOf = Date.parse(res.headers.get("X-As-Of") || "") || null;
+  const meta = { asOf, source: res.headers.get("X-Source") || "" };
+  if (res.status === 204) return { body: null, ...meta };
   const text = await res.text();
   let body;
   try { body = text ? JSON.parse(text) : null; } catch { body = text; }
@@ -30,7 +40,7 @@ export async function getJSON(url, { signal } = {}) {
     const detail = body && typeof body === "object" ? (body.detail || body.error || JSON.stringify(body)) : body;
     throw new Error(`${res.status} ${typeof detail === "string" ? detail : JSON.stringify(detail)}`);
   }
-  return body;
+  return { body, ...meta };
 }
 
 export async function putJSON(url, value) {
