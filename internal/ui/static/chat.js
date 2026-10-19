@@ -32,6 +32,14 @@ export async function init() {
   $("new-chat").onclick = () => { if (S.busy) stop(); S.history = []; S.traceId = uid("uuid"); storage.set("mmr.trace", S.traceId); storage.set("mmr.chat", []); $("chips").innerHTML = ""; renderThread(); };
   $("deep-toggle").checked = storage.get("mmr.deep", false);
   $("deep-toggle").onchange = e => storage.set("mmr.deep", e.target.checked);
+  // Live posting moves money, so it is never remembered: every load starts on drafts.
+  const live = $("live-toggle"), prompt = $("prompt"), draftHint = prompt.placeholder;
+  live.checked = false;
+  live.onchange = () => {
+    $("dock").classList.toggle("live-on", live.checked);
+    prompt.placeholder = live.checked ? "LIVE posting is on: pushing a strategy starts a real-money run." : draftHint;
+    toast(live.checked ? "Live posting on: pushes start real-money runs" : "Live posting off: pushes are drafts");
+  };
   renderThread();
 }
 
@@ -135,6 +143,7 @@ export async function send(text) {
         widgets: { primary: S.attached.map(board.describe), secondary: ctx.secondary, extra: [] },
         dashboard: ctx.dashboard,
         deep: $("deep-toggle").checked,
+        live: $("live-toggle").checked || undefined,
         model: $("model-select").value || undefined,
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         focus: S.focus || undefined,

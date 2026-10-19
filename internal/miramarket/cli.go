@@ -523,9 +523,12 @@ type PostResult struct {
 	Name       string `json:"name"`
 }
 
-// Post imports a strategy. Live strategies are always imported as drafts
-// (--no-start); only a demo strategy with demoRun=true starts a paper run.
-func (c *CLI) Post(ctx context.Context, raw []byte, name string, demo, demoRun bool) (*PostResult, Envelope, error) {
+// Post imports a strategy. With start=false it is a draft (--no-start); with
+// start=true the CLI starts a run right after the import: a paper run for a
+// demo strategy, a real-money run (after the server's market health check)
+// otherwise. When the import succeeds but the start fails, the error comes
+// with a PostResult carrying the saved draft's id.
+func (c *CLI) Post(ctx context.Context, raw []byte, name string, demo, start bool) (*PostResult, Envelope, error) {
 	path, err := c.writeStrategy(raw, name)
 	if err != nil {
 		return nil, nil, err
@@ -535,7 +538,7 @@ func (c *CLI) Post(ctx context.Context, raw []byte, name string, demo, demoRun b
 	if demo {
 		args = append(args, "--demo")
 	}
-	if !(demo && demoRun) {
+	if !start {
 		args = append(args, "--no-start")
 	}
 	env, err := c.Run(ctx, args...)
@@ -543,15 +546,22 @@ func (c *CLI) Post(ctx context.Context, raw []byte, name string, demo, demoRun b
 		return nil, nil, err
 	}
 	if !env.OK() {
+		if m := savedButNotStarted.FindStringSubmatch(env.Str("error")); m != nil {
+			return &PostResult{StrategyID: m[1], Demo: demo, Name: name}, env, env.Err()
+		}
 		return nil, env, env.Err()
 	}
 	r := &PostResult{StrategyID: env.Str("strategyId"), RunID: env.Str("runId"), Started: env.Bool("started"), Demo: env.Bool("demo"), Name: env.Str("name")}
-	if r.Started && !r.Demo {
+	if r.Started && !start {
 		// Should be impossible given --no-start; surface loudly if the CLI changes.
-		return r, env, errors.New("miramarket-cli started a live run although --no-start was passed; check the run in the Miramarket app")
+		return r, env, errors.New("miramarket-cli started a run although --no-start was passed; check the run in the Miramarket app")
 	}
 	return r, env, nil
 }
+
+// savedButNotStarted matches the CLI's error when the import went through
+// but starting the run failed (prediction_market post-flow.ts).
+var savedButNotStarted = regexp.MustCompile(`Strategy saved \(id=([^)\s]+)\) but run failed to start`)
 
 func (c *CLI) ListStrategies(ctx context.Context) (Envelope, error) {
 	return c.Run(ctx, "strategies", "list")

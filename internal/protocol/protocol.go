@@ -24,6 +24,7 @@ type QueryRequest struct {
 	Dashboard *DashboardInfo    `json:"dashboard,omitempty"`
 	Model     string            `json:"model,omitempty"` // one of the models listed at /v1/agent
 	Deep      bool              `json:"deep,omitempty"`  // deep research mode
+	Live      bool              `json:"live,omitempty"`  // dock switch: miramarket_push starts real-money runs instead of drafts
 	Timezone  string            `json:"timezone,omitempty"`
 	// Focus is the part of a chat chart the user zoomed into or selected.
 	Focus *ChartFocus `json:"focus,omitempty"`

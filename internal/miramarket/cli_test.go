@@ -43,20 +43,41 @@ esac`)
 	}
 }
 
-func TestPostAlwaysDraftForLiveStrategies(t *testing.T) {
+func TestPostStartFlags(t *testing.T) {
 	// The fake echoes its arguments back so we can assert the flags.
 	c := fakeCLI(t, `printf '{"ok":true,"command":"post","posted":true,"started":false,"strategyId":"k1","name":"n","demo":false,"args":"%s"}\n' "$*"`)
-	_, env, err := c.Post(context.Background(), []byte(`{}`), "n", false, true)
-	if err != nil {
-		t.Fatal(err)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		demo, start       bool
+		noStart, demoFlag bool
+	}{
+		{false, false, true, false}, // live draft
+		{false, true, false, false}, // live run
+		{true, false, true, true},   // demo draft
+		{true, true, false, true},   // paper run
+	} {
+		_, env, err := c.Post(ctx, []byte(`{}`), "n", tc.demo, tc.start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if args := env.Str("args"); contains(args, "--no-start") != tc.noStart || contains(args, "--demo") != tc.demoFlag {
+			t.Fatalf("demo=%v start=%v: args %s", tc.demo, tc.start, args)
+		}
 	}
-	args := env.Str("args")
-	if !contains(args, "--no-start") || contains(args, "--demo") {
-		t.Fatalf("live post must be --no-start without --demo: %s", args)
+}
+
+func TestPostDraftStartedIsAnError(t *testing.T) {
+	c := fakeCLI(t, `echo '{"ok":true,"command":"post","posted":true,"started":true,"strategyId":"k1","runId":"r1","name":"n","demo":false}'`)
+	if _, _, err := c.Post(context.Background(), []byte(`{}`), "n", false, false); err == nil {
+		t.Fatal("a run started despite --no-start must be an error")
 	}
-	_, env, _ = c.Post(context.Background(), []byte(`{}`), "n", true, true)
-	if args := env.Str("args"); contains(args, "--no-start") || !contains(args, "--demo") {
-		t.Fatalf("demo run should start with --demo: %s", args)
+}
+
+func TestPostSavedButNotStarted(t *testing.T) {
+	c := fakeCLI(t, `echo '{"ok":false,"command":"post","error":"Strategy saved (id=k7abc) but run failed to start: Insufficient USDC","code":"SERVER_ERROR"}'; exit 4`)
+	r, _, err := c.Post(context.Background(), []byte(`{}`), "n", false, true)
+	if err == nil || r == nil || r.StrategyID != "k7abc" || r.Started {
+		t.Fatalf("want the saved draft id with the error, got %+v %v", r, err)
 	}
 }
 

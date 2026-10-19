@@ -18,9 +18,10 @@ func miscTools() []*Tool {
 	return []*Tool{
 		{
 			Name: "report_save", Label: "Saving research report",
-			Description: "Save a markdown research report (thesis, evidence with links, data, risks, strategy ids, backtest results). Saved reports appear in the 'Research Reports' widget. Use for deep-research answers or when the user asks for a report.",
-			Schema:      schema([]string{"title", "markdown"}, map[string]string{"title": "string|Report title", "markdown": "string|Full report in Markdown", "tags": "string|Comma-separated tags"}),
-			Handler:     reportSave, MaxChars: 2000,
+			Description: "Save a Markdown research report written in plain language. It is shown to the user as a card in the chat and in the 'Research Reports' widget. For each strategy, put {{strategy:<stg_id>}} on its own line where it belongs: it is replaced with a plain-English description generated from the saved strategy (budget, when it buys and for how much, when it sells, what happens if nothing triggers, risk notes), its latest backtest in plain words and its Miramarket status. strategy_ids not placed in the text get a 'The strategy in plain English' section before Sources. Use for deep-research answers or when the user asks for a report.",
+			Schema: schema([]string{"title", "markdown"}, map[string]string{"title": "string|Report title", "markdown": "string|Full report in Markdown, with {{strategy:<stg_id>}} placeholders",
+				"strategy_ids": "string[]|Local strategy ids (stg_…) to describe", "tags": "string|Comma-separated tags"}),
+			Handler: reportSave, MaxChars: 2000,
 		},
 		{
 			Name: "report_get", Label: "Loading reports",
@@ -42,8 +43,8 @@ func miscTools() []*Tool {
 			Handler:     miramarketAccount, Timeout: 60 * time.Second,
 		},
 		{
-			Name: "miramarket_push", Label: "Posting draft to Miramarket",
-			Description: "Post a saved local strategy to the user's Miramarket account with `miramarket-cli post --no-start`: it is imported as a DRAFT (nothing executes; the user reviews and starts it in the Miramarket app). Only call when the user explicitly asks to push/upload/post the strategy. demo_run=true starts a simulated paper run, and only for demo strategies.",
+			Name: "miramarket_push", Label: "Posting to Miramarket",
+			Description: "Post a saved local strategy to the user's Miramarket account. By default it is imported as a DRAFT with `miramarket-cli post --no-start` (nothing executes; the user reviews and starts it in the Miramarket app). Only when the user has switched on Live in the MiraDesk agent dock does it start a REAL-MONEY run right away (unless the pre-flight fails, which keeps it a draft); the tool result says which happened. Only call when the user explicitly asks to push/upload/post the strategy. demo_run=true starts a simulated paper run, and only for demo strategies.",
 			Schema: schema([]string{"strategy_id"}, map[string]string{"strategy_id": "string|Local strategy id (stg_…)",
 				"demo_run": "boolean|For demo strategies only: also start a simulated paper run"}),
 			Handler: miramarketPush, Timeout: 120 * time.Second,
@@ -66,19 +67,31 @@ func miscTools() []*Tool {
 }
 
 func reportSave(c *Call, args json.RawMessage) (any, error) {
-	a, err := decode[struct{ Title, Markdown, Tags string }](args)
+	a, err := decode[struct {
+		Title, Markdown, Tags string
+		StrategyIDs           idList `json:"strategy_ids"`
+	}](args)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(a.Markdown) == "" {
 		return nil, errors.New("markdown is empty")
 	}
-	id, err := c.A.d.Store.SaveReport(c.Ctx, a.Title, a.Markdown, a.Tags)
+	md, described, err := withStrategyCards(c, a.Markdown, a.StrategyIDs)
+	if err != nil {
+		return nil, fmt.Errorf("%w (fix the id or drop it, then save again)", err)
+	}
+	id, err := c.A.d.Store.SaveReport(c.Ctx, a.Title, md, a.Tags)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"report_id": id, "title": a.Title, "view": "Open the 'Research Reports' widget (Miramarket Research app) and pick this report.",
-		"url": c.A.d.PublicURL + "/reports/" + id}, nil
+	_ = c.Out.Artifact(protocol.Artifact{Type: "text", Name: c.Name("Report: " + short(a.Title, 60)), Description: "Research report " + id, Content: "# " + a.Title + "\n\n" + md})
+	out := map[string]any{"report_id": id, "title": a.Title, "shown_to_user": true, "url": c.A.d.PublicURL + "/reports/" + id,
+		"view": "Shown in the chat as a card; also in the 'Research Reports' widget (Miramarket Research app). Reply with a short summary and the link, not the report again."}
+	if len(described) > 0 {
+		out["strategies_described"] = described
+	}
+	return out, nil
 }
 
 func reportGet(c *Call, args json.RawMessage) (any, error) {
@@ -384,9 +397,16 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 	// X-ray the draft against today's books first; the result travels with
 	// the post so the user sees blocking issues before starting it.
 	pre := preflight.Run(c.Ctx, ss.s, ss.row.Name, ss.labels, preflight.Inputs{Markets: c.A.d.Markets, Fees: c.feeFunc()})
+	// Live mode (the dock's switch) starts real-money runs, but never past a
+	// failing pre-flight: that one is imported as a draft instead.
+	live := c.In.Live && !ss.s.IsDemo
+	var held string
+	if live && pre.Verdict == preflight.Fail {
+		live, held = false, "Live posting is on, but the pre-flight failed, so this was imported as a draft and nothing started. Fix the failing checks and push again, or start it in the Miramarket app."
+	}
 	raw, _ := json.Marshal(ss.s)
-	res, env, err := mm.Post(c.Ctx, raw, ss.row.Name, ss.s.IsDemo, a.DemoRun && ss.s.IsDemo)
-	if err != nil {
+	res, env, err := mm.Post(c.Ctx, raw, ss.row.Name, ss.s.IsDemo, live || (a.DemoRun && ss.s.IsDemo))
+	if err != nil && (res == nil || res.StrategyID == "") {
 		out := map[string]any{"posted": false, "error": err.Error()}
 		if env != nil {
 			out["cli_result"] = env
@@ -394,22 +414,45 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 		return out, nil
 	}
 	ss.row.MiramarketID, ss.row.MiramarketStatus = res.StrategyID, "draft"
-	if res.Started {
+	switch {
+	case res.Started && res.Demo:
 		ss.row.MiramarketStatus = "demo_running"
+	case res.Started:
+		ss.row.MiramarketStatus = "live_running"
 	}
 	_ = c.A.d.Store.SaveStrategy(c.Ctx, ss.row)
-	out := map[string]any{"posted": true, "miramarket_strategy_id": res.StrategyID, "status": ss.row.MiramarketStatus, "open_in_app": mm.StrategyURL(res.StrategyID),
-		"note": "Posted as a draft — review and start it in the Miramarket app. Live runs need account setup, policy acceptance and enough USDC (miramarket_account action=status shows blockers)."}
+	out := map[string]any{"posted": true, "miramarket_strategy_id": res.StrategyID, "status": ss.row.MiramarketStatus, "open_in_app": mm.StrategyURL(res.StrategyID)}
+	switch {
+	case err != nil:
+		out["started"] = false
+		out["start_error"] = err.Error()
+		out["note"] = "Imported as a draft, but the live run did not start (see start_error). miramarket_account action=status shows blockers (region, wallet delegation, policies, USDC); once they're resolved the user can start it from the Miramarket app."
+	case res.Started && !res.Demo:
+		out["started"] = true
+		out["live_run_id"] = res.RunID
+		out["note"] = "LIVE: a real-money run started on Miramarket. The user can watch, pause or cancel it in the Miramarket app."
+	case res.Started:
+		out["started"] = true
+		out["note"] = "Demo strategy posted and a simulated paper run started."
+	case held != "":
+		out["note"] = held
+	default:
+		out["note"] = "Posted as a draft — review and start it in the Miramarket app. Live runs need account setup, policy acceptance and enough USDC (miramarket_account action=status shows blockers)."
+	}
 	if a.DemoRun && !ss.s.IsDemo {
 		out["demo_run"] = "skipped: not a demo strategy (create it with spec.demo=true)"
 	}
-	if res.RunID != "" {
+	if res.RunID != "" && res.Demo {
 		out["demo_run_id"] = res.RunID
 	}
 	out["preflight"] = map[string]any{"verdict": pre.Verdict, "summary": pre.Summary, "est_cost_pct_of_principal": pre.CostPct, "checks": pre.Checks}
 	if pre.Verdict != preflight.OK {
 		emitPreflight(c, pre)
-		out["preflight_note"] = "Tell the user about the pre-flight findings before they start this draft in the app."
+		if res.Started && !res.Demo {
+			out["preflight_note"] = "Tell the user about the pre-flight warnings on this live run."
+		} else {
+			out["preflight_note"] = "Tell the user about the pre-flight findings before they start this draft in the app."
+		}
 	}
 	c.CiteWeb("Miramarket strategy "+ss.row.Name, mm.StrategyURL(res.StrategyID))
 	return out, nil

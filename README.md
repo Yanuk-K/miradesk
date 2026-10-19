@@ -1,6 +1,6 @@
 # MiraDesk
 
-**A research desk for Miramarket traders.** MiraDesk is a single Go binary for researching **Polymarket**, **Hyperliquid perps** (including the HIP-3 stock, index and commodity perps) and **tokenized stocks on Base**. It finds trades, forecasts them, and turns ideas into **Miramarket strategies** that you can backtest, check against today's order books and post to your account as drafts.
+**A research desk for Miramarket traders.** MiraDesk is a single Go binary for researching **Polymarket**, **Hyperliquid perps** (including the HIP-3 stock, index and commodity perps) and **tokenized stocks on Base**. It finds trades, forecasts them, and turns ideas into **Miramarket strategies** that you can backtest, check against today's order books and post to your account as drafts (or, with the dock's **Live** switch on, as running strategies).
 
 You can use it in three ways:
 
@@ -11,7 +11,7 @@ You can use it in three ways:
 It is pure Go, with no Python, no cgo and no frontend build step. The HTTP layer pools connections, coalesces duplicate requests, caches with a TTL and paces each host, so most widgets load in under a second.
 
 > [!IMPORTANT]
-> MiraDesk never starts a live strategy. It only posts **drafts**, and only when you ask. You review and start them in the Miramarket app. See [Safety boundary](#miramarket-account--safety-boundary).
+> By default MiraDesk never starts a live strategy. It only posts **drafts**, and only when you ask; you review and start them in the Miramarket app. The agent dock has a **Live** switch (off on every page load) that makes pushes start real-money runs instead. See [Safety boundary](#miramarket-account--safety-boundary).
 
 ## Contents
 
@@ -56,7 +56,7 @@ flowchart LR
   TOOLS --> MK["Markets<br/>Polymarket, Hyperliquid + HIP-3,<br/>Base stocks, Kalshi"]
   TOOLS --> RS["Research<br/>news, social, web, FRED, SEC, Jev"]
   TOOLS --> ST["Strategy<br/>compiler, backtester, pre-flight"]
-  ST --> CLI["miramarket-cli<br/>(drafts only)"]
+  ST --> CLI["miramarket-cli<br/>(drafts; live via dock switch)"]
   SRV --- DB[("SQLite")]
 ```
 
@@ -75,7 +75,7 @@ make build                        # -> bin/miradesk
 Then connect your Miramarket account, either with `./bin/miradesk miramarket login` or by asking the agent to "connect my Miramarket account".
 
 - Without `LLM_API_KEY`, the widgets and the MCP data tools still work. Only the agent needs the key.
-- The server listens on loopback (`127.0.0.1:7070`) by default. Set `MMR_API_KEYS` before you expose it, because the agent spends your LLM key and can post drafts.
+- The server listens on loopback (`127.0.0.1:7070`) by default. Set `MMR_API_KEYS` before you expose it, because the agent spends your LLM key and can post strategies (live ones too, when a request sets `live`).
 - SEC tools need `SEC_USER_AGENT` set to your name and email, as the SEC requires. Until it is set, they explain how.
 
 ### Command line
@@ -155,7 +155,7 @@ If `MMR_API_KEYS` is set, the desk asks for a key once and keeps it in the brows
 
 The agent sits in a dock beside the dashboards. It streams Markdown and shows each tool step as it runs. It puts tables and charts inline, and you can **Pin** them to the board or download them as **CSV**. It also cites sources and suggests follow-up questions. Other dock features:
 
-- A model picker, a **deep research** toggle and a Stop button.
+- A model picker, a **deep research** toggle, a **Live** posting switch and a Stop button. Live is off on every page load; while it is on the composer turns red and `miramarket_push` starts real-money runs instead of importing drafts.
 - **Attach** sends a widget's live data along with your question. The agent can also read any widget on the open tab on its own.
 - Every table or chart a tool returns becomes a dataset (`d1`, `d2`, …) for the rest of the chat. The agent charts datasets by id rather than copying numbers, joins and resamples them with SQL, and edits charts in place.
 - **Chart focus.** If you zoom or box-select a chart in the chat, that range or those points are attached to your next message, so a question like "why did it drop here?" works.
@@ -177,7 +177,7 @@ The agent has 50 tools. The 44 that don't need the browser are also served over 
 | Jev | `polymarket_judge` (P(YES) with the price withheld, then edge and a trade or pass decision in code), `market_drivers` (related markets, scenario table, hedge leg) |
 | Forecasting | `thesis_forecast`, `thesis`, `opportunities`, `calendar` |
 | Strategies | `strategy_create`, `strategy_backtest`, `strategy_sweep`, `strategy_get`, `strategy_preflight`, `strategy_runs` |
-| Miramarket | `miramarket_account` (status, connect, list, show, pull, portfolio), `miramarket_generate` (Miramarket's own text-to-strategy pipeline), `miramarket_push` (drafts only) |
+| Miramarket | `miramarket_account` (status, connect, list, show, pull, portfolio), `miramarket_generate` (Miramarket's own text-to-strategy pipeline), `miramarket_push` (drafts; live runs only with the dock's Live switch) |
 | Reports | `report_save`, `report_get` |
 | Charts & data (desk only) | `chart`, `data_query`, `update_chart` |
 | Dashboard (desk only) | `dashboard_widget_read`, `dashboard_add_widget`, `create_dashboard_app` |
@@ -191,7 +191,7 @@ The agent's tools are exposed over the Model Context Protocol in two ways:
 - **Streamable HTTP** at `POST http://127.0.0.1:7070/mcp`, served by `miradesk serve`. It is stateless and replies with JSON. To guard against DNS rebinding, it refuses browser origins other than loopback and `MMR_CORS_ORIGINS`.
 - **stdio** with `miradesk mcp`. It finds `.env` and `data/` in the project folder (`bin/..`), so it works from any working directory. Set `MMR_ENV_FILE` to point it elsewhere.
 
-There are 46 tools: the 44 data, research, strategy and account tools, plus **`ask_miramarket_agent`**, which hands a whole question to the agent (this one needs `LLM_API_KEY`), and **`render_chart`**, which returns a chart that MCP Apps hosts render inline through a `ui://miradesk/chart.html` view. The safety boundary applies to MCP too: `miramarket_push` creates drafts only.
+There are 46 tools: the 44 data, research, strategy and account tools, plus **`ask_miramarket_agent`**, which hands a whole question to the agent (this one needs `LLM_API_KEY`), and **`render_chart`**, which returns a chart that MCP Apps hosts render inline through a `ui://miradesk/chart.html` view. The safety boundary applies to MCP too: over MCP `miramarket_push` always creates drafts, because the Live switch exists only in the MiraDesk dock.
 
 ```bash
 # Claude Code
@@ -292,6 +292,7 @@ Polymarket thresholds are probabilities from 0 to 1, while stocks and perps use 
 - **`strategy_backtest`** replays the graph with Miramarket's execution semantics: sibling races, a BUY forwards $0, HOLD re-slices the position, a trigger that is already true fires at once, Polymarket's $1 / 5-share minimums, the $10 perp minimum, leverage, hourly funding and liquidation. It reports metrics, equity vs buy-and-hold and a trade log. By default it charges the fees and slippage measured on your live fills.
 - **`strategy_sweep`** varies a threshold to test how robust the strategy is.
 - **`miramarket_generate`** runs Miramarket's own text-to-strategy pipeline and saves the result for backtesting.
+- **`report_save`** saves a research report written for non-traders: a short verdict first, then the idea, the strategy, the evidence, the risks and the sources. Each `{{strategy:<id>}}` line in the report is replaced with a plain-English description generated from the saved graph (budget, when it buys and for how much, when it sells, what happens if nothing triggers, risk notes), the latest backtest in plain words and the Miramarket status. Because the text comes from the graph, it can't drift from what will actually run. The report appears as a card in the chat and in the Research Reports widget.
 
 ### Pre-flight X-ray
 
@@ -302,7 +303,7 @@ Polymarket thresholds are probabilities from 0 to 1, while stocks and perps use 
 - **Resolution:** a BUY on a disputed market, or against an outcome that has already been proposed, fails.
 - **HIP-3:** open-interest caps, isolated margin, the asset's own taker fee, and whether the underlying market is closed.
 
-`miramarket_push` runs the X-ray automatically and returns its findings with the draft.
+`miramarket_push` runs the X-ray automatically and returns its findings with the post. With Live on, a **fail** verdict keeps the strategy a draft instead of starting it.
 
 ### Run analysis
 
@@ -325,7 +326,8 @@ Finished runs are cached in SQLite after one sync. The first sync runs in the ba
 Everything that touches your Miramarket account runs through the **official `miramarket-cli`** as a subprocess, using its `--json` output and exit codes. MiraDesk has no separate API client, so the integration follows whatever CLI version you install.
 
 - **Login:** `miradesk miramarket login`, or ask the agent to "connect my Miramarket account". The agent runs the CLI's device login and shows you the approval link and code. MiraDesk shares your normal CLI login unless you set `MIRAMARKET_CONFIG_DIR`.
-- **Drafts only:** the agent posts with `miramarket-cli post --no-start`, only when you explicitly ask, and never starts a live run. You review and start drafts in the Miramarket app. A *demo* (paper) run can be started for strategies created with `demo: true`.
+- **Drafts by default:** the agent posts with `miramarket-cli post --no-start`, only when you explicitly ask. You review and start drafts in the Miramarket app. A *demo* (paper) run can be started for strategies created with `demo: true`.
+- **Live switch:** with **Live** on in the agent dock, a push runs `miramarket-cli post` without `--no-start`, so Miramarket's server health-checks the markets and starts a real-money run at once. The switch is per browser tab and off on every page load; the agent can't turn it on, and MCP and `miradesk ask` never post live. A push stays a draft when the pre-flight fails, and when the server refuses to start the run (for example region, delegation or USDC blockers) the draft it saved is recorded with the reason.
 - **Readiness:** `miramarket_account action=status` relays the CLI's account blockers (wallet delegation, policies, region, capital). You have to resolve those yourself; the agent can't.
 
 ## Configuration
@@ -334,7 +336,7 @@ Everything is set through environment variables or `.env`. See [`.env.example`](
 
 | Area | Variables | Notes |
 |---|---|---|
-| LLM | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_FAST_MODEL`, `LLM_MODELS`, `LLM_MAX_TOKENS`, `AGENT_MAX_STEPS` | Defaults to OpenCode Go (`kimi-k3`). Any OpenAI-compatible API works. Models that OpenCode serves via `/messages` (Qwen, MiniMax, Claude) are detected automatically. `LLM_MODELS` fills the model picker. |
+| LLM | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_FAST_MODEL`, `LLM_MODELS`, `LLM_MAX_TOKENS`, `AGENT_MAX_STEPS` | Defaults to OpenCode Go (`deepseek-v4.1-flash`). Any OpenAI-compatible API works. Models that OpenCode serves via `/messages` (Qwen, MiniMax, Claude) are detected automatically. `LLM_MODELS` fills the model picker. |
 | Jev | `TYPESAFE_API_KEY`, `TYPESAFE_MODEL` | Enables Jev sentiment, market ranking, `polymarket_judge`, `market_drivers` and the strategy critic. |
 | Web search | `TAVILY_API_KEY`, `EXA_API_KEY`, `BRAVE_API_KEY` | The first one configured is used. DuckDuckGo is the fallback. |
 | News & social | `FINNHUB_API_KEY`, `CRYPTOPANIC_API_KEY`, `X_BEARER_TOKEN`, `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` | All optional. |
@@ -348,7 +350,7 @@ Everything is set through environment variables or `.env`. See [`.env.example`](
 The desk talks to the agent over a small HTTP and SSE protocol (`internal/protocol`):
 
 - `GET /v1/agent` returns the agent's name and the models for the picker.
-- `POST /v1/query` takes `{messages, widgets, dashboard, model, deep, timezone}` and streams these events: `chunk`, `status` (reasoning steps), `artifact` (tables, charts, HTML, dashboards), `citations` and `suggestions`.
+- `POST /v1/query` takes `{messages, widgets, dashboard, model, deep, live, timezone}` and streams these events: `chunk`, `status` (reasoning steps), `artifact` (tables, charts, HTML, dashboards), `citations` and `suggestions`.
 - When the agent needs the browser, for example to read or pin a widget, it emits `function_call` and ends the stream. The desk runs the call and posts the result back as a `tool` message, and the turn resumes where it stopped.
 - `GET /widgets.json`, `GET /apps.json` and `/widgets/*` serve the widget catalog, the default dashboard and the widget data. `/v1/stream` serves the live SSE streams.
 

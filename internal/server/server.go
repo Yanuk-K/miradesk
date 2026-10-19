@@ -203,7 +203,7 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"detail": fmt.Sprintf("invalid query: %v", err)})
 		return
 	}
-	in := &agent.Input{Widgets: req.Widgets, Timezone: req.Timezone, Client: true, Dashboard: req.Dashboard, Deep: req.Deep}
+	in := &agent.Input{Widgets: req.Widgets, Timezone: req.Timezone, Client: true, Dashboard: req.Dashboard, Deep: req.Deep, Live: req.Live}
 	if trace := r.Header.Get("X-Trace-Id"); trace != "" {
 		in.SessionID = trace
 		w.Header().Set("X-Trace-Id", trace)

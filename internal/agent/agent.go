@@ -108,11 +108,14 @@ func (a *Agent) Tools() []*Tool { return a.tools }
 
 // Input is one /v1/query turn, already converted from the wire shape.
 type Input struct {
-	Messages  []llm.Message // user/assistant history; the last is the new user message
-	Widgets   *protocol.WidgetCollection
-	Context   string // dashboard widget data / attached context, already rendered
-	Model     string
-	Deep      bool
+	Messages []llm.Message // user/assistant history; the last is the new user message
+	Widgets  *protocol.WidgetCollection
+	Context  string // dashboard widget data / attached context, already rendered
+	Model    string
+	Deep     bool
+	// Live lets miramarket_push start real-money runs (the dock's switch);
+	// off, pushes import drafts. MCP and the terminal never set it.
+	Live      bool
 	Timezone  string
 	SessionID string
 	// Client is true for MiraDesk requests (enables tools that round-trip
@@ -257,9 +260,10 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 			run.citations = s.cites
 			// Re-POSTs may omit first-turn fields (timezone, dashboard); keep
 			// the original turn's view.
-			resumeData := in.ResumeData
+			// Live must still be on: switching it off mid-turn takes effect.
+			resumeData, live := in.ResumeData, in.Live
 			*in = *s.in
-			in.ResumeData = resumeData
+			in.ResumeData, in.Live = resumeData, in.Live && live
 			run.In = in
 			msgs = append(msgs, llm.Message{Role: "tool", ToolCallID: s.callID, Name: s.toolName, Content: clip(resumeData, 24000)})
 		}
@@ -294,6 +298,8 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 		final := steps == a.d.MaxSteps-1
 		if final && steps > 0 {
 			msgs = append(msgs, llm.Message{Role: "user", Content: "(system) Tool budget exhausted: answer now with what you have gathered; do not call tools."})
+		} else if steps > 0 && steps == a.d.MaxSteps-3 {
+			msgs = append(msgs, llm.Message{Role: "user", Content: "(system) Two tool steps left before you must answer. Use them for what the user asked for (e.g. save a requested report with report_save now) and skip optional extras."})
 		}
 		resp, err := a.d.LLM.Chat(ctx, llm.Request{Model: model, Messages: msgs, Tools: defs, NoTools: final && steps > 0, MaxTokens: a.d.MaxTokens, SessionID: session},
 			func(d llm.Delta) {

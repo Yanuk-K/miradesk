@@ -75,9 +75,9 @@ func Load() Config {
 
 		LLMBaseURL:    strings.TrimRight(env("LLM_BASE_URL", "https://opencode.ai/zen/go/v1"), "/"),
 		LLMAPIKey:     env("LLM_API_KEY", env("OPENCODE_API_KEY", "")),
-		LLMModel:      env("LLM_MODEL", "kimi-k3"),
-		LLMFastModel:  env("LLM_FAST_MODEL", "deepseek-v4-flash"),
-		LLMModels:     list(env("LLM_MODELS", "kimi-k3,glm-5.3,deepseek-v4-pro,deepseek-v4-flash,mimo-v2.6-pro")),
+		LLMModel:      env("LLM_MODEL", "deepseek-v4.1-flash"),
+		LLMFastModel:  env("LLM_FAST_MODEL", "deepseek-v4.1-flash"),
+		LLMModels:     list(env("LLM_MODELS", "deepseek-v4.1-flash,kimi-k3,glm-5.3,deepseek-v4-pro,mimo-v2.6-pro")),
 		LLMUserAgent:  env("LLM_USER_AGENT", "miramarket-research/0.1"),
 		LLMMaxTokens:  envInt("LLM_MAX_TOKENS", 8192),
 		LLMTimeout:    time.Duration(envInt("LLM_TIMEOUT_SECONDS", 180)) * time.Second,
