@@ -126,7 +126,9 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 	}
 
 	// Fee per side by venue: observed on the account's live fills when
-	// available, else the backtest defaults.
+	// available, else the backtest defaults. Polymarket is price-dependent
+	// (rate × p(1−p) per share, i.e. rate × (1 − p) of the spend), so its
+	// effective rate is computed per leg from the leg's own price below.
 	def := backtest.DefaultParams()
 	feeRate := map[string]float64{}
 	for _, v := range []string{strategy.VenuePolymarket, strategy.VenueHyperliquid, strategy.VenueBaseStocks} {
@@ -138,6 +140,12 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 			}
 		}
 		feeRate[v] = r
+		if v == strategy.VenuePolymarket && def.PolymarketFeeRate > 0 && src == "default" {
+			rep.FeeRates = append(rep.FeeRates, fmt.Sprintf(
+				"%s %.0f%% × p(1−p) per share (%.1f%% of spend at p=0.50, %.1f%% at p=0.90) + %.1f%% builder, per leg",
+				venueKey(v), def.PolymarketFeeRate*100, def.PolymarketFeeRate*0.5*100, def.PolymarketFeeRate*0.1*100, backtest.PolymarketBuilderFeeRate*100))
+			continue
+		}
 		rep.FeeRates = append(rep.FeeRates, fmt.Sprintf("%s %.2f%% per side (%s)", venueKey(v), r*100, src))
 	}
 
@@ -427,7 +435,18 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 			}
 			leg.SlippageBps = def.SlippageBps[strategy.VenueBaseStocks]
 		}
-		leg.FeeUSD = round(leg.NotionalUSD*fee*2, 4)
+		feeSide := fee
+		if a.Target.Venue == strategy.VenuePolymarket && def.PolymarketFeeRate > 0 && fee == 0 && leg.Mid > 0 && leg.Mid < 1 {
+			// Polymarket's own schedule at this price, plus Miramarket's builder fee.
+			feeSide = def.PolymarketFeeRate*(1-leg.Mid) + backtest.PolymarketBuilderFeeRate
+		}
+		// A leg with no exit is held to resolution: the payout is a redemption,
+		// not a taker fill, so only the entry side pays.
+		sides := 2.0
+		if !hasAnyExit(s, nodes, n.NodeID) {
+			sides = 1
+		}
+		leg.FeeUSD = round(leg.NotionalUSD*feeSide*sides, 4)
 		leg.Exits = describeExits(s, nodes, n.NodeID, m.TokenID, a.Target.Venue, short)
 		exitChecks(add, &leg, n.NodeID, a.Target.Venue)
 		rep.Legs = append(rep.Legs, leg)
@@ -591,6 +610,37 @@ func fillChecks(add func(level, code, node, title, detail string), leg *Leg, w w
 	case impact > 100:
 		add(Warn, "slippage", node, fmt.Sprintf("Order walks the book %.1f%% past the best price", impact/100), detail)
 	}
+}
+
+// hasAnyExit reports whether a BUY has any downstream condition, i.e. whether
+// the position will ever be sold by the strategy rather than held to
+// resolution. Used to decide whether an exit-side fee is charged.
+func hasAnyExit(s *strategy.Strategy, nodes map[string]*strategy.Node, buy string) bool {
+	seen := map[string]bool{}
+	var walk func(string, int) bool
+	walk = func(a string, depth int) bool {
+		if depth > 32 {
+			return false
+		}
+		for _, cid := range s.Next(a) {
+			if seen[cid] {
+				continue
+			}
+			seen[cid] = true
+			if c, ok := nodes[cid]; ok && c != nil && c.Condition != nil {
+				return true
+			}
+			if g := s.GroupFor(cid); g != nil {
+				for _, aid := range g.ActionNodeIDs {
+					if walk(aid, depth+1) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	return walk(buy, 0)
 }
 
 // describeExits lists the conditions downstream of a BUY that close or cut

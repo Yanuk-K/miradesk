@@ -71,6 +71,12 @@ type Params struct {
 	Start, End  time.Time
 	FeeBps      map[string]float64 // venue -> taker fee bps
 	SlippageBps map[string]float64 // venue -> slippage bps
+	// PolymarketFeeRate is Polymarket's platform taker rate. When > 0 the
+	// Polymarket leg is charged the real schedule — shares × rate × p(1−p),
+	// i.e. rate × (1 − p) of the spend — plus Miramarket's builder fee,
+	// instead of the flat FeeBps entry. Zero keeps the legacy flat
+	// behaviour, so a caller that explicitly sets FeeBps is never surprised.
+	PolymarketFeeRate float64
 	// TimeOrigin is the wall-clock "now" that ABSOLUTE_TIME conditions were
 	// authored against; they are replayed relative to Start.
 	TimeOrigin time.Time
@@ -78,10 +84,20 @@ type Params struct {
 
 func DefaultParams() Params {
 	return Params{
-		FeeBps:      map[string]float64{strategy.VenuePolymarket: 0, strategy.VenueHyperliquid: 4.5, strategy.VenueBaseStocks: 5},
-		SlippageBps: map[string]float64{strategy.VenuePolymarket: 50, strategy.VenueHyperliquid: 5, strategy.VenueBaseStocks: 30},
+		FeeBps:            map[string]float64{strategy.VenuePolymarket: 0, strategy.VenueHyperliquid: 4.5, strategy.VenueBaseStocks: 5},
+		SlippageBps:       map[string]float64{strategy.VenuePolymarket: 50, strategy.VenueHyperliquid: 5, strategy.VenueBaseStocks: 30},
+		PolymarketFeeRate: PolymarketFeeRate,
 	}
 }
+
+// PolymarketFeeRate is Polymarket's platform taker fee rate: it charges
+// rate × p(1−p) per share, which is rate × (1 − p) of every dollar spent
+// (3.5% of the spend at p = 0.5, 0.7% at p = 0.9) — not zero.
+const PolymarketFeeRate = 0.07
+
+// PolymarketBuilderFeeRate is Miramarket's own fee on every Polymarket fill,
+// 10 bps of notional, charged on top of the platform fee.
+const PolymarketBuilderFeeRate = 0.001
 
 type Trade struct {
 	Time     string  `json:"time"`
@@ -522,7 +538,7 @@ func (sm *sim) execAction(n *strategy.Node, t int64, cash float64, up *position,
 			fill = math.Min(fill, 0.999)
 		}
 		notional := cash * lev
-		fee := notional * sm.feeBps(venue, m.TokenID) / 1e4
+		fee := notional * sm.feeBps(venue, m.TokenID, fill) / 1e4
 		// minimums mirrored from Miramarket's runtime
 		switch venue {
 		case strategy.VenuePolymarket:
@@ -652,7 +668,7 @@ func (sm *sim) close(p *position, t int64, node, why string) float64 {
 	} else {
 		gross = p.qty * fill
 	}
-	fee := p.qty * fill * sm.feeBps(p.venue, p.token) / 1e4
+	fee := p.qty * fill * sm.feeBps(p.venue, p.token, fill) / 1e4
 	net := math.Max(gross-fee, 0)
 	p.closed = true
 	sm.dropLive(p)
@@ -682,10 +698,15 @@ func (sm *sim) accrueFunding(prev, t int64) {
 	}
 }
 
-// feeBps is the venue's taker fee scaled by the asset's own schedule (a
-// HIP-3 perp pays its deployer's multiple of the main dex's fee).
-func (sm *sim) feeBps(venue, token string) float64 {
+// feeBps is the taker fee for one fill as bps of notional. Polymarket charges
+// shares × rate × p(1−p), which is rate × (1 − p) of the spend, so the fee
+// depends on the fill price; Miramarket's builder fee rides on top. Perps and
+// stocks keep their flat schedule, scaled by the asset's own fee multiple.
+func (sm *sim) feeBps(venue, token string, price float64) float64 {
 	bps := sm.p.FeeBps[venue]
+	if venue == strategy.VenuePolymarket && sm.p.PolymarketFeeRate > 0 && price > 0 && price < 1 {
+		bps = (sm.p.PolymarketFeeRate*(1-price) + PolymarketBuilderFeeRate) * 1e4
+	}
 	if m := sm.d.Meta[token]; m != nil && m.FeeScale > 0 {
 		bps *= m.FeeScale
 	}
@@ -851,6 +872,11 @@ func (sm *sim) finish(timeline []int64, rets []float64) {
 		"Fills use the bar close (or the trigger level when a bar's high/low touched it) plus slippage; real order books may fill worse.",
 		fmt.Sprintf("Costs: fee bps %v, slippage bps %v.", sm.p.FeeBps, sm.p.SlippageBps),
 	)
+	if sm.p.PolymarketFeeRate > 0 {
+		sm.res.Notes = append(sm.res.Notes, fmt.Sprintf(
+			"Polymarket is charged its real schedule: %.0f%% × p(1−p) per share (%.1f%% of the spend at p=0.50, %.1f%% at p=0.90) plus the %.1f%% builder fee — the FeeBps entry above does not apply to it.",
+			sm.p.PolymarketFeeRate*100, sm.p.PolymarketFeeRate*0.5*100, sm.p.PolymarketFeeRate*0.1*100, PolymarketBuilderFeeRate*100))
+	}
 	if sm.shift != 0 {
 		sm.res.Notes = append(sm.res.Notes, "ABSOLUTE_TIME triggers were replayed relative to the backtest start (as if the strategy had been posted then).")
 	}

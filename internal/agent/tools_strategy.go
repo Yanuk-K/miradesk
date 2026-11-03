@@ -336,7 +336,13 @@ func (a btArgs) params(start, end time.Time) backtest.Params {
 	p := backtest.DefaultParams()
 	p.Start, p.End, p.TimeOrigin = start, end, time.Now()
 	for k, v := range a.FeeBps {
-		p.FeeBps[strategy.NormalizeVenue(k)] = v
+		vk := strategy.NormalizeVenue(k)
+		p.FeeBps[vk] = v
+		if vk == strategy.VenuePolymarket {
+			// An explicit Polymarket fee is the caller's model: charge it flat
+			// instead of the price-dependent schedule.
+			p.PolymarketFeeRate = 0
+		}
 	}
 	for k, v := range a.SlippageBps {
 		p.SlippageBps[strategy.NormalizeVenue(k)] = v

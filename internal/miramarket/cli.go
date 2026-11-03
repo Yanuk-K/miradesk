@@ -176,7 +176,14 @@ func (c *CLI) writeStrategy(raw []byte, name string) (string, error) {
 	if _, err := f.Write(raw); err != nil {
 		return "", err
 	}
-	return f.Name(), nil
+	// Hand the CLI an absolute path: Run() sets cmd.Dir to WorkDir, so a
+	// relative WorkDir (e.g. MMR_DATA_DIR=./data) would make the CLI resolve
+	// the path a second time and fail with "File not found".
+	abs, err := filepath.Abs(f.Name())
+	if err != nil {
+		return "", err
+	}
+	return abs, nil
 }
 
 // ---- auth ----
