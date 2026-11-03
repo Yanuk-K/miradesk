@@ -106,14 +106,33 @@ func noBasket(e *polymarket.Event, ms []*polymarket.Market, fee float64, now tim
 		"Buy NO on every outcome in proportion to price (basket spec attached).")
 }
 
+// Polymarket's fee schedule, for pricing a basket leg by leg. The platform
+// charges rate × p(1−p) per share — rate × (1 − p) of what the leg costs —
+// and Miramarket adds its own builder fee on every fill.
+const (
+	PolymarketFeeRate        = 0.07
+	PolymarketBuilderFeeRate = polymarket.BuilderFeeRate
+)
+
 // ArbFromLegs prices a basket with a guaranteed payout per set, after fees,
 // and returns it when it clears a 0.5% edge.
 func ArbFromLegs(kind string, e *polymarket.Event, legs []Leg, payout, fee float64, now time.Time, why, action string) *Opportunity {
 	cost := 0.0
-	for _, l := range legs {
-		cost += l.Price
+	loFee, hiFee := 0.0, 0.0
+	for i, l := range legs {
+		// Charge at least Polymarket's own schedule at the leg's price: the fee
+		// is rate × p(1−p) per share, i.e. rate × (1 − p) of the spend, plus
+		// Miramarket's builder fee. A flat caller estimate is a floor, so a
+		// cheap leg is never under-charged (2% flat is 4.6% of a 0.34 leg).
+		f := math.Max(fee, PolymarketFeeRate*(1-l.Price)+PolymarketBuilderFeeRate)
+		if i == 0 || f < loFee {
+			loFee = f
+		}
+		if f > hiFee {
+			hiFee = f
+		}
+		cost += l.Price * (1 + f)
 	}
-	cost *= 1 + fee
 	edge := payout - cost
 	if cost <= 0 || edge/cost < 0.005 {
 		return nil
@@ -135,7 +154,8 @@ func ArbFromLegs(kind string, e *polymarket.Event, legs []Leg, payout, fee float
 	sets := minSets(legs)
 	o.MinUSD = round(sets*cost, 2)
 	o.Title = fmt.Sprintf("%s: %+.1f%% after fees (%d legs)", short(e.Title, 70), o.ReturnPct, len(legs))
-	o.Details = map[string]any{"payout_per_set": payout, "cost_per_set_after_fees": round(cost, 4), "fee_per_side": round(fee, 4), "min_sets": sets}
+	o.Details = map[string]any{"payout_per_set": payout, "cost_per_set_after_fees": round(cost, 4), "fee_per_side": round(fee, 4), "min_sets": sets,
+		"fee_per_side_effective": fmt.Sprintf("%.2f%%–%.2f%%", loFee*100, hiFee*100)}
 	if o.DaysLeft > 0 {
 		o.Details["annualized_pct"] = round(annualize(edge/cost, o.DaysLeft), 1)
 	}
@@ -243,6 +263,11 @@ func buildLadders(e *polymarket.Event, now time.Time) [][]rung {
 	for j := range e.Markets {
 		m := &e.Markets[j]
 		if !tradable(m) || m.GroupItem == "" || rangeRe.MatchString(m.GroupItem) {
+			continue
+		}
+		// A rung past its end date may settle at any moment: its quote is a
+		// resting order in a market in resolution limbo, not a tradeable leg.
+		if daysLeft(m.EndDate, now) < 0 {
 			continue
 		}
 		tpl := template(m)

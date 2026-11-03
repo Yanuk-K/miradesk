@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -102,7 +103,12 @@ func decode[T any](args json.RawMessage) (T, error) {
 	if len(args) == 0 {
 		return v, nil
 	}
-	if err := json.Unmarshal(args, &v); err != nil {
+	// Reject unknown keys: silently ignoring a misspelled argument (e.g. "id"
+	// for "market") turns a typo into an unrelated empty search and a raw
+	// upstream error, which looks like a product bug.
+	dec := json.NewDecoder(bytes.NewReader(args))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
 		return v, fmt.Errorf("invalid arguments: %w", err)
 	}
 	return v, nil

@@ -29,6 +29,7 @@ func oppTools() []*Tool {
 			"status":    "string|list: new (default), all, dismissed, forecast, expired",
 			"min_score": "number|list: minimum score 0-100",
 			"limit":     "integer|list: max rows (default 25)",
+			"offset":    "integer|list: skip the first N matching rows (paging)",
 			"id":        "string|Opportunity id (get, dismiss)",
 			"reason":    "string|Why it's dismissed",
 		}),
@@ -43,6 +44,7 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 		Status   string  `json:"status"`
 		MinScore float64 `json:"min_score"`
 		Limit    int     `json:"limit"`
+		Offset   int     `json:"offset"`
 		ID       string  `json:"id"`
 		Reason   string  `json:"reason"`
 	}](args)
@@ -74,13 +76,43 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Rows are added until the serialised payload nears the tool's char cap,
+		// so a client never receives a document cut mid-object. has_more and
+		// next_offset tell it how to ask for the rest.
+		const budget = 12000
 		var keep []opps.Opportunity
+		matched, used, cut, skipped := 0, 0, false, 0
 		for _, o := range os {
-			if o.Score >= a.MinScore && len(keep) < a.Limit {
-				keep = append(keep, o)
+			if o.Score < a.MinScore {
+				continue
 			}
+			matched++
+			if skipped < a.Offset {
+				skipped++
+				continue
+			}
+			if len(keep) >= a.Limit {
+				continue
+			}
+			b, err := json.Marshal(compactOpp(o))
+			if err != nil {
+				continue
+			}
+			if used+len(b) > budget {
+				cut = true
+				continue
+			}
+			keep = append(keep, o)
+			used += len(b)
 		}
-		out := map[string]any{"count": len(keep), "opportunities": compactOpps(keep)}
+		out := map[string]any{"count": len(keep), "matched": matched, "limit": a.Limit,
+			"has_more": len(keep) < matched || cut, "opportunities": compactOpps(keep)}
+		if len(keep) > 0 {
+			out["next_offset"] = a.Offset + len(keep)
+		}
+		if cut {
+			out["note"] = "The reply stopped at the payload size cap. Narrow it with kind, min_score, a smaller limit, or offset."
+		}
 		if s := c.A.d.OppScanner; s != nil {
 			out["last_scan"] = s.Last()
 		}
@@ -123,24 +155,29 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 func compactOpps(os []opps.Opportunity) []map[string]any {
 	out := make([]map[string]any, 0, len(os))
 	for _, o := range os {
-		m := map[string]any{"id": o.ID, "kind": o.Kind, "score": o.Score, "title": o.Title, "why": o.Why, "action": o.Action,
-			"edge": o.Edge, "return_pct": o.ReturnPct, "days_left": o.DaysLeft, "status": o.Status}
-		if o.MarketID != "" {
-			m["market_id"] = o.MarketID
-		}
-		if o.Coin != "" {
-			m["coin"] = o.Coin
-		}
-		if o.Note != "" {
-			m["note"] = o.Note
-		}
-		if o.MinUSD > 0 {
-			m["min_principal_usd"] = o.MinUSD
-		}
-		if o.ThesisID != "" {
-			m["thesis_id"] = o.ThesisID
-		}
-		out = append(out, m)
+		out = append(out, compactOpp(o))
 	}
 	return out
+}
+
+// compactOpp is one inbox row as the agent sees it.
+func compactOpp(o opps.Opportunity) map[string]any {
+	m := map[string]any{"id": o.ID, "kind": o.Kind, "score": o.Score, "title": o.Title, "why": o.Why, "action": o.Action,
+		"edge": o.Edge, "return_pct": o.ReturnPct, "days_left": o.DaysLeft, "status": o.Status}
+	if o.MarketID != "" {
+		m["market_id"] = o.MarketID
+	}
+	if o.Coin != "" {
+		m["coin"] = o.Coin
+	}
+	if o.Note != "" {
+		m["note"] = o.Note
+	}
+	if o.MinUSD > 0 {
+		m["min_principal_usd"] = o.MinUSD
+	}
+	if o.ThesisID != "" {
+		m["thesis_id"] = o.ThesisID
+	}
+	return m
 }

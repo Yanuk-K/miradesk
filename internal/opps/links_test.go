@@ -60,8 +60,8 @@ func TestLogicalArbImplication(t *testing.T) {
 	if o == nil || len(o.Legs) != 2 {
 		t.Fatalf("want a 2-leg basket, got %+v", o)
 	}
-	// YES B 0.50 + NO A 0.40 = 0.90 → ×1.01 = 0.909, edge 0.091
-	if d := o.Edge - 0.091; d > 1e-3 || d < -1e-3 {
+	// YES B 0.50 (fee 3.6%) + NO A 0.40 (fee 4.3%) = 0.9352, edge 0.0648
+	if d := o.Edge - 0.0648; d > 1e-3 || d < -1e-3 {
 		t.Fatalf("edge = %v", o.Edge)
 	}
 	if o.Spec == nil {

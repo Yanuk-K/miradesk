@@ -42,12 +42,12 @@ func TestSumToOne(t *testing.T) {
 		t.Fatalf("want the YES basket on e1 and the NO basket on e2, got %d: %+v", len(os), os)
 	}
 	yes, no := os[0], os[1]
-	// YES: cost 0.90 * 1.02 = 0.918, edge 0.082 (8.9%).
-	if yes.EventID != "e1" || !near(yes.Edge, 0.082) || len(yes.Legs) != 3 || yes.Legs[0].Outcome != "Yes" {
+	// YES: each 0.30 leg pays max(2%, 7%×0.70 + 0.1%) = 5.0% → 0.90 × 1.05 = 0.945, edge 0.055.
+	if yes.EventID != "e1" || !near(yes.Edge, 0.055) || len(yes.Legs) != 3 || yes.Legs[0].Outcome != "Yes" {
 		t.Fatalf("yes basket: %+v", yes)
 	}
-	// min sets: max(5, 1/0.30) = 5 → $4.59
-	if yes.MinUSD != 4.59 || yes.Spec == nil || len(yes.Spec.Legs) != 3 {
+	// min sets: max(5, 1/0.30) = 5 → $4.73
+	if yes.MinUSD != 4.73 || yes.Spec == nil || len(yes.Spec.Legs) != 3 {
 		t.Fatalf("min principal / spec: %v %+v", yes.MinUSD, yes.Spec)
 	}
 	sumPct := 0.0
@@ -57,8 +57,9 @@ func TestSumToOne(t *testing.T) {
 	if math.Abs(sumPct-100) > 1e-9 {
 		t.Fatalf("allocations must sum to 100, got %v", sumPct)
 	}
-	// NO: legs cost 0.60 each → 1.8 * 1.02 = 1.836, payout 2, edge 0.164.
-	if no.EventID != "e2" || !near(no.Edge, 0.164) || no.Legs[0].Outcome != "No" || no.Details["payout_per_set"] != 2.0 {
+	// NO: three 0.60 legs, each paying max(2%, 7%×0.40 + 0.1%) = 2.9% →
+	// 1.8 × 1.029 = 1.8522, payout 2, edge 0.1478.
+	if no.EventID != "e2" || !near(no.Edge, 0.1478) || no.Legs[0].Outcome != "No" || no.Details["payout_per_set"] != 2.0 {
 		t.Fatalf("no basket: %+v", no)
 	}
 	// High fees kill the YES basket.
@@ -96,8 +97,9 @@ func TestLadders(t *testing.T) {
 		t.Fatalf("want one hit per mispriced ladder (d, t, s), got %d: %v", len(os), keysOf(got))
 	}
 	d := got["d"]
-	// Buy YES Dec (0.30) + NO Oct (1-0.35=0.65): 0.95 * 1.02 = 0.969 → edge 0.031.
-	if d.Details["narrow"] != "October 31" || d.Details["wide"] != "December 31" || !near(d.Edge, 0.031) {
+	// Buy YES Dec (0.30) + NO Oct (1-0.35=0.65), each at its own fee
+	// (5.0% and 2.55%): 0.315 + 0.6666 = 0.9816 → edge 0.0184.
+	if d.Details["narrow"] != "October 31" || d.Details["wide"] != "December 31" || !near(d.Edge, 0.0184) {
 		t.Fatalf("date ladder: %+v", d)
 	}
 	if tt := got["t"]; tt.Details["narrow"] != "December 31" || tt.Legs[0].MarketID != "t1" || tt.Legs[1].MarketID != "t2" || tt.Legs[1].Outcome != "No" {

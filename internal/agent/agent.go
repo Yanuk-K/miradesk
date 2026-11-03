@@ -476,6 +476,17 @@ func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
+	// A truncated JSON document is unparseable and silently incomplete; return a
+	// valid envelope instead so a client knows the answer was cut for size.
+	if t := strings.TrimSpace(s); strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
+		note, _ := json.Marshal(map[string]any{
+			"error":  "payload_too_large",
+			"bytes":  len(s),
+			"cap":    n,
+			"detail": "The result exceeded this tool's size cap and was cut off, so it is not returned. Ask for fewer rows (limit/offset) or a narrower query.",
+		})
+		return string(note)
+	}
 	return s[:n] + "…[truncated]"
 }
 
