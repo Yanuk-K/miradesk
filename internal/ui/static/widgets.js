@@ -211,7 +211,7 @@ export function renderTable(body, rows, columnsDefs, ctx = {}, opts = {}) {
       let inner = esc(fmt(v, c));
       if (c.renderFn === "cellOnClick" && v !== "" && v != null) inner = `<span class="click" data-f="${esc(c.field)}">${inner}</span>`;
       else if (typeof v === "string" && /^https?:\/\//.test(v)) inner = `<a href="${esc(v)}" target="_blank" rel="noopener noreferrer">link ↗</a>`;
-      return `<td class="${cls.join(" ")}" title="${esc(typeof v === "string" && v.length > 40 ? v : "")}">${inner}</td>`;
+      return `<td data-k="${esc(c.field)}" class="${cls.join(" ")}" title="${esc(typeof v === "string" && v.length > 40 ? v : "")}">${inner}</td>`;
     }).join("") + "</tr>").join("");
     table.innerHTML = `<thead><tr>${head}</tr></thead><tbody>${bodyRows}</tbody>`;
   };

@@ -241,6 +241,43 @@ table.dt { width: 100%; border-collapse: separate; border-spacing: 0; font: 11.5
 .dt a { color: var(--blue); text-decoration: none; }
 .dt-more { padding: 8px; font: 10px var(--font-mono); color: var(--text-faint); text-align: center; }
 
+/* Narrow plates: shed low-value columns before the table scrolls sideways. */
+@container (max-width: 520px) {
+  .dt th[data-k="resolution"], .dt td[data-k="resolution"],
+  .dt th[data-k="resolution_source"], .dt td[data-k="resolution_source"],
+  .dt th[data-k="end_date"], .dt td[data-k="end_date"],
+  .dt th[data-k="end_date_iso"], .dt td[data-k="end_date_iso"],
+  .dt th[data-k="end"], .dt td[data-k="end"],
+  .dt th[data-k="uma"], .dt td[data-k="uma"],
+  .dt th[data-k="liquidity"], .dt td[data-k="liquidity"],
+  .dt th[data-k="volume"], .dt td[data-k="volume"],
+  .dt th[data-k="volume_24h"], .dt td[data-k="volume_24h"],
+  .dt th[data-k="volume_usd"], .dt td[data-k="volume_usd"],
+  .dt th[data-k="volume_24h_usd_m"], .dt td[data-k="volume_24h_usd_m"],
+  .dt th[data-k="description"], .dt td[data-k="description"],
+  .dt th[data-k="slug"], .dt td[data-k="slug"],
+  .dt th[data-k="url"], .dt td[data-k="url"],
+  .dt th[data-k="icon"], .dt td[data-k="icon"],
+  .dt th[data-k="group"], .dt td[data-k="group"],
+  .dt th[data-k="category"], .dt td[data-k="category"],
+  /* perp screener: dex/margin/leverage/taker are reference data, not glance data */
+  .dt th[data-k="dex"], .dt td[data-k="dex"],
+  .dt th[data-k="margin"], .dt td[data-k="margin"],
+  .dt th[data-k="max_leverage"], .dt td[data-k="max_leverage"],
+  .dt th[data-k="taker_bps"], .dt td[data-k="taker_bps"],
+  .dt th[data-k="taker_fee_bps"], .dt td[data-k="taker_fee_bps"],
+  .dt th[data-k="oi_usd_m"], .dt td[data-k="oi_usd_m"] { display: none; }
+  /* question/title/market can be the primary name; drop question only when a stronger name column exists */
+  .dt:has(th[data-k="market"]) th[data-k="question"], .dt:has(th[data-k="market"]) td[data-k="question"],
+  .dt:has(th[data-k="title"]) th[data-k="question"], .dt:has(th[data-k="title"]) td[data-k="question"],
+  /* Polymarket-style tables: id is a join key, not something to read in a narrow card */
+  .dt:has(th[data-k="question"]) th[data-k="id"], .dt:has(th[data-k="question"]) td[data-k="id"] { display: none; }
+}
+@container (max-width: 380px) {
+  .dt th[data-k="change_1d"], .dt td[data-k="change_1d"],
+  .dt th[data-k="change_1d_pts"], .dt td[data-k="change_1d_pts"] { display: none; }
+}
+
 /* ---------- metric, news, markdown ---------- */
 .metrics { display: flex; flex-wrap: wrap; gap: 18px; padding: 12px 14px; align-items: flex-end; height: 100%; }
 .metric .lbl { font: 9.5px var(--font-mono); color: var(--text-dim); text-transform: uppercase; letter-spacing: .08em; }

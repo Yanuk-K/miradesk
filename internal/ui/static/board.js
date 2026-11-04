@@ -234,7 +234,7 @@ function widgetEl(item, i) {
   el.innerHTML = `
     <div class="w-head">
       <span class="w-dot"></span>
-      <div class="w-title"><b>${esc(def?.name || item.wid)}</b><small class="w-src">${esc(srcTag)}</small></div>
+      <div class="w-title"><b title="${esc(def?.name || item.wid)}">${esc(def?.name || item.wid)}</b><small class="w-src">${esc(srcTag)}</small></div>
       <div class="w-actions">
         ${def && visibleParams(def).length ? `<button class="icon-btn" data-a="params" title="Parameters">⚙</button>` : ""}
         <button class="icon-btn" data-a="refresh" title="Refresh">↻</button>
