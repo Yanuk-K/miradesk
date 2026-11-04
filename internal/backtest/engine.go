@@ -59,6 +59,11 @@ type MarketMeta struct {
 	FinalPrice    map[string]float64 // token -> settlement price (0 or 1)
 	MaintMarginFr float64            // perps: maintenance margin fraction (default 1/(2*maxLev))
 	FeeScale      float64            // perps: the asset's taker fee ÷ the main dex's (HIP-3 differs); 0 = 1
+	// Polymarket's own taker schedule for THIS market: shares × rate × p(1−p).
+	// Markets vary — many are fee-free — so the rate must come from the market,
+	// not from a global default. FeeKnown separates "fee-free" from "unknown".
+	FeeRate  float64
+	FeeKnown bool
 }
 
 type Data struct {
@@ -705,7 +710,14 @@ func (sm *sim) accrueFunding(prev, t int64) {
 func (sm *sim) feeBps(venue, token string, price float64) float64 {
 	bps := sm.p.FeeBps[venue]
 	if venue == strategy.VenuePolymarket && sm.p.PolymarketFeeRate > 0 && price > 0 && price < 1 {
-		bps = (sm.p.PolymarketFeeRate*(1-price) + PolymarketBuilderFeeRate) * 1e4
+		rate := sm.p.PolymarketFeeRate
+		// Prefer the market's own schedule: most Polymarket markets are
+		// fee-free, and charging the platform cap to all of them overstated
+		// every backtest on a cheap contract (12% of spend on a 9c leg).
+		if m := sm.d.Meta[token]; m != nil && m.FeeKnown {
+			rate = m.FeeRate
+		}
+		bps = (rate*(1-price) + PolymarketBuilderFeeRate) * 1e4
 	}
 	if m := sm.d.Meta[token]; m != nil && m.FeeScale > 0 {
 		bps *= m.FeeScale

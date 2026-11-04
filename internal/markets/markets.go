@@ -204,6 +204,8 @@ func (h *Hub) LoadBacktestData(ctx context.Context, s *strategy.Strategy, o Load
 				}
 				meta := &backtest.MarketMeta{FinalPrice: map[string]float64{}}
 				if m, err := h.PM.Resolve(ctx, r.market); err == nil {
+					// The market's own taker schedule (0 = fee-free).
+					meta.FeeRate, meta.FeeKnown = m.FeeRate, true
 					if se != nil {
 						se.Label = shortLabel(m.Question)
 						for i, tok := range m.TokenIDs {
