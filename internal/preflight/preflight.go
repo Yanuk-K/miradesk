@@ -310,6 +310,9 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 		byMarket[leg.Label] += leg.CapitalUSD
 		entryCapital += leg.CapitalUSD
 		fee := feeRate[a.Target.Venue]
+		// A leg with no downstream condition is held to resolution: the payout
+		// is a redemption, not a sale, so it pays no exit spread and no exit fee.
+		willExit := hasAnyExit(s, nodes, n.NodeID)
 		short := strings.EqualFold(m.OutcomeToken, "SHORT")
 
 		switch a.Target.Venue {
@@ -351,13 +354,16 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 			fillChecks(add, &leg, w, b.Mid, n.NodeID)
 			if w.Avg > 0 {
 				leg.Shares = round(w.Qty, 4)
-				// Exit: selling these shares into today's bids.
-				x := walkQty(levels(b.Bids), w.Qty)
-				if b.Mid > 0 && x.Qty > 0 {
-					leg.ExitSlipBps = round((b.Mid-x.Avg)/b.Mid*1e4, 0)
-				}
-				if x.Unfilled > 0 {
-					add(Warn, "exit_depth", n.NodeID, "Thin exit liquidity", fmt.Sprintf("Today's bids absorb only %.1f of the %.1f shares; an early exit would have to wait or walk the price down.", x.Qty, w.Qty))
+				// Exit: selling these shares into today's bids — only if the
+				// strategy ever sells them.
+				if willExit {
+					x := walkQty(levels(b.Bids), w.Qty)
+					if b.Mid > 0 && x.Qty > 0 {
+						leg.ExitSlipBps = round((b.Mid-x.Avg)/b.Mid*1e4, 0)
+					}
+					if x.Unfilled > 0 {
+						add(Warn, "exit_depth", n.NodeID, "Thin exit liquidity", fmt.Sprintf("Today's bids absorb only %.1f of the %.1f shares; an early exit would have to wait or walk the price down.", x.Qty, w.Qty))
+					}
 				}
 			}
 			px := w.Avg
@@ -441,10 +447,11 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 			feeSide = def.PolymarketFeeRate*(1-leg.Mid) + backtest.PolymarketBuilderFeeRate
 		}
 		// A leg with no exit is held to resolution: the payout is a redemption,
-		// not a taker fill, so only the entry side pays.
+		// not a taker fill, so it pays one fee side and no exit spread.
 		sides := 2.0
-		if !hasAnyExit(s, nodes, n.NodeID) {
+		if !willExit {
 			sides = 1
+			leg.ExitSlipBps = 0
 		}
 		leg.FeeUSD = round(leg.NotionalUSD*feeSide*sides, 4)
 		leg.Exits = describeExits(s, nodes, n.NodeID, m.TokenID, a.Target.Venue, short)
@@ -463,7 +470,7 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 		detail := fmt.Sprintf("Round-trip fees plus crossing the spread and walking today's books cost ~$%.2f, %.1f%% of the $%.2f principal, before any price move.", rep.CostUSD, rep.CostPct, s.PrincipalUSD)
 		switch {
 		case rep.CostPct > 10:
-			add(Fail, "cost", "", fmt.Sprintf("Costs eat %.0f%% of principal", rep.CostPct), detail+" The trade has to move a lot just to break even; use fewer, larger orders or a bigger principal.")
+			add(Fail, "cost", "", fmt.Sprintf("Costs eat %.0f%% of principal", rep.CostPct), detail+" Most of that is per share (fees scale with notional, and crossing a spread on a cheap contract is a large share of it), so a bigger principal does not fix it: pick a market nearer 0.5, a side with a tighter spread, or a cheaper venue, and only trade it if the edge still clears this cost.")
 		case rep.CostPct > 3:
 			add(Warn, "cost", "", fmt.Sprintf("Costs are %.1f%% of principal", rep.CostPct), detail)
 		default:
