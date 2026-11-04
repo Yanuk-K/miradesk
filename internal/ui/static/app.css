@@ -35,6 +35,11 @@ body {
   color: var(--text);
   font: 13px/1.45 var(--font-ui);
   display: grid;
+  /* An implicit auto column sizes to the widest child's min-content, so the
+     top bar (brand + switch + tabs + actions, none of which shrink) pushed the
+     whole page to ~2024px on a 1920 screen and added a horizontal scrollbar.
+     Pin the column to the viewport and let the tabs scroll instead. */
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto 1fr;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
@@ -415,6 +420,39 @@ kbd { font: 10px var(--font-mono); border: 1px solid var(--line-2); border-botto
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
 /* ---------- responsive & motion ---------- */
+/* Between a phone and a wide desk there is no room for a 40-column grid plus a
+   side dock: at 917px each board column is ~13px, widgets span down to a strip
+   and the shell overflows sideways. Below this width, drop the explicit
+   placement, let widgets auto-flow into as many 320px columns as fit, and put
+   the dock under the board instead of beside it. */
+@media (max-width: 1200px) {
+  /* A grid item's automatic minimum is its min-content, so the board's
+     auto-fill tracks forced the whole shell to ~1750px and the page scrolled
+     sideways instead of reflowing. Clamp every level that can propagate it. */
+  body { overflow: auto; grid-template-columns: minmax(0, 1fr); }
+  .workspace, .workspace.dock-hidden { grid-template-columns: minmax(0, 1fr); grid-template-rows: 1fr auto; min-width: 0; }
+  .dock-resizer { display: none; }
+  .dock { height: 40vh; min-height: 300px; max-height: 420px; border-top: 1px solid var(--line); border-left: none; }
+  .board {
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    grid-auto-rows: auto;
+    align-content: start;
+    gap: 8px;
+    background-image: none; /* the 40-column grid lines no longer line up */
+  }
+  .board .w, .board .empty { grid-column: auto !important; grid-row: auto !important; height: 320px; }
+  .board .empty { min-height: 240px; height: auto; }
+  .w-resize { display: none; }
+  /* the top bar cannot fit brand + dashboard switch + every tab + actions at
+     this width; give the tabs their own row instead of letting them scroll
+     out of sight */
+  .topbar { height: auto; min-height: 46px; flex-wrap: wrap; }
+  .tabs { flex: 1 1 100%; order: 3; height: auto; flex-wrap: wrap; overflow: visible; row-gap: 0; }
+  .brand-name { display: none; }
+  .dash-switch select { max-width: 150px; }
+  .tab { padding: 10px 8px 9px; letter-spacing: 0.04em; }
+  .save-state { display: none; }
+}
 @media (max-width: 1100px) {
   :root { --dock-w: 380px; }
 }
