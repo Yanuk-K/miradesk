@@ -243,6 +243,13 @@ table.dt { width: 100%; border-collapse: separate; border-spacing: 0; font: 11.5
 
 /* Narrow plates: shed low-value columns before the table scrolls sideways. */
 @container (max-width: 520px) {
+  /* Every cell is nowrap by default, which is what makes a wide table scroll
+     inside a narrow plate. Let text wrap and tighten the gutters first; the
+     column hides below are the second step, not the only one. */
+  .dt { font-size: 11px; }
+  .dt th { padding: 5px 4px; }
+  .dt td { padding: 4px 4px; white-space: normal; overflow-wrap: anywhere; }
+  .dt td.num, .dt th.num { padding-left: 3px; padding-right: 3px; }
   .dt th[data-k="resolution"], .dt td[data-k="resolution"],
   .dt th[data-k="resolution_source"], .dt td[data-k="resolution_source"],
   .dt th[data-k="end_date"], .dt td[data-k="end_date"],
