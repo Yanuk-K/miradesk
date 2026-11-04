@@ -627,19 +627,20 @@ type Trade struct {
 }
 
 func (c *Client) Trades(ctx context.Context, conditionID string, limit int) ([]Trade, error) {
-	var raw []struct {
+	var env envelope[[]struct {
 		Timestamp   int64      `json:"timestamp"`
 		Side        string     `json:"side"`
 		Outcome     string     `json:"outcome"`
 		Price       venues.Num `json:"price"`
 		Size        venues.Num `json:"size"`
-		ProxyWallet string     `json:"proxyWallet"`
+		ProxyWallet string     `json:"proxy_wallet"`
 		Pseudonym   string     `json:"pseudonym"`
-	}
-	q := url.Values{"market": {conditionID}, "limit": {strconv.Itoa(max(limit, 1))}, "takerOnly": {"true"}}
-	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/trades", Query: q, TTL: 15 * time.Second}, &raw); err != nil {
+	}]
+	q := url.Values{"condition": {conditionID}, "limit": {strconv.Itoa(max(limit, 1))}, "takerOnly": {"true"}}
+	if err := c.h.JSON(ctx, httpx.Req{URL: DataV2 + "/trades", Query: q, TTL: 15 * time.Second}, &env); err != nil {
 		return nil, err
 	}
+	raw := env.Data
 	out := make([]Trade, 0, len(raw))
 	for _, t := range raw {
 		who := t.Pseudonym
@@ -659,22 +660,22 @@ type Holder struct {
 }
 
 func (c *Client) Holders(ctx context.Context, conditionID string, limit int) ([]Holder, error) {
-	var raw []struct {
-		Token   string `json:"token"`
+	var env envelope[[]struct {
+		Token   string `json:"token_id"`
 		Holders []struct {
-			ProxyWallet  string     `json:"proxyWallet"`
+			ProxyWallet  string     `json:"proxy_wallet"`
 			Name         string     `json:"name"`
 			Pseudonym    string     `json:"pseudonym"`
 			Amount       venues.Num `json:"amount"`
-			OutcomeIndex int        `json:"outcomeIndex"`
+			OutcomeIndex int        `json:"outcome_index"`
 		} `json:"holders"`
-	}
-	q := url.Values{"market": {conditionID}, "limit": {strconv.Itoa(max(limit, 1))}}
-	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/holders", Query: q, TTL: 60 * time.Second}, &raw); err != nil {
+	}]
+	q := url.Values{"condition": {conditionID}, "limit": {strconv.Itoa(max(limit, 1))}}
+	if err := c.h.JSON(ctx, httpx.Req{URL: DataV2 + "/holders", Query: q, TTL: 60 * time.Second}, &env); err != nil {
 		return nil, err
 	}
 	var out []Holder
-	for _, grp := range raw {
+	for _, grp := range env.Data {
 		for _, h := range grp.Holders {
 			name := h.Name
 			if name == "" {

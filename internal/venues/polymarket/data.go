@@ -13,7 +13,17 @@ import (
 )
 
 // Public data-api endpoints: the global trade tape, trader positions and
-// activity, and the leaderboard.
+// activity, and the leaderboard. Every route is v2: v1 retired on 2026-11-02
+// and answers 410 "Data API v1 has been retired", so a v1 path is dead, not
+// degraded.
+const DataV2 = DataURL + "/v2"
+
+// envelope unwraps v2's response contract: the payload is always under
+// "data", and paginated routes add a "pagination" object we do not follow
+// (the desk reads the newest N rows, not a full crawl).
+type envelope[T any] struct {
+	Data T `json:"data"`
+}
 
 // FlowTrade is one fill from the data-api tape.
 type FlowTrade struct {
@@ -35,22 +45,22 @@ type FlowTrade struct {
 }
 
 type rawTrade struct {
-	ProxyWallet     string     `json:"proxyWallet"`
+	ProxyWallet     string     `json:"proxy_wallet"`
 	Side            string     `json:"side"`
-	Asset           string     `json:"asset"`
-	ConditionID     string     `json:"conditionId"`
+	Asset           string     `json:"token_id"`
+	ConditionID     string     `json:"condition_id"`
 	Size            venues.Num `json:"size"`
 	Price           venues.Num `json:"price"`
-	USDCSize        venues.Num `json:"usdcSize"`
+	USDCSize        venues.Num `json:"usdc_size"`
 	Timestamp       int64      `json:"timestamp"`
 	Title           string     `json:"title"`
 	Slug            string     `json:"slug"`
-	EventSlug       string     `json:"eventSlug"`
+	EventSlug       string     `json:"event_slug"`
 	Outcome         string     `json:"outcome"`
-	OutcomeIndex    int        `json:"outcomeIndex"`
+	OutcomeIndex    int        `json:"outcome_index"`
 	Name            string     `json:"name"`
 	Pseudonym       string     `json:"pseudonym"`
-	TransactionHash string     `json:"transactionHash"`
+	TransactionHash string     `json:"transaction_hash"`
 	Type            string     `json:"type"`
 }
 
@@ -102,15 +112,16 @@ func (c *Client) Tape(ctx context.Context, f TapeFilter) ([]FlowTrade, error) {
 		q.Set("filterAmount", strconv.FormatFloat(f.MinUSD, 'f', 0, 64))
 	}
 	if f.ConditionID != "" {
-		q.Set("market", f.ConditionID)
+		q.Set("condition", f.ConditionID)
 	}
 	if f.Wallet != "" {
 		q.Set("user", f.Wallet)
 	}
-	var raw []rawTrade
-	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/trades", Query: q, TTL: 20 * time.Second}, &raw); err != nil {
+	var env envelope[[]rawTrade]
+	if err := c.h.JSON(ctx, httpx.Req{URL: DataV2 + "/trades", Query: q, TTL: 20 * time.Second}, &env); err != nil {
 		return nil, err
 	}
+	raw := env.Data
 	out := make([]FlowTrade, 0, len(raw))
 	for _, r := range raw {
 		out = append(out, r.trade())
@@ -160,22 +171,22 @@ type Position struct {
 }
 
 type rawPosition struct {
-	ConditionID  string     `json:"conditionId"`
-	Asset        string     `json:"asset"`
+	ConditionID  string     `json:"condition_id"`
+	Asset        string     `json:"token_id"`
 	Title        string     `json:"title"`
 	Slug         string     `json:"slug"`
-	EventSlug    string     `json:"eventSlug"`
+	EventSlug    string     `json:"event_slug"`
 	Outcome      string     `json:"outcome"`
-	Size         venues.Num `json:"size"`
-	AvgPrice     venues.Num `json:"avgPrice"`
-	CurPrice     venues.Num `json:"curPrice"`
-	InitialValue venues.Num `json:"initialValue"`
-	CurrentValue venues.Num `json:"currentValue"`
-	CashPnL      venues.Num `json:"cashPnl"`
-	PercentPnL   venues.Num `json:"percentPnl"`
-	RealizedPnL  venues.Num `json:"realizedPnl"`
-	TotalBought  venues.Num `json:"totalBought"`
-	EndDate      string     `json:"endDate"`
+	Size         venues.Num `json:"current_size"`
+	AvgPrice     venues.Num `json:"avg_price"`
+	CurPrice     venues.Num `json:"current_price"`
+	InitialValue venues.Num `json:"total_cost_usdc"`
+	CurrentValue venues.Num `json:"current_value"`
+	CashPnL      venues.Num `json:"total_pnl"`
+	PercentPnL   venues.Num `json:"percent_pnl"`
+	RealizedPnL  venues.Num `json:"realized_pnl"`
+	TotalBought  venues.Num `json:"total_size"`
+	EndDate      string     `json:"end_date"`
 	Redeemable   bool       `json:"redeemable"`
 }
 
@@ -191,48 +202,46 @@ func (c *Client) Positions(ctx context.Context, wallet string, limit int) ([]Pos
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	q := url.Values{"user": {wallet}, "limit": {strconv.Itoa(limit)}, "sortBy": {"CURRENT"}, "sortDirection": {"DESC"}, "sizeThreshold": {"1"}}
-	var raw []rawPosition
-	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/positions", Query: q, TTL: time.Minute}, &raw); err != nil {
+	q := url.Values{"user": {wallet}, "limit": {strconv.Itoa(limit)}, "sortBy": {"CURRENT_VALUE"}, "sortDirection": {"DESC"}, "sizeThreshold": {"1"}}
+	var env envelope[[]rawPosition]
+	if err := c.h.JSON(ctx, httpx.Req{URL: DataV2 + "/positions", Query: q, TTL: time.Minute}, &env); err != nil {
 		return nil, err
 	}
-	out := make([]Position, 0, len(raw))
-	for _, r := range raw {
-		out = append(out, r.position())
-	}
-	return out, nil
+	return positionsOf(env.Data), nil
 }
 
 // AccountPositions lists every position a wallet holds, dust and resolved
 // ones awaiting redemption included (for the user's own account).
 func (c *Client) AccountPositions(ctx context.Context, wallet string) ([]Position, error) {
-	q := url.Values{"user": {wallet}, "limit": {"500"}, "sortBy": {"CURRENT"}, "sortDirection": {"DESC"}, "sizeThreshold": {"0.01"}}
-	var raw []rawPosition
-	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/positions", Query: q, TTL: 20 * time.Second}, &raw); err != nil {
+	q := url.Values{"user": {wallet}, "limit": {"500"}, "sortBy": {"CURRENT_VALUE"}, "sortDirection": {"DESC"}, "sizeThreshold": {"0.01"}}
+	var env envelope[[]rawPosition]
+	if err := c.h.JSON(ctx, httpx.Req{URL: DataV2 + "/positions", Query: q, TTL: 20 * time.Second}, &env); err != nil {
 		return nil, err
 	}
-	out := make([]Position, 0, len(raw))
-	for _, r := range raw {
-		out = append(out, r.position())
-	}
-	return out, nil
+	return positionsOf(env.Data), nil
 }
 
 // ClosedPositions lists a wallet's settled positions, biggest realized PnL first.
+// v2 folded /closed-positions into the positions route behind status=CLOSED.
 func (c *Client) ClosedPositions(ctx context.Context, wallet string, limit int) ([]Position, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	q := url.Values{"user": {wallet}, "limit": {strconv.Itoa(limit)}, "sortBy": {"REALIZEDPNL"}, "sortDirection": {"DESC"}}
-	var raw []rawPosition
-	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/closed-positions", Query: q, TTL: 5 * time.Minute}, &raw); err != nil {
+	q := url.Values{"user": {wallet}, "limit": {strconv.Itoa(limit)}, "status": {"CLOSED"},
+		"sortBy": {"REALIZED_PNL"}, "sortDirection": {"DESC"}}
+	var env envelope[[]rawPosition]
+	if err := c.h.JSON(ctx, httpx.Req{URL: DataV2 + "/positions", Query: q, TTL: 5 * time.Minute}, &env); err != nil {
 		return nil, err
 	}
+	return positionsOf(env.Data), nil
+}
+
+func positionsOf(raw []rawPosition) []Position {
 	out := make([]Position, 0, len(raw))
 	for _, r := range raw {
 		out = append(out, r.position())
 	}
-	return out, nil
+	return out
 }
 
 // Activity is a wallet's recent trades, splits, merges and redemptions.
@@ -241,12 +250,12 @@ func (c *Client) Activity(ctx context.Context, wallet string, limit int) ([]Flow
 		limit = 50
 	}
 	q := url.Values{"user": {wallet}, "limit": {strconv.Itoa(limit)}}
-	var raw []rawTrade
-	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/activity", Query: q, TTL: time.Minute}, &raw); err != nil {
+	var env envelope[[]rawTrade]
+	if err := c.h.JSON(ctx, httpx.Req{URL: DataV2 + "/activity", Query: q, TTL: time.Minute}, &env); err != nil {
 		return nil, err
 	}
-	out := make([]FlowTrade, 0, len(raw))
-	for _, r := range raw {
+	out := make([]FlowTrade, 0, len(env.Data))
+	for _, r := range env.Data {
 		t := r.trade()
 		if r.Type != "" && r.Type != "TRADE" {
 			t.Side = r.Type // SPLIT, MERGE, REDEEM, REWARD …
@@ -264,20 +273,16 @@ type WalletStats struct {
 }
 
 func (c *Client) WalletStats(ctx context.Context, wallet string) (WalletStats, error) {
-	st := WalletStats{Wallet: wallet}
-	var traded struct {
-		Traded int `json:"traded"`
-	}
-	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/traded", Query: url.Values{"user": {wallet}}, TTL: 10 * time.Minute}, &traded); err != nil {
-		return st, err
-	}
-	st.Traded = traded.Traded
-	var value []struct {
+	// Traded is -1 = unknown: v2 retired /traded (404) and offers no
+	// portfolio-count route, so flow scoring must not read 0 as "new wallet".
+	st := WalletStats{Wallet: wallet, Traded: -1}
+	var value envelope[struct {
 		Value venues.Num `json:"value"`
+	}]
+	if err := c.h.JSON(ctx, httpx.Req{URL: DataV2 + "/value", Query: url.Values{"user": {wallet}}, TTL: 5 * time.Minute}, &value); err == nil {
+		st.ValueUS = value.Data.Value.F()
 	}
-	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/value", Query: url.Values{"user": {wallet}}, TTL: 5 * time.Minute}, &value); err == nil && len(value) > 0 {
-		st.ValueUS = value[0].Value.F()
-	}
+	// v2 has no /traded (404) and no portfolio-count route; Traded stays -1.
 	return st, nil
 }
 
@@ -305,20 +310,20 @@ func (c *Client) Leaderboard(ctx context.Context, period, orderBy string, limit 
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-	var raw []struct {
+	var env envelope[[]struct {
 		Rank     venues.Num `json:"rank"`
-		Wallet   string     `json:"proxyWallet"`
-		UserName string     `json:"userName"`
-		X        string     `json:"xUsername"`
-		Vol      venues.Num `json:"vol"`
+		Wallet   string     `json:"user_id"`
+		UserName string     `json:"user_name"`
+		X        string     `json:"x_username"`
+		Vol      venues.Num `json:"volume"`
 		PnL      venues.Num `json:"pnl"`
-	}
+	}]
 	q := url.Values{"timePeriod": {period}, "orderBy": {orderBy}, "limit": {strconv.Itoa(limit)}}
-	if err := c.h.JSON(ctx, httpx.Req{URL: DataURL + "/v1/leaderboard", Query: q, TTL: 5 * time.Minute}, &raw); err != nil {
+	if err := c.h.JSON(ctx, httpx.Req{URL: DataV2 + "/leaderboard", Query: q, TTL: 5 * time.Minute}, &env); err != nil {
 		return nil, fmt.Errorf("leaderboard: %w", err)
 	}
-	out := make([]Leader, 0, len(raw))
-	for _, r := range raw {
+	out := make([]Leader, 0, len(env.Data))
+	for _, r := range env.Data {
 		out = append(out, Leader{Rank: int(r.Rank.F()), Wallet: r.Wallet, Name: firstNonEmpty(r.UserName, short(r.Wallet, 10)), X: r.X, PnL: r.PnL.F(), Volume: r.Vol.F()})
 	}
 	return out, nil
