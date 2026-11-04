@@ -156,7 +156,23 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 		t.BlendWeight = BlendWeight(m.Liquidity, t.PMarket)
 	}
 	t.PBlend = round(t.BlendWeight*t.PBlind+(1-t.BlendWeight)*t.PMarket, 4)
-	pr := Price(t.PBlend, t.AskYes, t.AskNo, o.FeeRate, t.DaysLeft, o.MinEdge)
+	// Per-side cost of a Polymarket fill as a fraction of notional: the
+	// market's own schedule is shares × rate × p(1−p), i.e. rate×(1−p) of the
+	// spend on the YES side and rate×p on the NO side, plus the builder fee.
+	// Charge the dearer of the two so an unknown side is never under-priced.
+	// Most markets are fee-free (rate 0) and then this is the builder fee only.
+	fee := o.FeeRate
+	if fee <= 0 {
+		fee = polymarket.BuilderFeeRate
+		if m.FeeRate > 0 && t.AskYes > 0 && t.AskNo > 0 {
+			fee += m.FeeRate * math.Max(1-t.AskYes, 1-t.AskNo)
+		}
+	}
+	t.FeeSide, t.FeeSource = round(fee, 5), "market"
+	if o.FeeRate > 0 {
+		t.FeeSource = "observed"
+	}
+	pr := Price(t.PBlend, t.AskYes, t.AskNo, fee, t.DaysLeft, o.MinEdge)
 	t.Side, t.EdgeYes, t.EdgeNo, t.Edge = pr.Side, round(pr.EdgeYes, 4), round(pr.EdgeNo, 4), round(pr.Edge, 4)
 	t.ReturnPct, t.AnnualizedPct, t.Kelly = round(pr.ReturnPct, 2), round(pr.AnnualizedPct, 1), round(pr.Kelly, 4)
 	t.BankrollUSD = o.Bankroll

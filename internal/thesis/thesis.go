@@ -127,6 +127,10 @@ type Thesis struct {
 	Vol     float64  `json:"realized_vol,omitempty"` // 30-day annualized realized vol used
 	Anchor  string   `json:"anchor"`                 // barrier | none
 	Clamped bool     `json:"clamped,omitempty"`      // the LLM median was outside the barrier range
+	// FeeSide is the per-side cost used for pricing, as a fraction of notional;
+	// FeeSource says where it came from (market | observed).
+	FeeSide   float64 `json:"fee_per_side,omitempty"`
+	FeeSource string  `json:"fee_source,omitempty"`
 	PExt    float64  `json:"p_extremized"`           // log-odds × √3, kept for calibration
 	IQR     float64  `json:"samples_iqr"`
 

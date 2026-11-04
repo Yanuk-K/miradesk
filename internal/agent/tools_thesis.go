@@ -120,11 +120,10 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 	if a.Rounds > 3 {
 		a.Rounds = 3
 	}
-	// Fee per side: what the account actually paid on live Polymarket fills.
-	// With no fills to observe, price at the builder fee only — most Polymarket
-	// markets charge nothing, and 2% per side inflated every edge the thesis
-	// recommended (it vetoed nothing and endorsed tails at 2-10c).
-	fee, feeNote := polymarket.BuilderFeeRate, "builder fee only (0.1% per side; no live Polymarket fills with fees observed yet)"
+	// Fee per side: the market's own schedule is applied in the pipeline
+	// (it varies by price and most markets are fee-free), so pass 0 unless a
+	// live fill has told us what this account actually pays.
+	fee, feeNote := 0.0, "priced from the market's own fee schedule (+0.1% builder)"
 	if d.Runs != nil {
 		if r, n := d.Runs.FeeRate(c.Ctx, "polymarket"); n > 0 && r > 0 && r < 0.1 {
 			fee, feeNote = r, fmt.Sprintf("%.2f%% per side, observed on %d live Polymarket leg(s)", r*100, n)
@@ -187,7 +186,8 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 		"resolution": t.Resolution, "reference_class": t.ReferenceClass, "base_rate": t.BaseRate,
 		"p_blind": t.PBlind, "p_llm_raw": t.PLLMRaw, "p_det": t.PDet, "realized_vol": t.Vol, "anchor": t.Anchor, "clamped": t.Clamped,
 		"p_extremized": t.PExt, "samples_iqr": t.IQR, "p_market": t.PMarket, "blend_weight_on_model": t.BlendWeight, "p_blend": t.PBlend,
-		"ask_yes": t.AskYes, "ask_no": t.AskNo, "fee": feeNote, "side": t.Side, "edge_yes": t.EdgeYes, "edge_no": t.EdgeNo, "edge": t.Edge,
+		"ask_yes": t.AskYes, "ask_no": t.AskNo, "fee": feeNote, "fee_per_side": t.FeeSide, "fee_source": t.FeeSource,
+		"side": t.Side, "edge_yes": t.EdgeYes, "edge_no": t.EdgeNo, "edge": t.Edge,
 		"return_to_resolution_pct": t.ReturnPct, "annualized_pct": t.AnnualizedPct, "days_left": t.DaysLeft,
 		"quarter_kelly_fraction": t.Kelly, "size_usd": t.SizeUSD, "flags": t.Flags, "risks": t.Risks, "kill_criteria": t.KillCriteria,
 		"invalidations": t.Invalidations, "catalysts": t.Catalysts, "samples": sampleRows(t), "evidence_items": len(t.Evidence)}

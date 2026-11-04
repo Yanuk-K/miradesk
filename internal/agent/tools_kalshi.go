@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Yanuk-K/miradesk/internal/opps"
+	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
 )
 
 func kalshiTools() []*Tool {
@@ -62,9 +63,18 @@ func kalshiTool(c *Call, args json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		fee := 0.02
+		// Price with the market's own schedule where we have it: shares × rate ×
+		// p(1−p) at the YES mid, plus the builder fee. The old 2% per side was
+		// an invented number that made every cross-venue comparison pessimistic.
+		fee := polymarket.BuilderFeeRate
+		if m.FeeRate > 0 {
+			mid := (m.BestBid + m.BestAsk) / 2
+			if mid > 0 && mid < 1 {
+				fee += m.FeeRate * (1 - mid)
+			}
+		}
 		if c.A.d.Runs != nil {
-			if r, n := c.A.d.Runs.FeeRate(c.Ctx, "polymarket"); n > 0 {
+			if r, n := c.A.d.Runs.FeeRate(c.Ctx, "polymarket"); n > 0 && r > 0 && r < 0.1 {
 				fee = r
 			}
 		}
