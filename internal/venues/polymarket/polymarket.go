@@ -308,8 +308,16 @@ func (c *Client) Top(ctx context.Context, category, order string, limit int) ([]
 	if err := c.gamma(ctx, "/markets", q, 30*time.Second, &ms); err != nil {
 		return nil, err
 	}
+	// Gamma's closed=false means "not yet settled", not "still open": markets
+	// past their end date sit in that list for weeks at 0.995–1.000 while they
+	// wait for UMA (one from 2026-06-03 was still listed). They read as a 100%
+	// sure thing and cannot be entered, so drop them from an open-market list.
+	now := time.Now()
 	out := make([]Market, 0, len(ms))
 	for _, m := range ms {
+		if pastEnd(m.EndDate, now) {
+			continue
+		}
 		out = append(out, normalize(m, nil))
 	}
 	return out, nil

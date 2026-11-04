@@ -16,6 +16,13 @@ func Flow(ws []flow.Whale, now time.Time) []Opportunity {
 		if w.Score < 60 || w.MarketID == "" || now.Sub(time.Unix(w.Time, 0)) > 3*time.Hour {
 			continue
 		}
+		// A market that has already ended, or one pinned at its limit, is not a
+		// lead: you cannot enter it, and a whale buying NO at 0.99 has nothing
+		// left to take. Both showed up as "d=-0.8 d ... buy $176k of No at
+		// 0.990" after the market had resolved.
+		if w.DaysLeft <= 0 || w.Mid >= 0.995 || w.Mid <= 0.005 {
+			continue
+		}
 		o := Opportunity{ID: oppID(KindFlow, w.MarketID, w.Wallet), Kind: KindFlow, Venue: "polymarket", URL: w.URL, MarketID: w.MarketID,
 			DaysLeft: w.DaysLeft, Liquidity: w.Liquidity,
 			Title: fmt.Sprintf("%s %s $%.0f of %s at %.3f: %s", w.Name, strings.ToLower(w.Side), w.USD, w.Outcome, w.Price, short(w.Question, 70)),
