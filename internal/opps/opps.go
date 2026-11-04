@@ -97,9 +97,13 @@ type Opportunity struct {
 	Details    map[string]any `json:"details,omitempty"`
 	Spec       *strategy.Spec `json:"suggested_spec,omitempty"`
 	ThesisID   string         `json:"thesis_id,omitempty"`
-	Note       string         `json:"note,omitempty"`
-	FoundAt    string         `json:"found_at,omitempty"`
-	UpdatedAt  string         `json:"updated_at,omitempty"`
+	// Conflicting marks a hit whose side a fresh thesis contradicted; the
+	// note says which way each surface leans.
+	Conflicting  bool   `json:"conflicting,omitempty"`
+	ConflictNote string `json:"conflict_note,omitempty"`
+	Note         string `json:"note,omitempty"`
+	FoundAt      string `json:"found_at,omitempty"`
+	UpdatedAt    string `json:"updated_at,omitempty"`
 }
 
 func oppID(kind string, keys ...string) string {

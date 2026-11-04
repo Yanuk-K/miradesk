@@ -51,7 +51,8 @@ func Rows(ts []Thesis) []map[string]any {
 			next = "Backtest / post draft"
 		}
 		row := map[string]any{"id": t.ID, "claim": short(t.Claim, 120), "question": short(t.Question, 90), "status": t.Status, "side": t.Side,
-			"p_blind": t.PBlind, "p_market": t.PMarket, "p_blend": t.PBlend, "edge": t.Edge, "kelly_pct": round(t.Kelly*100, 2), "size_usd": t.SizeUSD,
+			"p_blind": t.PBlind, "p_llm_raw": t.PLLMRaw, "p_det": t.PDet, "realized_vol": t.Vol, "anchor": t.Anchor, "clamped": t.Clamped,
+			"p_market": t.PMarket, "p_blend": t.PBlend, "edge": t.Edge, "kelly_pct": round(t.Kelly*100, 2), "size_usd": t.SizeUSD,
 			"days_left": t.DaysLeft, "flags": len(t.Flags), "strategy": t.StrategyID, "forecast_at": t.ForecastAt, "next": next}
 		if t.Scores != nil {
 			row["outcome"], row["brier_blend"], row["brier_market"] = t.Scores.Outcome, t.Scores.BrierBlend, t.Scores.BrierMarket

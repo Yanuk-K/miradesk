@@ -172,6 +172,29 @@ func TestProbAndCrypto(t *testing.T) {
 	}
 }
 
+func TestDetProbAgreesWithCrypto(t *testing.T) {
+	spot, vol := 76430.0, 0.372
+	tnow := time.Date(2026, 11, 4, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 12, 1, 5, 0, 0, 0, time.UTC)
+	q := "Will Bitcoin dip to $65,000 in November?"
+	p, kind, strike, ok := DetProb(q, spot, vol, end, tnow)
+	if !ok || kind != "touch_down" || strike != 65000 {
+		t.Fatalf("DetProb = %v %q %v %v", p, kind, strike, ok)
+	}
+	ev := polymarket.Event{ID: "6507384e", Title: "What price will Bitcoin hit in November?", Liquidity: 1e6, Markets: []polymarket.Market{{
+		ID: "6507384", Question: q, GroupItem: "↓ 65,000", Outcomes: []string{"Yes", "No"}, TokenIDs: []string{"y", "n"},
+		Prices: []float64{0.185, 0.815}, BestBid: 0.17, BestAsk: 0.20, EndDate: end.Format(time.RFC3339), Liquidity: 1e6,
+	}}}
+	os := Crypto([]polymarket.Event{ev}, map[string]float64{"BTC": spot}, map[string]float64{"BTC": vol}, polymarket.BuilderFeeRate, tnow)
+	if len(os) != 1 {
+		t.Fatalf("want one threshold hit, got %+v", os)
+	}
+	got, ok := os[0].Details["p_det"].(float64)
+	if !ok || math.Abs(got-p) > 1e-9 {
+		t.Fatalf("Crypto p_det %v != DetProb %v", os[0].Details["p_det"], p)
+	}
+}
+
 func TestLongshotsFundingNews(t *testing.T) {
 	politics := polymarket.Event{ID: "p", Title: "Peace deal by October 31?", Tags: []string{"politics"}, Markets: []polymarket.Market{
 		mkt("l1", "Peace deal by October 31?", "", 0.06, 0.07, "2026-10-31T00:00:00Z"),
@@ -287,5 +310,26 @@ func TestScannersConcurrently(t *testing.T) {
 	}
 	for range 8 {
 		<-done
+	}
+}
+
+func TestThresholdModelMarkets(t *testing.T) {
+	tnow := time.Date(2026, 11, 4, 5, 0, 0, 0, time.UTC) // exactly 27 days to expiry
+	end := time.Date(2026, 12, 1, 5, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name, q         string
+		spot, vol, want float64
+	}{
+		{"BTC 6507384", "Will Bitcoin dip to $65,000 in November?", 76430, 0.372, 0.109},
+		{"ETH 6507424", "Will Ethereum dip to $1,700 in November?", 2253.9, 0.459, 0.024},
+	} {
+		p, kind, strike, ok := DetProb(c.q, c.spot, c.vol, end, tnow)
+		if !ok || kind != "touch_down" || strike <= 0 {
+			t.Fatalf("%s: DetProb = %v %q %v %v", c.name, p, kind, strike, ok)
+		}
+		if math.Abs(p-c.want) > 0.003 {
+			t.Fatalf("%s: p_det %.6f, want about %.3f", c.name, p, c.want)
+		}
+		t.Logf("%s: p_det=%.6f (barrier %s %.0f); 2x clamp=%.6f, 0.5x clamp=%.6f", c.name, p, kind, strike, math.Min(2*p, 0.995), p*0.5)
 	}
 }

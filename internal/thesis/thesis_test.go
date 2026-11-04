@@ -275,3 +275,50 @@ func TestPipelineForecast(t *testing.T) {
 		t.Fatalf("exits: %+v", th.SuggestedSpec.Legs[0])
 	}
 }
+
+// fixedSampleLLM answers every blind sample with the same probability.
+type fixedSampleLLM struct{ p float64 }
+
+func (f fixedSampleLLM) Complete(_ context.Context, _, system, _ string, _ bool) (string, error) {
+	switch {
+	case strings.Contains(system, "You frame forecasting"):
+		return `{"resolution":{"criteria":"c","source":"s","deadline":"2026-12-01","edge_cases":[],"status_quo":"NO"},"reference_class":"r","base_rate":null,"base_rate_query":"","sub_questions":[],"search_queries":[]}`, nil
+	case strings.Contains(system, "calibrated superforecaster"):
+		return fmt.Sprintf(`{"probability":%g,"rationale":"r","key_factors":[]}`, f.p), nil
+	case strings.Contains(system, "skeptical risk manager"):
+		return `{"risks":[],"kill_criteria":"","invalidations":[],"catalysts":[]}`, nil
+	}
+	return "", fmt.Errorf("unexpected system prompt: %s", system)
+}
+
+func TestBarrierAnchorClampsBlind(t *testing.T) {
+	now := time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC)
+	m := &polymarket.Market{ID: "6507384", Question: "Will Bitcoin dip to $65,000 in November?", Outcomes: []string{"Yes", "No"},
+		Prices: []float64{0.185, 0.815}, TokenIDs: []string{"y", "n"}, BestBid: 0.17, BestAsk: 0.20, Liquidity: 54976,
+		EndDate: "2026-12-01T05:00:00Z", Description: "Resolves YES if BTC touches 65,000."}
+	p := &Pipeline{LLM: fixedSampleLLM{p: 0.35}, Models: []string{"m"}, Now: func() time.Time { return now },
+		Anchor: func(context.Context, string, time.Time) (float64, float64, bool) { return 0.109, 0.372, true }}
+	th, err := p.Forecast(context.Background(), m, Options{FeeRate: 0.001, Bankroll: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !near(th.PLLMRaw, 0.35, 1e-9) || !near(th.PBlind, 0.218, 1e-9) || !th.Clamped {
+		t.Fatalf("clamp: raw %v blind %v clamped %v", th.PLLMRaw, th.PBlind, th.Clamped)
+	}
+	if th.Anchor != "barrier" || !near(th.PDet, 0.109, 1e-9) || !near(th.Vol, 0.372, 1e-9) {
+		t.Fatalf("anchor fields: %+v", th)
+	}
+	if !strings.Contains(strings.Join(th.Flags, " "), "clamped") {
+		t.Fatalf("the clamp should be visible in flags: %v", th.Flags)
+	}
+
+	// Without an objective anchor the LLM median is untouched.
+	p.Anchor = func(context.Context, string, time.Time) (float64, float64, bool) { return 0, 0, false }
+	th, err = p.Forecast(context.Background(), m, Options{FeeRate: 0.001, Bankroll: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !near(th.PBlind, 0.35, 1e-9) || th.Clamped || th.Anchor != "none" || th.PDet != 0 {
+		t.Fatalf("the non-threshold path changed: %+v", th)
+	}
+}

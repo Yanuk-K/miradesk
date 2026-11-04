@@ -38,8 +38,11 @@ type Pipeline struct {
 	Jev        *typesafe.Client // optional extra forecaster
 	// Resolve finds a Polymarket market named by a red-team invalidation.
 	Resolve func(ctx context.Context, ref string) (*polymarket.Market, error)
-	Status  func(msg string)
-	Now     func() time.Time
+	// Anchor returns the deterministic barrier probability for a threshold market.
+	// ok=false means "this market has no objective reference; use the LLM as-is".
+	Anchor func(ctx context.Context, question string, endDate time.Time) (pDet float64, vol float64, ok bool)
+	Status func(msg string)
+	Now    func() time.Time
 	// RetryDelay spaces sample retries (default 1 s).
 	RetryDelay time.Duration
 }
@@ -90,8 +93,9 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	now := p.now().UTC()
 	t := &Thesis{Status: StatusForecast, Claim: strings.TrimSpace(o.Claim), MarketID: m.ID, Question: m.Question, EventID: m.EventID,
 		EventTitle: m.EventTitle, URL: m.URL, Outcomes: m.Outcomes, TokenIDs: m.TokenIDs, EndDate: m.EndDate, FeeRate: o.FeeRate,
-		ForecastAt: now.Format("2006-01-02 15:04"), Lessons: o.Lessons, Models: p.Models}
-	if end, err := time.Parse(time.RFC3339, m.EndDate); err == nil {
+		ForecastAt: now.Format("2006-01-02 15:04"), Lessons: o.Lessons, Models: p.Models, Anchor: "none"}
+	end, endErr := time.Parse(time.RFC3339, m.EndDate)
+	if endErr == nil {
 		t.DaysLeft = round(end.Sub(now).Hours()/24, 1)
 	}
 
@@ -118,6 +122,17 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 		return nil, fmt.Errorf("no forecast sample succeeded: %s", firstErr(t.Samples))
 	}
 	t.PBlind, t.IQR, t.PExt = round(med, 4), round(iqr, 4), round(ext, 4)
+
+	// Anchor the blind prior to the deterministic barrier, when the market has
+	// an objective threshold and a perp mark + realized vol are available.
+	t.PLLMRaw = t.PBlind
+	if p.Anchor != nil && endErr == nil {
+		p.status("Checking the deterministic barrier model")
+		if pDet, vol, ok := p.Anchor(ctx, m.Question, end); ok && !math.IsNaN(pDet) && pDet > 0 {
+			t.PDet, t.Vol, t.Anchor = round(pDet, 4), round(vol, 4), "barrier"
+			t.PBlind, t.Clamped = anchorBlind(t.PLLMRaw, pDet)
+		}
+	}
 
 	// 4. Pricing in code.
 	yes := m.Prices[0]
@@ -146,6 +161,9 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	t.ReturnPct, t.AnnualizedPct, t.Kelly = round(pr.ReturnPct, 2), round(pr.AnnualizedPct, 1), round(pr.Kelly, 4)
 	t.BankrollUSD = o.Bankroll
 	t.Flags = Flags(t, o.Resolved)
+	if bad, note := t.Conflict(); bad {
+		t.Flags = append(t.Flags, "CONFLICT with the deterministic barrier model: "+note)
+	}
 	if t.Side != "PASS" {
 		cost := t.AskYes
 		if t.Side == "NO" {
@@ -173,6 +191,14 @@ func firstModel(ms []string) string {
 		return ms[0]
 	}
 	return ""
+}
+
+// anchorBlind clamps the LLM's blind median to half-to-double the
+// deterministic barrier probability, then to [0.005, 0.995]. Half-to-double
+// lets the model argue about volatility but not overturn the arithmetic.
+func anchorBlind(pRaw, pDet float64) (p float64, clamped bool) {
+	p = round(clamp(clamp(pRaw, pDet*0.5, pDet*2.0), 0.005, 0.995), 4)
+	return p, p != pRaw
 }
 
 func dedupe(xs []string) []string {

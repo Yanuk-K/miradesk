@@ -121,8 +121,13 @@ type Thesis struct {
 	Lessons        []string   `json:"lessons_used,omitempty"`
 
 	Samples []Sample `json:"samples"`
-	PBlind  float64  `json:"p_blind"`      // median of samples, P(YES)
-	PExt    float64  `json:"p_extremized"` // log-odds × √3, kept for calibration
+	PBlind  float64  `json:"p_blind"`                // median of samples after the barrier clamp, P(YES)
+	PLLMRaw float64  `json:"p_llm_raw"`              // median before the barrier clamp
+	PDet    float64  `json:"p_det,omitempty"`        // deterministic barrier probability
+	Vol     float64  `json:"realized_vol,omitempty"` // 30-day annualized realized vol used
+	Anchor  string   `json:"anchor"`                 // barrier | none
+	Clamped bool     `json:"clamped,omitempty"`      // the LLM median was outside the barrier range
+	PExt    float64  `json:"p_extremized"`           // log-odds × √3, kept for calibration
 	IQR     float64  `json:"samples_iqr"`
 
 	PMarket     float64 `json:"p_market"` // YES mid at forecast time
@@ -270,6 +275,20 @@ func Price(pBlend, askYes, askNo, fee, daysLeft, minEdge float64) Pricing {
 	return pr
 }
 
+// Conflict reports whether the deterministic barrier model and the blended
+// forecast imply opposite trade sides at this market's quotes. The published
+// surface must not show two directions on the same market silently.
+func (t *Thesis) Conflict() (bool, string) {
+	if t.Anchor != "barrier" || t.Side == "PASS" || math.Abs(t.PBlend-t.PDet) <= 0.05 {
+		return false, ""
+	}
+	det := Price(t.PDet, t.AskYes, t.AskNo, t.FeeRate, t.DaysLeft, 0)
+	if det.Side == "PASS" || det.Side == t.Side {
+		return false, ""
+	}
+	return true, fmt.Sprintf("barrier model %.1f%% implies buy %s but the blend %.1f%% implies buy %s", t.PDet*100, det.Side, t.PBlend*100, t.Side)
+}
+
 // Size turns the Kelly fraction into dollars, capped at 2% of the book's
 // liquidity and checked against Polymarket's minimums ($1 and 5 shares).
 func Size(kelly, bankroll, liquidity, cost float64) (usd float64, note string) {
@@ -297,6 +316,10 @@ func Flags(t *Thesis, resolvedTheses int) []string {
 	}
 	if t.IQR > 0.15 {
 		f = append(f, fmt.Sprintf("forecasts disagree (IQR %.2f): consider one targeted search on the disputed point", t.IQR))
+	}
+	if t.Clamped {
+		lo, hi := math.Max(t.PDet*0.5, 0.005), math.Min(t.PDet*2, 0.995)
+		f = append(f, fmt.Sprintf("LLM median %.2f clamped to the barrier model's %.0f%% (range %.2f–%.2f at %.0f%% realized vol)", t.PLLMRaw, t.PDet*100, lo, hi, t.Vol*100))
 	}
 	if math.Abs(t.PBlind-t.PMarket) > 0.25 {
 		f = append(f, "the blind forecast is far from the market: check for missed news or a misread of the resolution rules before trusting it")

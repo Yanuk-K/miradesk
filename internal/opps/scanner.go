@@ -26,8 +26,8 @@ type Scanner struct {
 	Markets *markets.Hub
 	// News searches recent news (research.Hub.GoogleNews); optional.
 	News func(ctx context.Context, query string, days int) ([]research.Item, error)
-	// FeeRate is the per-side fee to price with (the account's observed
-	// Polymarket rate); 2% when nil or unknown.
+	// FeeRate is the per-side fee observed on the account's Polymarket
+	// fills; the builder fee is used when nil or out of range.
 	FeeRate func(ctx context.Context) float64
 	Every   time.Duration
 	Events  int // Polymarket events to scan (default 200)
@@ -48,6 +48,7 @@ type Summary struct {
 	Duration string            `json:"duration"`
 	Events   int               `json:"events_scanned"`
 	FeeRate  float64           `json:"fee_rate"`
+	FeeBasis string            `json:"fee_basis"` // market | builder_only
 	Found    map[string]int    `json:"found"`
 	Expired  int64             `json:"expired"`
 	Errors   map[string]string `json:"errors,omitempty"`
@@ -105,13 +106,13 @@ func (s *Scanner) Scan(ctx context.Context, kinds []string) (Summary, error) {
 		kinds = Kinds
 	}
 	want := func(k string) bool { return slices.Contains(kinds, k) }
-	fee := 0.02
+	fee, basis := polymarket.BuilderFeeRate, "builder_only"
 	if s.FeeRate != nil {
 		if f := s.FeeRate(ctx); f > 0 && f < 0.1 {
-			fee = f
+			fee, basis = f, "market"
 		}
 	}
-	sum := Summary{At: now.Format("2006-01-02 15:04"), FeeRate: round(fee, 4), Found: map[string]int{}, Errors: map[string]string{}}
+	sum := Summary{At: now.Format("2006-01-02 15:04"), FeeRate: round(fee, 4), FeeBasis: basis, Found: map[string]int{}, Errors: map[string]string{}}
 	results := map[string][]Opportunity{}
 	var mu sync.Mutex
 	set := func(kind string, os []Opportunity, err error) {
@@ -276,22 +277,46 @@ func (s *Scanner) crypto(ctx context.Context, events []polymarket.Event, fee flo
 	if len(cev) == 0 {
 		return nil, nil
 	}
-	perps, err := s.Markets.HL.Perps(ctx)
+	var coins []string
+	seen := map[string]bool{}
+	for _, e := range cev {
+		if c := CoinOf(e.Title); c != "" && !seen[c] {
+			seen[c] = true
+			coins = append(coins, c)
+		}
+	}
+	spot, vol, err := SpotVols(ctx, s.Markets.HL, coins, now)
 	if err != nil {
 		return nil, err
 	}
-	spot, vol := map[string]float64{}, map[string]float64{}
-	coins := map[string]bool{}
-	for _, e := range cev {
-		coins[CoinOf(e.Title)] = true
+	return Crypto(cev, spot, vol, fee, now), nil
+}
+
+// SpotVols returns the perp mark price and 30-day annualized realized
+// volatility for each coin, from the same Hyperliquid path the scanner uses.
+// Coins without a mark or enough candles are absent from the maps.
+func SpotVols(ctx context.Context, hl *hyperliquid.Client, coins []string, now time.Time) (spot, vol map[string]float64, err error) {
+	spot, vol = map[string]float64{}, map[string]float64{}
+	if hl == nil || len(coins) == 0 {
+		return spot, vol, nil
+	}
+	perps, err := hl.Perps(ctx)
+	if err != nil {
+		return spot, vol, err
+	}
+	want := make(map[string]bool, len(coins))
+	for _, c := range coins {
+		if c != "" {
+			want[c] = true
+		}
 	}
 	for _, p := range perps {
-		if coins[p.Coin] {
+		if want[p.Coin] {
 			spot[p.Coin] = p.MarkPx
 		}
 	}
 	for coin := range spot {
-		cs, err := s.Markets.HL.Candles(ctx, coin, "1h", now.Add(-30*24*time.Hour), now)
+		cs, err := hl.Candles(ctx, coin, "1h", now.Add(-30*24*time.Hour), now)
 		if err != nil || len(cs) < 48 {
 			continue
 		}
@@ -301,7 +326,7 @@ func (s *Scanner) crypto(ctx context.Context, events []polymarket.Event, fee flo
 		}
 		vol[coin] = quant.AnnualizedVol(closes, 3600)
 	}
-	return Crypto(cev, spot, vol, fee, now), nil
+	return spot, vol, nil
 }
 
 func (s *Scanner) funding(ctx context.Context, now time.Time) ([]Opportunity, error) {

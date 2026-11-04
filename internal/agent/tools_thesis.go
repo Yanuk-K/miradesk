@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Yanuk-K/miradesk/internal/opps"
 	"github.com/Yanuk-K/miradesk/internal/protocol"
 	"github.com/Yanuk-K/miradesk/internal/strategy"
 	"github.com/Yanuk-K/miradesk/internal/thesis"
@@ -58,6 +59,25 @@ func (a *Agent) thesisPipeline(c *Call) *thesis.Pipeline {
 		models = models[:2]
 	}
 	return &thesis.Pipeline{LLM: a.d.LLM, Models: models, FrameModel: a.d.FastModel, Search: a.d.Research, Jev: a.d.Jev, Status: func(m string) { c.Status(m) },
+		Anchor: func(ctx context.Context, question string, endDate time.Time) (float64, float64, bool) {
+			if a.d.Markets == nil || a.d.Markets.HL == nil {
+				return 0, 0, false
+			}
+			coin := opps.CoinOf(question)
+			if coin == "" {
+				return 0, 0, false
+			}
+			now := time.Now().UTC()
+			spot, vol, err := opps.SpotVols(ctx, a.d.Markets.HL, []string{coin}, now)
+			if err != nil || spot[coin] <= 0 || vol[coin] <= 0 {
+				return 0, 0, false
+			}
+			p, _, _, ok := opps.DetProb(question, spot[coin], vol[coin], endDate, now)
+			if !ok {
+				return 0, 0, false
+			}
+			return p, vol[coin], true
+		},
 		Resolve: func(ctx context.Context, ref string) (*polymarket.Market, error) {
 			m, _, err := a.d.Markets.FindPolymarket(ctx, ref)
 			return m, err
@@ -101,7 +121,10 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 		a.Rounds = 3
 	}
 	// Fee per side: what the account actually paid on live Polymarket fills.
-	fee, feeNote := 0.02, "assumed 2% per side (no live Polymarket fills with fees yet)"
+	// With no fills to observe, price at the builder fee only — most Polymarket
+	// markets charge nothing, and 2% per side inflated every edge the thesis
+	// recommended (it vetoed nothing and endorsed tails at 2-10c).
+	fee, feeNote := polymarket.BuilderFeeRate, "builder fee only (0.1% per side; no live Polymarket fills with fees observed yet)"
 	if d.Runs != nil {
 		if r, n := d.Runs.FeeRate(c.Ctx, "polymarket"); n > 0 && r > 0 && r < 0.1 {
 			fee, feeNote = r, fmt.Sprintf("%.2f%% per side, observed on %d live Polymarket leg(s)", r*100, n)
@@ -146,20 +169,32 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 	if a.OppID != "" {
 		t.AddNote("From scanner opportunity " + a.OppID)
 	}
+	conflict, conflictNote := t.Conflict()
 	if err := d.Theses.Save(c.Ctx, t); err != nil {
 		return nil, err
 	}
 	if a.OppID != "" && d.Opps != nil {
+		if conflict {
+			if o, err := d.Opps.Get(c.Ctx, a.OppID); err == nil {
+				o.Conflicting, o.ConflictNote = true, conflictNote
+				_ = d.Opps.Save(c.Ctx, o)
+			}
+		}
 		_ = d.Opps.LinkThesis(c.Ctx, a.OppID, t.ID)
 	}
 	emitThesis(c, t)
 	out := map[string]any{"shown_to_user": true, "thesis_id": t.ID, "status": t.Status, "claim": t.Claim, "question": t.Question,
 		"resolution": t.Resolution, "reference_class": t.ReferenceClass, "base_rate": t.BaseRate,
-		"p_blind": t.PBlind, "p_extremized": t.PExt, "samples_iqr": t.IQR, "p_market": t.PMarket, "blend_weight_on_model": t.BlendWeight, "p_blend": t.PBlend,
+		"p_blind": t.PBlind, "p_llm_raw": t.PLLMRaw, "p_det": t.PDet, "realized_vol": t.Vol, "anchor": t.Anchor, "clamped": t.Clamped,
+		"p_extremized": t.PExt, "samples_iqr": t.IQR, "p_market": t.PMarket, "blend_weight_on_model": t.BlendWeight, "p_blend": t.PBlend,
 		"ask_yes": t.AskYes, "ask_no": t.AskNo, "fee": feeNote, "side": t.Side, "edge_yes": t.EdgeYes, "edge_no": t.EdgeNo, "edge": t.Edge,
 		"return_to_resolution_pct": t.ReturnPct, "annualized_pct": t.AnnualizedPct, "days_left": t.DaysLeft,
 		"quarter_kelly_fraction": t.Kelly, "size_usd": t.SizeUSD, "flags": t.Flags, "risks": t.Risks, "kill_criteria": t.KillCriteria,
 		"invalidations": t.Invalidations, "catalysts": t.Catalysts, "samples": sampleRows(t), "evidence_items": len(t.Evidence)}
+	if conflict {
+		out["conflict"] = conflictNote
+		out["warning"] = "The deterministic barrier model and the blended forecast point to opposite sides. Do not present this as a trade until the disagreement is resolved."
+	}
 	if bankroll > 0 {
 		out["bankroll"] = fmt.Sprintf("$%.2f (%s)", bankroll, firstNonEmpty(bankNote, "given"))
 	}
@@ -210,10 +245,19 @@ func emitThesis(c *Call, t *thesis.Thesis) {
 		{"item": "Blind forecast (median)", "value": pct(t.PBlind) + fmt.Sprintf(" (IQR %.2f, extremized %s)", t.IQR, pct(t.PExt))},
 		{"item": "Market (mid)", "value": pct(t.PMarket)},
 		{"item": "Blend", "value": fmt.Sprintf("%s (%.0f%% model)", pct(t.PBlend), t.BlendWeight*100)},
+	}
+	if t.Anchor == "barrier" {
+		clamped := ""
+		if t.Clamped {
+			clamped = fmt.Sprintf(" · LLM median %s clamped", pct(t.PLLMRaw))
+		}
+		rows = append(rows, map[string]any{"item": "Barrier model", "value": fmt.Sprintf("%s at %.0f%% realized vol%s", pct(t.PDet), t.Vol*100, clamped)})
+	}
+	rows = append(rows, []map[string]any{
 		{"item": "Side · edge after fees", "value": fmt.Sprintf("%s · %+.3f per share (YES %+.3f, NO %+.3f)", t.Side, t.Edge, t.EdgeYes, t.EdgeNo)},
 		{"item": "Return to resolution", "value": fmt.Sprintf("%.1f%% over %.0f days", t.ReturnPct, t.DaysLeft)},
 		{"item": "Quarter Kelly", "value": fmt.Sprintf("%.1f%% of bankroll%s", t.Kelly*100, map[bool]string{true: fmt.Sprintf(" = $%.2f", t.SizeUSD)}[t.SizeUSD > 0])},
-	}
+	}...)
 	if t.BaseRate != nil {
 		rows = append(rows, map[string]any{"item": "Base rate", "value": fmt.Sprintf("%s (%s)", pct(*t.BaseRate), t.ReferenceClass)})
 	}
