@@ -28,9 +28,12 @@ var Categories = map[string]int{
 	"pop-culture": 596, "geopolitics": 100265, "economy": 100328, "weather": 84, "elections": 144,
 }
 
-type Client struct{ h *httpx.Client }
+type Client struct {
+	h        *httpx.Client
+	gammaURL string // Gamma base URL; GammaURL unless a test overrides it
+}
 
-func New(h *httpx.Client) *Client { return &Client{h: h} }
+func New(h *httpx.Client) *Client { return &Client{h: h, gammaURL: GammaURL} }
 
 type gammaEvent struct {
 	ID       string     `json:"id"`
@@ -201,7 +204,11 @@ func normalize(m gammaMarket, ev *gammaEvent) Market {
 }
 
 func (c *Client) gamma(ctx context.Context, path string, q url.Values, ttl time.Duration, out any) error {
-	return c.h.JSON(ctx, httpx.Req{URL: GammaURL + path, Query: q, TTL: ttl}, out)
+	base := c.gammaURL
+	if base == "" {
+		base = GammaURL
+	}
+	return c.h.JSON(ctx, httpx.Req{URL: base + path, Query: q, TTL: ttl}, out)
 }
 
 // Search runs Gamma's public search and returns open markets ranked by a
@@ -407,7 +414,9 @@ type Event struct {
 	URL       string   `json:"url"`
 }
 
-// Events lists open events by 24h volume (pages of 100).
+// Events lists open events by 24h volume (pages of 100). If any page fails it
+// returns the error, not the partial list: a short universe reads as "no
+// opportunities" to the scanners and hides the outage.
 func (c *Client) Events(ctx context.Context, limit int) ([]Event, error) {
 	if limit <= 0 {
 		limit = 100
@@ -418,10 +427,7 @@ func (c *Client) Events(ctx context.Context, limit int) ([]Event, error) {
 			"limit": {strconv.Itoa(min(100, limit-offset))}, "offset": {strconv.Itoa(offset)}}
 		var evs []gammaEvent
 		if err := c.gamma(ctx, "/events", q, 2*time.Minute, &evs); err != nil {
-			if len(out) > 0 {
-				return out, nil
-			}
-			return nil, err
+			return nil, fmt.Errorf("events page offset %d after %d events: %w", offset, len(out), err)
 		}
 		for i := range evs {
 			ev := &evs[i]

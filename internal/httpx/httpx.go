@@ -22,10 +22,29 @@ import (
 // fingerprint trips Cloudflare bot checks (Polymarket CLOB 403, Reddit 429).
 const DefaultUA = "miramarket-research/0.1 (+https://github.com/Yanuk-K/miradesk)"
 
+// MaxBody is the most a single response body may be. A response larger than
+// this is an error, never a truncated success: handing half a JSON document
+// to json.Unmarshal reports "unexpected end of JSON input" and hides the real
+// cause. Gamma's /events listing (100 events by 24h volume) has measured
+// 35.8 MB in the field and grows with the market universe, so the old 32 MiB
+// ceiling cut real payloads mid-token. 64 MiB clears that with headroom while
+// still failing loudly if the payload doubles.
+const MaxBody int64 = 64 << 20
+
 type Client struct {
 	hc    *http.Client
 	cache *Cache
 	pace  sync.Map // host -> *pacer
+	// maxBody is this client's body cap; zero means MaxBody. Tests lower it
+	// so the cap can be exercised without moving 64 MiB.
+	maxBody int64
+}
+
+func (c *Client) bodyLimit() int64 {
+	if c.maxBody > 0 {
+		return c.maxBody
+	}
+	return MaxBody
 }
 
 func New() *Client {
@@ -150,11 +169,19 @@ func (c *Client) do(ctx context.Context, r Req, u string, body []byte) ([]byte, 
 			backoff(ctx, attempt, 0)
 			continue
 		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		limit := c.bodyLimit()
+		// Read one byte past the cap: a body of exactly limit bytes is
+		// complete, and anything longer is detectable without guessing from
+		// the payload's shape.
+		data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		resp.Body.Close()
 		if err != nil {
 			lastErr = err
 			continue
+		}
+		if int64(len(data)) > limit {
+			// Not transient: retrying re-downloads the same oversized body.
+			return nil, fmt.Errorf("%s: response body exceeded %d bytes (truncated)", u, limit)
 		}
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
 			lastErr = &StatusError{Method: r.Method, Code: resp.StatusCode, Body: string(data), URL: u}
