@@ -114,7 +114,9 @@ func strategyRuns(c *Call, args json.RawMessage) (any, error) {
 	case "quality":
 		mode := a.Mode
 		if mode == "" {
-			mode = "live"
+			// All modes, not live: a demo-only account still has a record, and
+			// defaulting to live made the whole quality report read as empty.
+			mode = "all"
 		}
 		c.Status("Measuring runs against price history")
 		q, err := b.Quality(c.Ctx, c.A.d.Markets, mode, c.runExtras(), 25)

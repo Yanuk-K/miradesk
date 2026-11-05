@@ -13,7 +13,9 @@ import (
 // (see runs.Quality and runs.Stats).
 
 func (s *Server) qualityDefs() []*Def {
-	mode := Param{Name: "mode", Value: "live", Label: "Mode", Type: "text", Options: opts("Live=live", "Demo=demo", "All=all")}
+	// Default to all: a demo-only account (this one) had a settled loss and the
+	// widget still read "0 resolved legs", which contradicted the track record.
+	mode := Param{Name: "mode", Value: "all", Label: "Mode", Type: "text", Options: opts("All=all", "Live=live", "Demo=demo")}
 	pick := Param{Name: "mm_strategy", Value: "", Label: "Strategy", Type: "endpoint", OptionsEndpt: "widgets/options/runs"}
 	src := []string{"miramarket-cli", "Polymarket", "Hyperliquid"}
 	return []*Def{
@@ -46,7 +48,7 @@ func (s *Server) quality(ctx context.Context, q query) (*runs.Quality, error) {
 	if s.Runs == nil {
 		return nil, fmt.Errorf("run metrics need miramarket-cli")
 	}
-	return s.Runs.Quality(ctx, s.M, q.s("mode", "live"), s.runExtras(), 6)
+	return s.Runs.Quality(ctx, s.M, q.s("mode", "all"), s.runExtras(), 6)
 }
 
 func (s *Server) runQuality(ctx context.Context, q query) (any, error) {
