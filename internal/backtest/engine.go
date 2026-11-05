@@ -63,6 +63,7 @@ type MarketMeta struct {
 	// Markets vary — many are fee-free — so the rate must come from the market,
 	// not from a global default. FeeKnown separates "fee-free" from "unknown".
 	FeeRate  float64
+	FeeExp   float64 // fee exponent from the market's schedule (0 = 1)
 	FeeKnown bool
 }
 
@@ -714,10 +715,18 @@ func (sm *sim) feeBps(venue, token string, price float64) float64 {
 		// Prefer the market's own schedule: most Polymarket markets are
 		// fee-free, and charging the platform cap to all of them overstated
 		// every backtest on a cheap contract (12% of spend on a 9c leg).
+		exp := 1.0
 		if m := sm.d.Meta[token]; m != nil && m.FeeKnown {
 			rate = m.FeeRate
+			if m.FeeExp > 0 {
+				exp = m.FeeExp
+			}
 		}
-		bps = (rate*(1-price) + PolymarketBuilderFeeRate) * 1e4
+		// Polymarket charges rate x (p(1-p))^exponent per SHARE. As a fraction
+		// of the spend that is that figure over p — which only collapses to
+		// rate x (1-p) when the exponent is 1.
+		perShare := rate * math.Pow(price*(1-price), exp)
+		bps = (perShare/price + PolymarketBuilderFeeRate) * 1e4
 	}
 	if m := sm.d.Meta[token]; m != nil && m.FeeScale > 0 {
 		bps *= m.FeeScale

@@ -165,7 +165,14 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	if fee <= 0 {
 		fee = polymarket.BuilderFeeRate
 		if m.FeeRate > 0 && t.AskYes > 0 && t.AskNo > 0 {
-			fee += m.FeeRate * math.Max(1-t.AskYes, 1-t.AskNo)
+			exp := 1.0
+			if m.FeeExponent > 0 {
+				exp = m.FeeExponent
+			}
+			// rate x (p(1-p))^exponent per share, as a fraction of the spend.
+			yesSide := m.FeeRate * math.Pow(t.AskYes*(1-t.AskYes), exp) / t.AskYes
+			noSide := m.FeeRate * math.Pow(t.AskNo*(1-t.AskNo), exp) / t.AskNo
+			fee += math.Max(yesSide, noSide)
 		}
 	}
 	t.FeeSide, t.FeeSource = round(fee, 5), "market"

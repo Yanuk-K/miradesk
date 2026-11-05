@@ -446,11 +446,15 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 			// Polymarket's own schedule at this price, plus Miramarket's builder
 			// fee — but from the market's rate, not the platform cap: most
 			// markets are fee-free and charging 7% to them blocks good trades.
-			rate := def.PolymarketFeeRate
+			rate, exp := def.PolymarketFeeRate, 1.0
 			if pm := lv.pmMarkets[m.MarketID]; pm != nil {
 				rate = pm.FeeRate
+				if pm.FeeExponent > 0 {
+					exp = pm.FeeExponent
+				}
 			}
-			feeSide = rate*(1-leg.Mid) + backtest.PolymarketBuilderFeeRate
+			// rate x (p(1-p))^exponent per share, as a fraction of the spend.
+			feeSide = rate*math.Pow(leg.Mid*(1-leg.Mid), exp)/leg.Mid + backtest.PolymarketBuilderFeeRate
 		}
 		// A leg with no exit is held to resolution: the payout is a redemption,
 		// not a taker fill, so it pays one fee side and no exit spread.

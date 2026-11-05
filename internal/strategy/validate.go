@@ -334,7 +334,10 @@ func validateAction(n *Node, e, w func(string, ...any)) {
 		e("Action %s allocation_pct must be within 0..100.", n.NodeID)
 	}
 	if a.RiskGuards != nil {
-		w("Action %s sets risk_guards; they are dropped at import.", n.NodeID)
+		// Not a warning: an author who writes risk_guards believes the position
+		// has a stop. It is dropped at import, so the strategy trades naked.
+		// Reject it and say what to write instead.
+		e("Action %s sets risk_guards, which Miramarket drops at import, so the position would trade without a stop. Author a CONDITION node (trigger CROSS_ABOVE/CROSS_BELOW) on the same market and an action that moves the position to the wallet instead.", n.NodeID)
 	}
 }
 
