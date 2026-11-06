@@ -186,6 +186,10 @@ func (s *Scanner) Scan(ctx context.Context, kinds []string) (Summary, error) {
 		wg.Add(1)
 		go func() { defer wg.Done(); os, err := s.funding(ctx, now); set(KindFunding, os, err) }()
 	}
+	if want(KindBasis) {
+		wg.Add(1)
+		go func() { defer wg.Done(); os, err := s.basis(ctx, now); set(KindBasis, os, err) }()
+	}
 	if want(KindCarry) {
 		wg.Add(1)
 		go func() { defer wg.Done(); os, err := s.carry(ctx, now); set(KindCarry, os, err) }()
@@ -355,6 +359,14 @@ func (s *Scanner) funding(ctx context.Context, now time.Time) ([]Opportunity, er
 	}
 	wg.Wait()
 	return Funding(cands, hist, now), nil
+}
+
+func (s *Scanner) basis(ctx context.Context, now time.Time) ([]Opportunity, error) {
+	rows, err := s.Markets.StockBasis(ctx, markets.BasisOptions{}, now)
+	if err != nil {
+		return nil, err
+	}
+	return Basis(rows, now), nil
 }
 
 func (s *Scanner) newsLag(ctx context.Context, events []polymarket.Event, now time.Time) []Opportunity {

@@ -9,6 +9,8 @@
 //   - longshot: cheap YES near the deadline where NO pays a high yield if the
 //     status quo holds (the favourite–longshot bias); verify with a thesis.
 //   - funding: Hyperliquid funding far from its 30-day norm (crowding).
+//   - basis: long the Base stock token, short the same ticker's HIP-3 perp,
+//     collecting positive funding while the price move cancels (basis.go).
 //   - news_lag: a burst of fresh news on a liquid market whose price is flat.
 //   - flow: an unusual large trade (fresh or concentrated wallet, big share
 //     of the day's volume) on a non-sports market.
@@ -43,6 +45,7 @@ const (
 	KindCrypto   = "crypto_threshold"
 	KindLongshot = "longshot"
 	KindFunding  = "funding"
+	KindBasis    = "basis"
 	KindNewsLag  = "news_lag"
 	KindFlow     = "flow"
 	KindCross    = "cross_venue"
@@ -55,11 +58,12 @@ const (
 	StatusExpired   = "expired"  // the last scan didn't find it again
 )
 
-var Kinds = []string{KindSumToOne, KindLadder, KindLogical, KindCarry, KindCrypto, KindLongshot, KindFunding, KindNewsLag, KindFlow, KindCross}
+var Kinds = []string{KindSumToOne, KindLadder, KindLogical, KindCarry, KindCrypto, KindLongshot, KindFunding, KindBasis, KindNewsLag, KindFlow, KindCross}
 
 var KindLabels = map[string]string{
 	KindSumToOne: "Sum-to-one arbitrage", KindLadder: "Ladder mispricing", KindCrypto: "Crypto price vs perp model",
-	KindLongshot: "Longshot NO yield", KindFunding: "Funding extreme", KindNewsLag: "News without a price move", KindFlow: "Unusual flow",
+	KindLongshot: "Longshot NO yield", KindFunding: "Funding extreme", KindBasis: "Stock vs perp carry",
+	KindNewsLag: "News without a price move", KindFlow: "Unusual flow",
 	KindCross: "Polymarket vs Kalshi", KindLogical: "Linked-market arbitrage", KindCarry: "Settlement carry",
 }
 

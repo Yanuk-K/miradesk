@@ -22,7 +22,7 @@ func (s *Server) oppDefs() []*Def {
 	return []*Def{
 		{ID: "mm_opp_status", Name: "Scanner", Description: "Open opportunities by kind and the last scan.",
 			Category: "Miramarket", SubCategory: "Opportunities", Type: "metric", Endpoint: "widgets/opps/status", GridData: grid(40, 5), Refetch: 60000, handler: s.oppStatus},
-		{ID: "mm_opps", Name: "Opportunities", Description: "The scanner's inbox: arbitrage baskets, ladder mispricings, crypto price markets vs a volatility model, longshot NO yields, funding extremes and news the price hasn't caught up with. Click one to investigate it.",
+		{ID: "mm_opps", Name: "Opportunities", Description: "The scanner's inbox: arbitrage baskets, ladder mispricings, crypto price markets vs a volatility model, longshot NO yields, funding extremes, stock-vs-perp carry (the Base token against the same ticker's HIP-3 perp) and news the price hasn't caught up with. Click one to investigate it.",
 			Category: "Miramarket", SubCategory: "Opportunities", Type: "table", Endpoint: "widgets/opps", GridData: grid(40, 14),
 			Params: []Param{{Name: "kind", Value: "", Label: "Kind", Type: "text", Options: kinds},
 				{Name: "status", Value: "new", Label: "Show", Type: "text", Options: opts("New=new", "All=all", "Forecast=forecast", "Dismissed=dismissed", "Expired=expired")},

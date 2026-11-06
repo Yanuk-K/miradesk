@@ -33,7 +33,7 @@ It is pure Go, with no Python, no cgo and no frontend build step. The HTTP layer
 |---|---|
 | **Live desk** | Dashboards of linked widgets on a 40-column grid. Hyperliquid and Polymarket data streams in over WebSockets. A ⌘K command palette takes you to any symbol, and every widget shows how fresh its data is. |
 | **AI agent** | Streams answers, tables, charts and sources. It can draw charts from the data it gathered, query that data with SQL, read the widgets on your screen and pin results to the board. |
-| **Opportunity scanner** | Ten scanners covering sum-to-one, ladder and linked-market arbitrage, settlement carry, Polymarket vs Kalshi, crypto markets vs a volatility model, longshots, funding extremes, news lag and whale flow. Arbitrage hits are re-priced from live order books. |
+| **Opportunity scanner** | Eleven scanners covering sum-to-one, ladder and linked-market arbitrage, settlement carry, Polymarket vs Kalshi, crypto markets vs a volatility model, longshots, funding extremes, stock-vs-perp carry, news lag and whale flow. Arbitrage hits are re-priced from live order books. |
 | **Theses** | Blind forecasts from several models, which never see the market price, blended with the market in code. Edge after fees, quarter-Kelly sizing, a red team, and invalidations that compile into strategy exits. Brier-scored once the market resolves. |
 | **Strategies** | A compact spec compiles to a validated Miramarket graph. The backtester follows Miramarket's execution semantics. A pre-flight X-ray walks today's order books before you post. |
 | **Run analysis** | Your track record on Miramarket, per-leg PnL rebuilt from real fills, replay vs live diffs, and slippage and fees measured from your own fills, which backtests then charge by default. |
@@ -241,6 +241,7 @@ The scanner runs in the background, every 15 minutes by default, and fills the *
 | `crypto_threshold` | Lead | Polymarket crypto price markets vs a lognormal model built from the Hyperliquid mark price and 30-day realized volatility. An edge that disappears when volatility moves ±25% is flagged as fragile. |
 | `longshot` | Lead | YES at 12% or less, within 60 days and not rising. It shows what NO returns after fees if nothing changes. |
 | `funding` | Lead | Perps with over $10M of open interest and funding at least 2.5σ from its 30-day mean and above 20% APR. |
+| `basis` | Lead | A Base stock token and the same ticker's HIP-3 perp, long token / short perp, when positive funding clears a 29 bps round trip inside 30 days. A token-vs-perp gap over 100 bps is flagged as an entry wait. |
 | `news_lag` | Lead | A burst of news on a liquid market whose price hasn't moved. |
 | `flow` | Lead | Unusual whale trades from the Flow scanner. |
 

@@ -17,6 +17,7 @@ func oppTools() []*Tool {
 			"- crypto_threshold: Polymarket crypto price markets vs a lognormal model on the perp price and realized vol; fragile ones are flagged.\n" +
 			"- longshot: NO yield on cheap YES near its deadline; needs a thesis.\n" +
 			"- funding: Hyperliquid funding far from its 30-day norm.\n" +
+			"- basis: long a stock token on Base and short the same ticker's HIP-3 perp, collecting positive funding while the price move cancels; net of both legs' round-trip costs, with a wide token-vs-perp gap flagged as an entry-timing problem.\n" +
 			"- news_lag: a news burst on a liquid market whose price is flat.\n" +
 			"- flow: an unusual large trade (fresh or concentrated wallet, big share of daily volume) in the last 3 hours.\n" +
 			"- logical: markets in different events whose relation (implies, exclusive, same, opposite; LLM-labelled once and cached) the books violate; a two-leg basket that pays at least $1. Check both rulebooks.\n" +
@@ -25,7 +26,7 @@ func oppTools() []*Tool {
 			"action=list (filter by kind, min_score), get (one hit with legs, details and spec), scan (run now; kinds optional), dismiss (id, reason). Arbitrage hits are opportunities only after fees, depth and per-leg minimums; everything else is a lead for thesis_forecast (pass opportunity_id to link them).",
 		Schema: schema([]string{"action"}, map[string]string{
 			"action":    "string(list,get,scan,dismiss)|",
-			"kind":      "string|Comma-separated kinds (list, scan): sum_to_one, ladder, logical, settlement_carry, crypto_threshold, longshot, funding, news_lag, flow, cross_venue",
+			"kind":      "string|Comma-separated kinds (list, scan): sum_to_one, ladder, logical, settlement_carry, crypto_threshold, longshot, funding, basis, news_lag, flow, cross_venue",
 			"status":    "string|list: new (default), all, dismissed, forecast, expired",
 			"min_score": "number|list: minimum score 0-100",
 			"limit":     "integer|list: max rows (default 25)",
