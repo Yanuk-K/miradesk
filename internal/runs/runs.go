@@ -104,6 +104,8 @@ type Leg struct {
 	lastAt      int64
 	soldShares  float64
 	soldValue   float64 // Σ fill price × shares sold
+	entryValue  float64 // Σ fill price × shares bought
+	entryShares float64
 	// unknownShares: a buy's share count is missing, so prices per share
 	// can't be derived.
 	unknownShares bool
@@ -132,6 +134,9 @@ type Analysis struct {
 	CashFlowPnLUSD   float64  `json:"cash_flow_pnl_usd"`
 	OpenValueUSD     float64  `json:"open_value_usd"`
 	PnLUSD           float64  `json:"pnl_usd"` // realized (Miramarket's when given) + open value at last mark
+	// SettledPnLUSD is realized P&L only: open legs' cost stays with the
+	// position instead of being counted as a loss.
+	SettledPnLUSD    float64  `json:"settled_pnl_usd"`
 	ReturnPct        float64  `json:"return_pct"`
 	FeesUSD          float64  `json:"fees_usd"`
 	FeesPctPrincipal float64  `json:"fees_pct_of_principal"`
@@ -317,6 +322,12 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 			tr.USD = round(f(t.CostBasisUSD), 6)
 			l.BoughtUSD += f(t.CostBasisUSD)
 			l.Shares += t.ShareSize
+			// Cost basis is margin on a leveraged perp; the fill price is the
+			// real entry, so use it for marking and price-move figures.
+			if t.ShareSize > 0 && f(t.FillPriceUSD) > 0 {
+				l.entryValue += f(t.FillPriceUSD) * t.ShareSize
+				l.entryShares += t.ShareSize
+			}
 			if t.ShareSize == 0 && f(t.CostBasisUSD) > 0 {
 				l.unknownShares = true
 			}
@@ -341,14 +352,23 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 			l.Exit = s.Method
 		}
 	}
-	// Open positions: shares still held at the last mark.
+	// Open positions: shares still held at the last mark. A run can also end
+	// with positions held and no mark at all (redeem_and_hold), so the node's
+	// shares — not its last mark — decide whether the leg is open; the mark is
+	// only used when it exists.
 	for key, n := range d.NodeResults {
-		if f(n.Shares) > 0 && n.Side == "buy" && n.LastMarkPriceUSD != nil && !strings.HasSuffix(key, "__autosell") {
-			l := leg(n.TokenID)
+		if f(n.Shares) <= 0 || (n.Side != "buy" && n.Side != "sell") || strings.HasSuffix(key, "__autosell") {
+			continue
+		}
+		l := leg(n.TokenID)
+		if heldShares(l) <= 0 {
+			continue
+		}
+		if l.Exit == "none" {
+			l.Exit = "open"
+		}
+		if (l.Exit == "open" || l.Exit == "sold") && n.LastMarkPriceUSD != nil {
 			l.OpenValue += f(n.Shares) * f(n.LastMarkPriceUSD)
-			if l.Exit == "none" {
-				l.Exit = "open"
-			}
 		}
 	}
 
@@ -358,7 +378,9 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 		if l.BoughtUSD == 0 && l.SoldUSD == 0 && l.SettledUSD == 0 && l.OpenValue == 0 {
 			continue // only failed/pending activity
 		}
-		if l.Shares > 0 && l.BoughtUSD > 0 && !l.unknownShares {
+		if l.entryShares > 0 {
+			l.EntryPrice = l.entryValue / l.entryShares
+		} else if l.Shares > 0 && l.BoughtUSD > 0 && !l.unknownShares {
 			l.EntryPrice = l.BoughtUSD / l.Shares
 		}
 		if l.soldShares > 0 {
@@ -398,6 +420,28 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 	a.PnLUSD = a.CashFlowPnLUSD + a.OpenValueUSD
 	if d.RealizedPnlUSD != nil {
 		a.PnLUSD = *d.RealizedPnlUSD + a.OpenValueUSD
+	}
+	// Settled P&L excludes the open legs' unrealized part. Their cost stays
+	// with the position, so cash spent on a still-open leg never reads as a
+	// realized loss.
+	var openCost float64
+	for i := range a.Legs {
+		l := &a.Legs[i]
+		held := openShares(l)
+		if held <= 0 {
+			continue
+		}
+		// Cost basis, not notional: a perp's BoughtUSD is the margin tied up.
+		if l.Shares > 0 {
+			openCost += l.BoughtUSD * (held / l.Shares)
+		} else {
+			openCost += l.BoughtUSD
+		}
+	}
+	if d.RealizedPnlUSD != nil {
+		a.SettledPnLUSD = round(*d.RealizedPnlUSD, 6)
+	} else {
+		a.SettledPnLUSD = round(a.PnLUSD-(a.OpenValueUSD-openCost), 6)
 	}
 	a.PnLUSD = round(a.PnLUSD, 6)
 	if a.PrincipalUSD > 0 {

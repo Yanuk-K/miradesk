@@ -24,9 +24,10 @@ import (
 // strategy once in the background (the CLI takes ~1.5 s per call and is
 // serialized), later ones only fetch new or still-running runs.
 type Book struct {
-	CLI   *miramarket.CLI
-	Store *store.Store
-	PM    *polymarket.Client
+	CLI    *miramarket.CLI
+	Store  *store.Store
+	PM     *polymarket.Client
+	Quotes Quotes // prices open legs for the marked P&L; nil = every open leg unpriced
 
 	mu      sync.Mutex
 	list    []miramarket.StrategyItem
@@ -69,6 +70,11 @@ type Row struct {
 	DurationMin     float64 `json:"duration_min"`
 	PrincipalUSD    float64 `json:"principal_usd"`
 	PnLUSD          float64 `json:"pnl_usd"`
+	SettledUSD      float64 `json:"settled_pnl_usd"` // realized only, no open legs
+	OpenPnLUSD      float64 `json:"open_pnl_usd"`    // marked at the current mid, priced legs only
+	PricedLegs      int     `json:"priced_legs"`
+	UnpricedLegs    int     `json:"unpriced_legs"`
+	Marks           string  `json:"marks,omitempty"` // marked | partial | unpriced
 	ReturnPct       float64 `json:"return_pct"`
 	FeesUSD         float64 `json:"fees_usd"`
 	Venues          string  `json:"venues"`
@@ -141,6 +147,9 @@ func (b *Book) Rows(ctx context.Context, refresh bool) ([]Row, Progress, error) 
 		row := Row{StrategyID: it.ID, Name: it.Name, Mode: it.LiveMode, RunStatus: it.RunStatus, Source: it.Source, Runs: it.RunCount}
 		if a := b.cachedAnalysis(ctx, it); a != nil {
 			row = rowOf(a, it)
+			marked, priced, unpriced := MarkLegs(ctx, a, b.Quotes)
+			row.OpenPnLUSD, row.PricedLegs, row.UnpricedLegs = marked, priced, unpriced
+			row.Marks = MarkState(priced, unpriced)
 		} else {
 			missing++
 		}
@@ -177,8 +186,8 @@ func rowOf(a *Analysis, it miramarket.StrategyItem) Row {
 	}
 	r := Row{StrategyID: a.StrategyID, Name: a.Name, Mode: a.Mode, RunStatus: a.RunStatus, Source: a.Source, Runs: a.RunCount,
 		StartedAt: a.StartedAt, EndedAt: a.EndedAt, DurationMin: a.DurationMin, PrincipalUSD: a.PrincipalUSD, PnLUSD: round(a.PnLUSD, 4),
-		ReturnPct: a.ReturnPct, FeesUSD: round(a.FeesUSD, 4), Venues: strings.Join(a.Venues, ", "), Markets: short(strings.Join(mk, " | "), 160),
-		Trades: len(a.Trades), Loaded: true}
+		SettledUSD: round(a.SettledPnLUSD, 4), ReturnPct: a.ReturnPct, FeesUSD: round(a.FeesUSD, 4), Venues: strings.Join(a.Venues, ", "),
+		Markets: short(strings.Join(mk, " | "), 160), Trades: len(a.Trades), Loaded: true}
 	if r.Name == "" {
 		r.Name = it.Name
 	}
@@ -423,7 +432,8 @@ type Bucket struct {
 type Record struct {
 	Runs         int      `json:"runs"`
 	Loaded       int      `json:"loaded"`
-	PnLUSD       float64  `json:"pnl_usd"`
+	PnLUSD       float64  `json:"pnl_usd"`         // total: realized plus open value at the last mark
+	SettledUSD   float64  `json:"settled_pnl_usd"` // realized only, no open legs
 	PrincipalUSD float64  `json:"principal_usd"`
 	FeesUSD      float64  `json:"fees_usd"`
 	WinRatePct   float64  `json:"win_rate_pct"`
@@ -479,6 +489,7 @@ func Summarize(rows []Row) Record {
 		}
 		rec.Loaded++
 		rec.PnLUSD += r.PnLUSD
+		rec.SettledUSD += r.SettledUSD
 		rec.PrincipalUSD += r.PrincipalUSD
 		rec.FeesUSD += r.FeesUSD
 		switch {
@@ -531,6 +542,7 @@ func Summarize(rows []Row) Record {
 		rec.Note = fmt.Sprintf("Only %d runs with PnL: win rate and profit factor are not meaningful yet.", wins+losses)
 	}
 	rec.PnLUSD, rec.PrincipalUSD, rec.FeesUSD = round(rec.PnLUSD, 4), round(rec.PrincipalUSD, 2), round(rec.FeesUSD, 4)
+	rec.SettledUSD = round(rec.SettledUSD, 4)
 	list := func(dim string) []Bucket {
 		var out []Bucket
 		for _, bk := range buckets[dim] {

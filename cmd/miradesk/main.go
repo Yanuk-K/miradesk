@@ -93,7 +93,7 @@ func build(cfg config.Config) (*app, error) {
 	mm := miramarket.New(miramarket.Config{Command: cfg.MiramarketCLI, ConfigDir: cfg.MiramarketConfigDir,
 		WorkDir: filepath.Join(cfg.DataDir, "miramarket"), WebURL: cfg.MiramarketAppURL})
 	fc, sc := fred.New(h, cfg.FREDAPIKey), sec.New(h, cfg.SECUserAgent)
-	book := &runs.Book{CLI: mm, Store: st, PM: mk.PM}
+	book := &runs.Book{CLI: mm, Store: st, PM: mk.PM, Quotes: runs.HubQuotes{PM: mk.PM, HL: mk.HL}}
 	acct := &account.Book{CLI: mm, PM: mk.PM, HL: mk.HL, Store: st}
 	theses := &thesis.Repo{Store: st}
 	monitor := &thesis.Monitor{Repo: theses, Markets: mk, RunState: func(ctx context.Context, miramarketID string) (string, *float64, error) {

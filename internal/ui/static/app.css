@@ -240,6 +240,7 @@ table.dt { width: 100%; border-collapse: separate; border-spacing: 0; font: 11.5
 .dt .click:hover { color: #9fd0ff; }
 .dt a { color: var(--blue); text-decoration: none; }
 .dt-more { padding: 8px; font: 10px var(--font-mono); color: var(--text-faint); text-align: center; }
+.dt-foot { padding: 6px 10px 8px; font: 10px var(--font-mono); color: var(--text-faint); line-height: 1.45; }
 
 /* Narrow plates: shed low-value columns before the table scrolls sideways. */
 @container (max-width: 520px) {

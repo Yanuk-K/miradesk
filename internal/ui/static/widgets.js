@@ -108,19 +108,26 @@ export function render(body, def, data, ctx = {}) {
   body.className = "w-body";
   body.innerHTML = "";
   const type = def.type || "table";
-  // {rows, _live}: rows plus the stream topics that keep them current.
-  let live = null;
-  if (data && typeof data === "object" && !Array.isArray(data) && data._live) {
-    live = data._live;
+  // {rows, _live, _footer}: rows plus stream topics and an optional table note.
+  let live = null, footer = null;
+  if (data && typeof data === "object" && !Array.isArray(data) && (data._live || Array.isArray(data.rows))) {
+    live = data._live || null;
+    footer = data._footer || null;
     data = data.rows;
   }
   if (data == null || (Array.isArray(data) && !data.length)) {
     body.innerHTML = `<div class="msg">No data for these parameters.</div>`;
+    if (footer) {
+      const f = document.createElement("div");
+      f.className = "dt-foot";
+      f.textContent = footer;
+      body.append(f);
+    }
     return;
   }
   switch (type) {
     case "table": case "table_ssrm":
-      renderTable(body, toRows(data), def.data?.table?.columnsDefs, ctx);
+      renderTable(body, toRows(data), def.data?.table?.columnsDefs, ctx, { footer });
       if (live) attachLive(body, def, live, toRows(data), ctx);
       break;
     case "lwc": renderLWC(body, data, ctx); break;
@@ -242,6 +249,12 @@ export function renderTable(body, rows, columnsDefs, ctx = {}, opts = {}) {
     more.className = "dt-more";
     more.textContent = `showing ${max} of ${rows.length} rows`;
     body.append(more);
+  }
+  if (opts.footer) {
+    const foot = document.createElement("div");
+    foot.className = "dt-foot";
+    foot.textContent = opts.footer;
+    body.append(foot);
   }
 }
 

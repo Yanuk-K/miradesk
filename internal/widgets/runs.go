@@ -16,15 +16,17 @@ func (s *Server) runDefs() []*Def {
 	mode := Param{Name: "mode", Value: "all", Label: "Mode", Type: "text", Options: opts("All=all", "Live=live", "Demo=demo")}
 	pick := Param{Name: "mm_strategy", Value: "", Label: "Strategy", Type: "endpoint", OptionsEndpt: "widgets/options/runs"}
 	return []*Def{
-		{ID: "mm_run_record", Name: "Track Record", Description: "Realized PnL, win rate, profit factor, fees and failure rate across your Miramarket runs.",
+		{ID: "mm_run_record", Name: "Track Record", Description: "Settled PnL, win rate, profit factor, fees and failure rate across your Miramarket runs, beside open PnL marked at the current mid (an estimate, not a sale price).",
 			Category: "Miramarket", SubCategory: "Runs", Type: "metric", Endpoint: "widgets/runs/record", GridData: grid(40, 5), Source: []string{"miramarket-cli"},
 			Params: []Param{mode}, Refetch: 60000, handler: s.runRecord},
-		{ID: "mm_runs", Name: "Strategy Runs", Description: "Every strategy that ran on your Miramarket account (latest run): mode, status, PnL, fees, venues, failure cause. Click a row to analyse it.",
+		{ID: "mm_runs", Name: "Strategy Runs", Description: "Every strategy that ran on your Miramarket account (latest run): mode, status, settled PnL, open PnL marked at the current mid, fees, venues, failure cause. A marked figure is an estimate, not a sale price. Click a row to analyse it.",
 			Category: "Miramarket", SubCategory: "Runs", Type: "table", Endpoint: "widgets/runs", GridData: grid(40, 12), Source: []string{"miramarket-cli"},
 			Params: []Param{mode, groupParam("mm_strategy", "")},
 			Data: cols(col("name", "Strategy", "text", append([]any{"pinned", "left", "width", 260}, sendToAgent("Analyse my Miramarket run **{name}** (strategy {strategy_id}): what happened, why it made or lost money, and what I should change.")...)...),
 				col("mode", "Mode", "text"), col("status", "Status", "text"), col("ended", "Ended", "dateString"),
-				col("pnl_usd", "PnL $", "number", "renderFn", "greenRed"), col("return_pct", "Return %", "number", "renderFn", "greenRed"),
+				col("pnl_usd", "Settled PnL $", "number", "renderFn", "greenRed"),
+				col("open_pnl_usd", "Open PnL $ (marked)", "number", "renderFn", "greenRed"),
+				col("marks", "Marks", "text"), col("return_pct", "Settled return %", "number", "renderFn", "greenRed"),
 				col("principal_usd", "Principal $", "number"), col("fees_usd", "Fees $", "number"), col("venues", "Venues", "text"),
 				col("markets", "Markets", "text", "width", 280), col("failure", "Failure", "text"),
 				col("strategy_id", "ID", "text", groupBy("mm_strategy", "strategy_id")...)),
@@ -68,23 +70,34 @@ func (s *Server) runRecord(ctx context.Context, q query) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	return recordMetrics(rows, q.s("mode", "all"), prog), nil
+}
+
+// recordMetrics builds the Track Record KPI block. Settled PnL and marked
+// open PnL sit side by side and are labelled as such: one is money already
+// banked, the other a current-mid estimate.
+func recordMetrics(rows []runs.Row, mode string, prog runs.Progress) []map[string]any {
 	// Demo runs use paper principals (often $1000s) and live runs real ones,
 	// so their dollars are never added together.
-	modes := []string{q.s("mode", "all")}
+	modes := []string{mode}
 	if modes[0] != "live" && modes[0] != "demo" {
 		modes = []string{"live", "demo"}
 	}
 	var out []map[string]any
 	var fails []runs.Bucket
 	for _, m := range modes {
-		rec := runs.Summarize(runs.Filter(rows, m))
+		sub := runs.Filter(rows, m)
+		rec := runs.Summarize(sub)
+		mark := runs.SumMarks(sub)
 		label := strings.ToUpper(m[:1]) + m[1:]
 		ret := ""
 		if rec.PrincipalUSD > 0 {
-			ret = fmt.Sprintf("%+.1f%%", rec.PnLUSD/rec.PrincipalUSD*100)
+			ret = fmt.Sprintf("%+.1f%%", rec.SettledUSD/rec.PrincipalUSD*100)
 		}
 		out = append(out,
-			map[string]any{"label": label + " PnL", "value": money(rec.PnLUSD), "delta": ret},
+			map[string]any{"label": label + " PnL (settled)", "value": money(rec.SettledUSD), "delta": ret},
+			map[string]any{"label": label + " open P&L (marked)", "value": markedLabel(mark)},
+			map[string]any{"label": label + " priced legs", "value": legsLabel(mark)},
 			map[string]any{"label": label + " runs · win rate", "value": fmt.Sprintf("%d · %.0f%%", rec.Runs, rec.WinRatePct)},
 			map[string]any{"label": label + " profit factor", "value": dash(rec.ProfitFactor)})
 		if m == "live" {
@@ -102,7 +115,24 @@ func (s *Server) runRecord(ctx context.Context, q query) (any, error) {
 	if prog.Syncing {
 		out = append(out, map[string]any{"label": "Syncing run history", "value": fmt.Sprintf("%d/%d", prog.Done, prog.Total)})
 	}
-	return out, nil
+	return out
+}
+
+// markedLabel never renders an absent mark as $0.00: nothing open says so,
+// and a run whose open legs could not be priced says "unpriced".
+func markedLabel(m runs.RunMark) string {
+	switch {
+	case m.PricedLegs+m.UnpricedLegs == 0:
+		return "no open positions"
+	case m.PricedLegs == 0:
+		return "unpriced"
+	}
+	return signedMoney(m.MarkedUSD)
+}
+
+// legsLabel is priced/unpriced.
+func legsLabel(m runs.RunMark) string {
+	return fmt.Sprintf("%d/%d", m.PricedLegs, m.UnpricedLegs)
 }
 
 func dash(v *float64) string {
@@ -118,16 +148,48 @@ func (s *Server) runsTable(ctx context.Context, q query) (any, error) {
 		return nil, err
 	}
 	out := make([]map[string]any, 0, len(rows))
+	priced, unpriced, loading := 0, 0, 0
 	for _, r := range rows {
 		m := map[string]any{"name": r.Name, "strategy_id": r.StrategyID, "mode": r.Mode, "status": r.RunStatus, "ended": r.EndedAt, "venues": r.Venues, "markets": r.Markets}
 		if r.Loaded {
-			m["pnl_usd"], m["return_pct"], m["principal_usd"], m["fees_usd"], m["failure"] = r.PnLUSD, r.ReturnPct, r.PrincipalUSD, r.FeesUSD, r.FailureCategory
+			ret := r.ReturnPct
+			if r.PrincipalUSD > 0 {
+				ret = r.SettledUSD / r.PrincipalUSD * 100
+			}
+			m["pnl_usd"], m["return_pct"], m["principal_usd"], m["fees_usd"], m["failure"] = r.SettledUSD, ret, r.PrincipalUSD, r.FeesUSD, r.FailureCategory
+			priced, unpriced = priced+r.PricedLegs, unpriced+r.UnpricedLegs
+			if r.PricedLegs > 0 {
+				m["open_pnl_usd"] = r.OpenPnLUSD
+			}
+			if r.Marks != "" {
+				m["marks"] = r.Marks
+			}
+			m["priced_legs"], m["unpriced_legs"] = r.PricedLegs, r.UnpricedLegs
 		} else {
+			loading++
 			m["markets"] = fmt.Sprintf("loading… (%d/%d synced)", prog.Done, prog.Total)
 		}
 		out = append(out, m)
 	}
-	return out, nil
+	return map[string]any{"rows": out, "_footer": marksFooter(priced, unpriced, loading)}, nil
+}
+
+// marksFooter carries the disclaimer and the count of legs the mark could
+// not price, so a partial figure is never read as a complete one.
+func marksFooter(priced, unpriced, loading int) string {
+	var b strings.Builder
+	b.WriteString("Open P&L is marked at the current mid — an estimate, not a sale price")
+	switch {
+	case priced+unpriced == 0 && loading > 0:
+		fmt.Fprintf(&b, "; %d run(s) still loading, so open legs are not priced yet.", loading)
+	case priced+unpriced == 0:
+		b.WriteString("; no open positions.")
+	case unpriced > 0:
+		fmt.Fprintf(&b, "; %d of %d open leg(s) could not be priced.", unpriced, priced+unpriced)
+	default:
+		fmt.Fprintf(&b, "; all %d open leg(s) were priced.", priced)
+	}
+	return b.String()
 }
 
 func (s *Server) runPnL(ctx context.Context, q query) (any, error) {
