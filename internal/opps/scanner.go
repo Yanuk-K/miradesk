@@ -150,6 +150,17 @@ func (s *Scanner) Scan(ctx context.Context, kinds []string) (Summary, error) {
 		}
 		sum.Events = len(events)
 	}
+	// The news sweep seeds itself with the catalyst scanner's markets, so a
+	// scan that wants both must not fetch the calendar twice: compute the
+	// leads once and share them. sync.Once also gives the news goroutine a
+	// happens-before edge on the shared slice.
+	var catOnce sync.Once
+	var catLeads []Opportunity
+	var catErr error
+	catalystLeads := func() ([]Opportunity, error) {
+		catOnce.Do(func() { catLeads, catErr = s.catalyst(ctx, events, now) })
+		return catLeads, catErr
+	}
 	var wg sync.WaitGroup
 	if len(events) > 0 {
 		if want(KindSumToOne) {
@@ -180,13 +191,22 @@ func (s *Scanner) Scan(ctx context.Context, kinds []string) (Summary, error) {
 		}
 		if want(KindNewsLag) && s.News != nil {
 			wg.Add(1)
-			go func() { defer wg.Done(); set(KindNewsLag, s.newsLag(ctx, events, now), nil) }()
+			go func() {
+				defer wg.Done()
+				cat, err := catalystLeads()
+				if err != nil {
+					// The boost is a ranking hint, not coverage: a calendar
+					// outage must not hide the categorical sweep that ran.
+					slog.Warn("news_lag catalyst boost", "err", err)
+				}
+				set(KindNewsLag, s.newsLag(ctx, events, now, catalystMarketIDs(cat)), nil)
+			}()
 		}
 		if wantCatalyst {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				os, err := s.catalyst(ctx, events, now)
+				os, err := catalystLeads()
 				if err != nil {
 					mu.Lock()
 					if src, ok := err.(sourceErrors); ok {
@@ -449,12 +469,35 @@ func (s *Scanner) catalyst(ctx context.Context, events []polymarket.Event, now t
 	return out, nil
 }
 
-func (s *Scanner) newsLag(ctx context.Context, events []polymarket.Event, now time.Time) []Opportunity {
-	ms := NewsCandidates(events, now, 12)
+// catalystMarketIDs lists the markets of the catalyst leads, best first, so
+// the news sweep can put them at the front of its queue.
+func catalystMarketIDs(os []Opportunity) []string {
+	var ids []string
+	seen := map[string]bool{}
+	for _, o := range os {
+		if o.MarketID == "" || seen[o.MarketID] {
+			continue
+		}
+		seen[o.MarketID] = true
+		ids = append(ids, o.MarketID)
+	}
+	return ids
+}
+
+func (s *Scanner) newsLag(ctx context.Context, events []polymarket.Event, now time.Time, catalystIDs []string) []Opportunity {
+	ms, eligible := newsSweep(events, now, catalystIDs, newsCandidatesMax)
+	// A quiet news_lag count must be tellable from a sweep that never ran or
+	// ran short: report the candidates, the eligible board behind them, and
+	// the budget on every scan, and call out a budget cut.
+	slog.Info("news_lag sweep", "candidates", len(ms), "eligible", eligible,
+		"per_category", newsPerCategory, "budget", newsCandidatesMax)
+	if len(ms) >= newsCandidatesMax && eligible > len(ms) {
+		slog.Warn("news_lag sweep truncated by budget", "candidates", len(ms), "eligible", eligible, "budget", newsCandidatesMax)
+	}
 	news := map[string][]research.Item{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 3)
+	sem := make(chan struct{}, newsConcurrency)
 	for _, m := range ms {
 		wg.Add(1)
 		go func() {

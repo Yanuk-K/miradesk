@@ -442,27 +442,276 @@ func annStr(ann float64) string {
 
 // ---- news lag ----
 
-// NewsCandidates picks liquid, non-sports binary markets worth a news check.
-func NewsCandidates(events []polymarket.Event, now time.Time, n int) []polymarket.Market {
-	var ms []polymarket.Market
-	for i := range events {
-		e := &events[i]
-		if isSports(e) {
-			continue
-		}
-		for j := range e.Markets {
-			m := e.Markets[j]
-			mid := (m.BestBid + m.BestAsk) / 2
-			if tradable(&m) && mid > 0.05 && mid < 0.95 && daysLeft(m.EndDate, now) >= 1 && m.Liquidity >= 20000 {
-				ms = append(ms, m)
+const (
+	// newsPerCategory is the sweep's budget in each subject: the top markets
+	// by 24h volume within a category. Four covers a subject's leading
+	// questions without letting any one subject fill the sweep.
+	newsPerCategory = 4
+	// newsCandidatesMax is the most markets one sweep may search. The news
+	// backend is external and rate-limited, so the sweep stops here even if
+	// the board offers more: it is a sample of the whole board's subjects,
+	// not a ranking of the whole board.
+	newsCandidatesMax = 32
+	// newsCatalystBoost is how many markets with a live catalyst lead are
+	// searched before the categorical picks. A scheduled event is where
+	// fresh news most plausibly reprices a flat price, but the cap keeps
+	// the news sweep from becoming the catalyst scanner.
+	newsCatalystBoost = 8
+	// newsConcurrency is the number of news searches in flight per scan;
+	// the backend is rate-limited.
+	newsConcurrency = 3
+)
+
+// newsCategory is one subject bucket of the sweep. The tag slugs mirror the
+// keys of polymarket.Categories; the words are a title fallback for a
+// listing that carries no tag the desk knows. rank orders classification by
+// specificity: a market tagged both politics and geopolitics is swept once,
+// under geopolitics, so the broad subject cannot empty the narrow one.
+type newsCategory struct {
+	name     string
+	rank     int
+	tags     []string
+	prefixes []string
+	suffixes []string
+	words    []string
+}
+
+// newsCategories are the subjects the sweep spends its budget on, in the
+// order they are filled and therefore the order budget truncation hits. They
+// are the Polymarket category slugs (polymarket.Categories: politics, sports,
+// crypto, finance, tech, pop-culture, geopolitics, economy, weather, ...)
+// folded into the six subjects the desk has news for. Tags are read off the
+// live Gamma board — every event in a 200-event read carried them — so a
+// tagged market is classified by its tags and a title is only consulted when
+// no known tag matches. Weather, science and pure tech events are not news
+// subjects the desk trades on a lag, so they are deliberately absent: their
+// budget is not spent and no other category inherits it.
+var newsCategories = []newsCategory{
+	{
+		name: "politics", rank: 3,
+		tags: []string{"politics", "election", "elections", "global-elections", "world-elections", "main-election",
+			"us-presidential-election", "senate-elections", "house-elections", "midterms", "trump", "cabinet-shakeup", "resign"},
+		suffixes: []string{"-election", "-elections", "-midterm", "-midterms", "-primary", "-primaries", "-caucus"},
+		words: []string{"election", "elections", "electoral", "president", "presidential", "senate", "congress",
+			"parliament", "prime minister", "minister", "chancellor", "governor", "mayor", "referendum", "vote",
+			"votes", "impeach", "cabinet", "trump", "biden", "vance", "democrat", "democrats", "republican",
+			"republicans", "midterm", "midterms", "caucus", "primary"},
+	},
+	{
+		name: "geopolitics", rank: 2,
+		tags:  []string{"geopolitics", "iran", "israel", "israel-x-iran", "trump-iran", "middle-east", "diplomacy-ceasefire", "peace-deal", "venezuela", "russia", "ukraine", "china", "taiwan", "north-korea", "gaza", "lebanon", "syria", "nato", "war", "sanctions", "military"},
+		words: []string{"war", "ceasefire", "invasion", "airstrike", "sanctions", "nato", "nuclear", "diplomatic", "diplomacy", "treaty", "peace deal", "hostage", "blockade", "annex", "regime", "coup", "missile", "iran", "israel", "ukraine", "russia", "china", "taiwan", "venezuela", "north korea", "gaza", "lebanon", "syria"},
+	},
+	{
+		name: "economy", rank: 4,
+		tags:  []string{"economy", "finance", "business", "stocks", "equities", "ipos", "ipo", "commodities", "oil", "gas", "gold", "macro", "earnings", "inflation", "fed", "rates", "tariff", "tariffs", "trade", "recession", "gdp", "jobs", "unemployment", "treasury", "bonds"},
+		words: []string{"inflation", "cpi", "gdp", "recession", "fed", "interest rate", "rate cut", "rate hike", "unemployment", "jobs report", "earnings", "ipo", "stock", "stocks", "s&p", "nasdaq", "dow", "oil", "gold", "tariff", "tariffs", "trade deal", "debt", "deficit", "treasury", "yield"},
+	},
+	{
+		name: "sports", rank: 0,
+		tags:  []string{"sports", "games", "esports"},
+		words: []string{"vs", "championship", "grand prix", "world cup", "super bowl", "playoff", "playoffs"},
+	},
+	{
+		name: "crypto", rank: 1,
+		tags:     []string{"bitcoin", "ethereum", "solana", "xrp", "dogecoin", "altcoins", "defi", "stablecoins", "memecoins", "nft", "nfts"},
+		prefixes: []string{"crypto"},
+		words:    []string{"bitcoin", "btc", "ethereum", "eth", "solana", "crypto", "cryptocurrency", "stablecoin", "memecoin", "dogecoin", "xrp", "defi", "nft", "blockchain"},
+	},
+	{
+		name: "culture", rank: 5,
+		tags:  []string{"pop-culture", "culture", "movies", "movie", "celebrities", "celebrity", "box-office", "music", "tv", "television", "awards", "oscars", "grammys", "entertainment", "film", "films"},
+		words: []string{"movie", "movies", "film", "box office", "actor", "actress", "album", "song", "grammy", "grammys", "oscar", "oscars", "emmy", "emmys", "celebrity", "celebrities", "music", "tv", "television", "netflix", "taylor swift", "series", "awards"},
+	},
+}
+
+// newsBySpecificity is newsCategories ordered for classification: the narrow
+// subject claims a market before the broad one. Budget filling keeps the
+// declaration order above, so a subject's share of the sweep does not depend
+// on this order.
+var newsBySpecificity = func() []newsCategory {
+	cs := append([]newsCategory(nil), newsCategories...)
+	sort.SliceStable(cs, func(i, j int) bool { return cs[i].rank < cs[j].rank })
+	return cs
+}()
+
+// newsEligible is a market the news sweep can act on: an open binary market
+// with a two-sided book, not already decided or a coin flip, with a day left
+// to reprice and enough liquidity for the news to matter.
+func newsEligible(m *polymarket.Market, now time.Time) bool {
+	mid := (m.BestBid + m.BestAsk) / 2
+	return tradable(m) && mid > 0.05 && mid < 0.95 && daysLeft(m.EndDate, now) >= 1 && m.Liquidity >= 20000
+}
+
+// newsTags collects an event's tag slugs, falling back to its markets' tags
+// when the listing omitted them.
+func newsTags(e *polymarket.Event) map[string]bool {
+	tags := map[string]bool{}
+	for _, t := range e.Tags {
+		tags[strings.ToLower(t)] = true
+	}
+	if len(tags) == 0 {
+		for i := range e.Markets {
+			for _, t := range e.Markets[i].Tags {
+				tags[strings.ToLower(t)] = true
 			}
 		}
 	}
-	sort.Slice(ms, func(i, j int) bool { return ms[i].Volume24h > ms[j].Volume24h })
-	if len(ms) > n {
-		ms = ms[:n]
+	return tags
+}
+
+func tagsAny(tags map[string]bool, want ...string) bool {
+	for _, w := range want {
+		if tags[w] {
+			return true
+		}
 	}
+	return false
+}
+
+func tagsAnyPrefix(tags map[string]bool, prefixes ...string) bool {
+	for t := range tags {
+		for _, p := range prefixes {
+			if strings.HasPrefix(t, p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func tagsAnySuffix(tags map[string]bool, suffixes ...string) bool {
+	for t := range tags {
+		for _, s := range suffixes {
+			if strings.HasSuffix(t, s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// newsCategoryOf names the subject a market's event belongs to, "" when it
+// belongs to none of the swept categories. Tags decide first, in category
+// order, and only a board with no matching tag falls back to the title: a
+// question mentioning "election" inside an economy event is still economy.
+func newsCategoryOf(e *polymarket.Event) string {
+	tags := newsTags(e)
+	sports := isSports(e) || tagsAny(tags, "sports", "games", "esports")
+	for _, c := range newsBySpecificity {
+		if c.name == "sports" && sports {
+			return c.name
+		}
+		if tagsAny(tags, c.tags...) || tagsAnyPrefix(tags, c.prefixes...) || tagsAnySuffix(tags, c.suffixes...) {
+			return c.name
+		}
+	}
+	for _, c := range newsBySpecificity {
+		if hasWord(e.Title, c.words...) {
+			return c.name
+		}
+	}
+	return ""
+}
+
+// NewsCandidates picks the markets the news sweep searches: up to
+// newsPerCategory liquid binary markets by 24h volume in each news category,
+// with the markets in catalystIDs (catalyst leads, best first) ahead of them,
+// capped at newsCatalystBoost, and never more than maxTotal in all (0 means
+// newsCandidatesMax). The order is deterministic — catalysts in the order
+// given, then the categorical picks by 24h volume with the market id breaking
+// ties — so two scans of one board pick the same set in the same order.
+func NewsCandidates(events []polymarket.Event, now time.Time, catalystIDs []string, maxTotal int) []polymarket.Market {
+	ms, _ := newsSweep(events, now, catalystIDs, maxTotal)
 	return ms
+}
+
+// newsSweep is NewsCandidates plus the number of eligible markets on the
+// board, so the scanner can tell a quiet sweep from a short one.
+func newsSweep(events []polymarket.Event, now time.Time, catalystIDs []string, maxTotal int) (picked []polymarket.Market, eligible int) {
+	if maxTotal <= 0 {
+		maxTotal = newsCandidatesMax
+	}
+	byID := map[string]polymarket.Market{}
+	byCat := map[string][]polymarket.Market{}
+	for i := range events {
+		e := &events[i]
+		cat := newsCategoryOf(e)
+		for j := range e.Markets {
+			m := e.Markets[j]
+			if !newsEligible(&m, now) {
+				continue
+			}
+			if _, dup := byID[m.ID]; dup {
+				continue // one market, one search
+			}
+			// Every eligible market is indexed, so a catalyst lead outside
+			// the six categories (a tech or AI event) is still boostable;
+			// only categorised markets can be drawn by the budget.
+			byID[m.ID] = m
+			if cat == "" {
+				continue
+			}
+			byCat[cat] = append(byCat[cat], m)
+			eligible++
+		}
+	}
+
+	seen := map[string]bool{}
+	add := func(m polymarket.Market) {
+		picked = append(picked, m)
+		seen[m.ID] = true
+	}
+
+	// Catalyst markets first, in the catalyst scanner's own score order.
+	boost := 0
+	for _, id := range catalystIDs {
+		if len(picked) >= maxTotal || boost >= newsCatalystBoost {
+			break
+		}
+		m, ok := byID[id]
+		if !ok || seen[id] {
+			continue
+		}
+		add(m)
+		boost++
+	}
+
+	// Then the top of each category by 24h volume. A thin category contributes
+	// what it has; its leftover budget is not spent elsewhere.
+	for _, c := range newsCategories {
+		if len(picked) >= maxTotal {
+			break
+		}
+		ms := byCat[c.name]
+		sort.Slice(ms, func(i, j int) bool {
+			if ms[i].Volume24h != ms[j].Volume24h {
+				return ms[i].Volume24h > ms[j].Volume24h
+			}
+			return ms[i].ID < ms[j].ID
+		})
+		taken := 0
+		for _, m := range ms {
+			if taken >= newsPerCategory || len(picked) >= maxTotal {
+				break
+			}
+			if seen[m.ID] {
+				continue
+			}
+			add(m)
+			taken++
+		}
+	}
+	// The categorical picks read as one ranking by 24h volume (the id breaks
+	// ties); which markets were picked is still the per-category budget above.
+	sort.Slice(picked[boost:], func(i, j int) bool {
+		a, b := picked[boost:][i], picked[boost:][j]
+		if a.Volume24h != b.Volume24h {
+			return a.Volume24h > b.Volume24h
+		}
+		return a.ID < b.ID
+	})
+	return picked, eligible
 }
 
 // NewsQuery turns a market question into a news search.
