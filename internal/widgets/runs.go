@@ -16,25 +16,27 @@ func (s *Server) runDefs() []*Def {
 	mode := Param{Name: "mode", Value: "all", Label: "Mode", Type: "text", Options: opts("All=all", "Live=live", "Demo=demo")}
 	pick := Param{Name: "mm_strategy", Value: "", Label: "Strategy", Type: "endpoint", OptionsEndpt: "widgets/options/runs"}
 	return []*Def{
-		{ID: "mm_run_record", Name: "Track Record", Description: "Settled PnL, win rate, profit factor, fees and failure rate across your Miramarket runs, beside open PnL marked at the current mid (an estimate, not a sale price).",
+		{ID: "mm_run_record", Name: "Track Record", Description: "Settled and marked PnL, win rate and profit factor on the net figure (minus fees modelled from the market's schedule), fees, fee source and failure rate across your Miramarket runs.",
 			Category: "Miramarket", SubCategory: "Runs", Type: "metric", Endpoint: "widgets/runs/record", GridData: grid(40, 5), Source: []string{"miramarket-cli"},
 			Params: []Param{mode}, Refetch: 60000, handler: s.runRecord},
-		{ID: "mm_runs", Name: "Strategy Runs", Description: "Every strategy that ran on your Miramarket account (latest run): mode, status, settled PnL, open PnL marked at the current mid, fees, venues, failure cause. A marked figure is an estimate, not a sale price. Click a row to analyse it.",
-			Category: "Miramarket", SubCategory: "Runs", Type: "table", Endpoint: "widgets/runs", GridData: grid(40, 12), Source: []string{"miramarket-cli"},
+		{ID: "mm_runs", Name: "Strategy Runs", Description: "Every strategy that ran on your Miramarket account (latest run): mode, status, gross and net settled PnL, open PnL marked at the current mid, fees and whether they were recorded or modelled. A marked or modelled figure is an estimate. Click a row to analyse it.",
+			Category: "Miramarket", SubCategory: "Runs", Type: "table", Endpoint: "widgets/runs", GridData: grid(40, 13), Source: []string{"miramarket-cli"},
 			Params: []Param{mode, groupParam("mm_strategy", "")},
 			Data: cols(col("name", "Strategy", "text", append([]any{"pinned", "left", "width", 260}, sendToAgent("Analyse my Miramarket run **{name}** (strategy {strategy_id}): what happened, why it made or lost money, and what I should change.")...)...),
 				col("mode", "Mode", "text"), col("status", "Status", "text"), col("ended", "Ended", "dateString"),
-				col("pnl_usd", "Settled PnL $", "number", "renderFn", "greenRed"),
+				col("pnl_usd", "PnL $ (gross)", "number", "renderFn", "greenRed"),
+				col("pnl_net_usd", "PnL $ (net)", "number", "renderFn", "greenRed"),
 				col("open_pnl_usd", "Open PnL $ (marked)", "number", "renderFn", "greenRed"),
-				col("marks", "Marks", "text"), col("return_pct", "Settled return %", "number", "renderFn", "greenRed"),
-				col("principal_usd", "Principal $", "number"), col("fees_usd", "Fees $", "number"), col("venues", "Venues", "text"),
+				col("marks", "Marks", "text"), col("return_pct", "Return % (net)", "number", "renderFn", "greenRed"),
+				col("principal_usd", "Principal $", "number"), col("fees_usd", "Fees $", "number"),
+				col("fee_source", "Fee source", "text"), col("venues", "Venues", "text"),
 				col("markets", "Markets", "text", "width", 280), col("failure", "Failure", "text"),
 				col("strategy_id", "ID", "text", groupBy("mm_strategy", "strategy_id")...)),
 			Refetch: 60000, handler: s.runsTable},
-		{ID: "mm_run_pnl", Name: "Cumulative Run PnL", Description: "Running total of realized PnL as runs finish, live vs demo.",
+		{ID: "mm_run_pnl", Name: "Cumulative Run PnL", Description: "Running total of gross realized PnL as runs finish, live vs demo (net figures are on Strategy Runs and Track Record).",
 			Category: "Miramarket", SubCategory: "Runs", Type: "chart", Endpoint: "widgets/runs/pnl", GridData: grid(20, 11), Source: []string{"miramarket-cli"},
 			Params: []Param{mode}, Refetch: 60000, handler: s.runPnL},
-		{ID: "mm_run_detail", Name: "Run Analysis", Description: "One run explained: PnL per leg from real fills, fees, timing, failure cause and findings.",
+		{ID: "mm_run_detail", Name: "Run Analysis", Description: "One run explained: gross and net PnL per leg from real fills, recorded vs modelled fees, timing, failure cause and findings.",
 			Category: "Miramarket", SubCategory: "Runs", Type: "markdown", Endpoint: "widgets/runs/detail", GridData: grid(20, 22), Source: []string{"miramarket-cli"},
 			Params: []Param{pick}, Refetch: 120000, handler: s.runDetail},
 		{ID: "mm_run_fills", Name: "Run Fills on Price", Description: "Price around a run with its buys and sells marked (Polymarket and Hyperliquid legs).",
@@ -90,19 +92,22 @@ func recordMetrics(rows []runs.Row, mode string, prog runs.Progress) []map[strin
 		rec := runs.Summarize(sub)
 		mark := runs.SumMarks(sub)
 		label := strings.ToUpper(m[:1]) + m[1:]
-		ret := ""
+		grossRet, netRet := "", ""
 		if rec.PrincipalUSD > 0 {
-			ret = fmt.Sprintf("%+.1f%%", rec.SettledUSD/rec.PrincipalUSD*100)
+			grossRet = fmt.Sprintf("%+.1f%%", rec.SettledUSD/rec.PrincipalUSD*100)
+			netRet = fmt.Sprintf("%+.1f%%", rec.SettledNetUSD/rec.PrincipalUSD*100)
 		}
 		out = append(out,
-			map[string]any{"label": label + " PnL (settled)", "value": money(rec.SettledUSD), "delta": ret},
+			map[string]any{"label": label + " PnL (gross)", "value": money(rec.SettledUSD), "delta": grossRet},
+			map[string]any{"label": label + " PnL (net)", "value": money(rec.SettledNetUSD), "delta": netRet},
 			map[string]any{"label": label + " open P&L (marked)", "value": markedLabel(mark)},
 			map[string]any{"label": label + " priced legs", "value": legsLabel(mark)},
 			map[string]any{"label": label + " runs · win rate", "value": fmt.Sprintf("%d · %.0f%%", rec.Runs, rec.WinRatePct)},
-			map[string]any{"label": label + " profit factor", "value": dash(rec.ProfitFactor)})
+			map[string]any{"label": label + " profit factor", "value": dash(rec.ProfitFactor)},
+			map[string]any{"label": label + " fees", "value": money(rec.FeesUSD)},
+			map[string]any{"label": label + " fee source", "value": fmt.Sprintf("%s · %s modelled", rec.FeeSource, money(rec.ModelledFeesUSD))})
 		if m == "live" {
-			out = append(out, map[string]any{"label": "Live fees", "value": money(rec.FeesUSD)},
-				map[string]any{"label": "Live failed", "value": fmt.Sprintf("%.0f%%", rec.FailRatePct)})
+			out = append(out, map[string]any{"label": "Live failed", "value": fmt.Sprintf("%.0f%%", rec.FailRatePct)})
 			fails = rec.Failures
 		}
 	}
@@ -148,15 +153,21 @@ func (s *Server) runsTable(ctx context.Context, q query) (any, error) {
 		return nil, err
 	}
 	out := make([]map[string]any, 0, len(rows))
-	priced, unpriced, loading := 0, 0, 0
+	priced, unpriced, loading, modelled := 0, 0, 0, 0
 	for _, r := range rows {
 		m := map[string]any{"name": r.Name, "strategy_id": r.StrategyID, "mode": r.Mode, "status": r.RunStatus, "ended": r.EndedAt, "venues": r.Venues, "markets": r.Markets}
 		if r.Loaded {
 			ret := r.ReturnPct
 			if r.PrincipalUSD > 0 {
-				ret = r.SettledUSD / r.PrincipalUSD * 100
+				ret = r.SettledNetUSD / r.PrincipalUSD * 100
 			}
-			m["pnl_usd"], m["return_pct"], m["principal_usd"], m["fees_usd"], m["failure"] = r.SettledUSD, ret, r.PrincipalUSD, r.FeesUSD, r.FailureCategory
+			m["pnl_usd"], m["pnl_net_usd"], m["return_pct"], m["principal_usd"], m["fees_usd"], m["fee_source"] =
+				r.SettledUSD, r.SettledNetUSD, ret, r.PrincipalUSD, r.FeesUSD, r.FeeSource
+			m["modelled_fees_usd"] = r.ModelledFeesUSD
+			m["failure"] = r.FailureCategory
+			if r.FeeSource == runs.FeeSourceModelled || r.FeeSource == runs.FeeSourceMixed {
+				modelled++
+			}
 			priced, unpriced = priced+r.PricedLegs, unpriced+r.UnpricedLegs
 			if r.PricedLegs > 0 {
 				m["open_pnl_usd"] = r.OpenPnLUSD
@@ -171,12 +182,13 @@ func (s *Server) runsTable(ctx context.Context, q query) (any, error) {
 		}
 		out = append(out, m)
 	}
-	return map[string]any{"rows": out, "_footer": marksFooter(priced, unpriced, loading)}, nil
+	return map[string]any{"rows": out, "_footer": marksFooter(priced, unpriced, loading, modelled)}, nil
 }
 
 // marksFooter carries the disclaimer and the count of legs the mark could
-// not price, so a partial figure is never read as a complete one.
-func marksFooter(priced, unpriced, loading int) string {
+// not price, so a partial figure is never read as a complete one. It also
+// flags modelled fees: those runs recorded none, so their cost is estimated.
+func marksFooter(priced, unpriced, loading, modelled int) string {
 	var b strings.Builder
 	b.WriteString("Open P&L is marked at the current mid — an estimate, not a sale price")
 	switch {
@@ -188,6 +200,9 @@ func marksFooter(priced, unpriced, loading int) string {
 		fmt.Fprintf(&b, "; %d of %d open leg(s) could not be priced.", unpriced, priced+unpriced)
 	default:
 		fmt.Fprintf(&b, "; all %d open leg(s) were priced.", priced)
+	}
+	if modelled > 0 {
+		fmt.Fprintf(&b, " %d run(s) recorded no fee on their fills, so fees and net PnL are estimated from the market's schedule at the fill price.", modelled)
 	}
 	return b.String()
 }
@@ -243,8 +258,12 @@ func (s *Server) runDetail(ctx context.Context, q query) (any, error) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "## %s\n`%s` · **%s** · %s · %s → %s (%.1f min)\n\n", a.Name, a.StrategyID, a.Mode, a.RunStatus, a.StartedAt, a.EndedAt, a.DurationMin)
-	fmt.Fprintf(&b, "| Principal | PnL | Return | Fees | Fees / principal |\n|---|---|---|---|---|\n| %s | **%s** | %+.2f%% | %s | %.1f%% |\n\n",
-		money(a.PrincipalUSD), signedMoney(a.PnLUSD), a.ReturnPct, money(a.FeesUSD), a.FeesPctPrincipal)
+	netRet := 0.0
+	if a.PrincipalUSD > 0 {
+		netRet = a.PnLNetUSD / a.PrincipalUSD * 100
+	}
+	fmt.Fprintf(&b, "| Principal | PnL $ (gross) | PnL $ (net) | Return %% (gross) | Return %% (net) | Fees | Modelled fees | Fee source |\n|---|---|---|---|---|---|---|---|\n| %s | **%s** | **%s** | %+.2f%% | %+.2f%% | %s | %s | %s |\n\n",
+		money(a.PrincipalUSD), signedMoney(a.PnLUSD), signedMoney(a.PnLNetUSD), a.ReturnPct, netRet, money(a.FeesUSD), money(a.ModelledFeesUSD), a.FeeSource)
 	if len(a.Findings) > 0 {
 		b.WriteString("### Findings\n")
 		for _, f := range a.Findings {
@@ -253,10 +272,10 @@ func (s *Server) runDetail(ctx context.Context, q query) (any, error) {
 		b.WriteString("\n")
 	}
 	if len(a.Legs) > 0 {
-		b.WriteString("### Legs\n| Leg | Venue | In $ | Out $ | Fees $ | PnL $ | Entry → exit | Exit |\n|---|---|---|---|---|---|---|---|\n")
+		b.WriteString("### Legs\n| Leg | Venue | In $ | Out $ | Fees $ | Modelled $ | PnL $ (gross) | PnL $ (net) | Entry → exit | Exit |\n|---|---|---|---|---|---|---|---|---|---|\n")
 		for _, l := range a.Legs {
-			fmt.Fprintf(&b, "| %s | %s | %.4g | %.4g | %.4g | %s | %.4g → %.4g | %s |\n", strings.ReplaceAll(l.Label, "|", "/"), l.Venue, l.BoughtUSD,
-				l.SoldUSD+l.SettledUSD+l.OpenValue, l.FeesUSD, signedMoney(l.PnLUSD), l.EntryPrice, l.ExitPrice, l.Exit)
+			fmt.Fprintf(&b, "| %s | %s | %.4g | %.4g | %.4g | %.4g | %s | %s | %.4g → %.4g | %s |\n", strings.ReplaceAll(l.Label, "|", "/"), l.Venue, l.BoughtUSD,
+				l.SoldUSD+l.SettledUSD+l.OpenValue, l.FeesUSD, l.ModelledFeesUSD, signedMoney(l.PnLUSD), signedMoney(l.PnLNetUSD), l.EntryPrice, l.ExitPrice, l.Exit)
 		}
 		b.WriteString("\n")
 	}
@@ -313,7 +332,7 @@ func (s *Server) runOptions(ctx context.Context) []Option {
 	for _, r := range rows {
 		label := fmt.Sprintf("%s · %s %s", short(r.Name, 40), r.Mode, r.RunStatus)
 		if r.Loaded {
-			label += " · " + signedMoney(r.PnLUSD)
+			label += " · " + signedMoney(r.PnLNetUSD) + " net"
 		}
 		out = append(out, Option{Label: label, Value: r.StrategyID})
 	}

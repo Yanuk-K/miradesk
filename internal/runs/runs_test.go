@@ -150,3 +150,133 @@ func TestClassify(t *testing.T) {
 		}
 	}
 }
+
+// ---- modelled fees ----
+
+func num(v float64) *float64 { return &v }
+
+// feeRun builds one Polymarket buy fixture: price 0.5, 100 shares, $50 spent.
+func feeRun(t *testing.T, fee *float64, labels map[string]Market) *Analysis {
+	t.Helper()
+	d := &miramarket.StrategyDetail{
+		ID: "s-fee", Name: "fee fixture", RunID: "r-fee", RunStatus: "completed", PrincipalUSD: 100,
+		Run: &miramarket.RunInfo{IsDemo: true, StartedAt: "2026-11-07T00:00:00Z", CompletedAt: "2026-11-07T01:00:00Z"},
+		Trades: []miramarket.RunTrade{{
+			At: 1, NodeKey: "buy_1", Side: "buy", Status: "completed", TokenID: "tok",
+			FillPriceUSD: num(0.5), CostBasisUSD: num(50), FeePaidUSD: fee, ShareSize: 100,
+		}},
+	}
+	return Analyze(d, labels)
+}
+
+func TestRecordedFeeIsUsedAsIs(t *testing.T) {
+	a := feeRun(t, num(0.35), map[string]Market{"tok": {
+		Venue: "polymarket", MarketID: "m", Label: "Q · Yes", FeeKnown: true, FeeRate: 0.07, FeeExponent: 1,
+	}})
+	if a.FeesUSD != 0.35 || a.RecordedFeesUSD != 0.35 || a.ModelledFeesUSD != 0 {
+		t.Fatalf("fees recorded=%v modelled=%v total=%v, want 0.35/0/0.35", a.RecordedFeesUSD, a.ModelledFeesUSD, a.FeesUSD)
+	}
+	if a.FeeSource != FeeSourceRecorded {
+		t.Fatalf("fee source = %q, want %q", a.FeeSource, FeeSourceRecorded)
+	}
+	if a.PnLNetUSD != a.PnLUSD {
+		t.Fatalf("net %v should equal gross %v when no fee was modelled", a.PnLNetUSD, a.PnLUSD)
+	}
+}
+
+func TestZeroFeeOnChargingMarketIsModelled(t *testing.T) {
+	a := feeRun(t, nil, map[string]Market{"tok": {
+		Venue: "polymarket", MarketID: "m", Label: "Q · Yes", FeeKnown: true, FeeRate: 0.07, FeeExponent: 1,
+	}})
+	// 0.07 × 0.5 × (1−0.5) × 100 shares = 1.75, plus 0.1% of $50 = 0.05.
+	wantFee := 1.80
+	if math.Abs(a.ModelledFeesUSD-wantFee) > 1e-9 || math.Abs(a.FeesUSD-wantFee) > 1e-9 {
+		t.Fatalf("modelled=%v total=%v, want %v", a.ModelledFeesUSD, a.FeesUSD, wantFee)
+	}
+	if a.FeeSource != FeeSourceModelled || a.FeeAssumed != 0 {
+		t.Fatalf("source=%q assumed=%d, want modelled/0", a.FeeSource, a.FeeAssumed)
+	}
+	if math.Abs(a.PnLNetUSD-(a.PnLUSD-wantFee)) > 1e-9 {
+		t.Fatalf("net %v, want gross %v minus %v", a.PnLNetUSD, a.PnLUSD, wantFee)
+	}
+	if len(a.Trades) != 1 || !a.Trades[0].FeeModelled || a.Trades[0].FeeUSD != wantFee {
+		t.Fatalf("trade fee not modelled: %+v", a.Trades)
+	}
+}
+
+func TestFeeFreeMarketChargesOnlyBuilderFee(t *testing.T) {
+	a := feeRun(t, nil, map[string]Market{"tok": {
+		Venue: "polymarket", MarketID: "m", Label: "Q · Yes", FeeKnown: true, FeeRate: 0, FeeExponent: 1,
+	}})
+	wantFee := 0.05 // 0.1% of the $50 notional
+	if math.Abs(a.ModelledFeesUSD-wantFee) > 1e-9 {
+		t.Fatalf("modelled=%v, want %v", a.ModelledFeesUSD, wantFee)
+	}
+	if a.FeeSource != FeeSourceModelled || a.FeeAssumed != 0 {
+		t.Fatalf("source=%q assumed=%d, want modelled/0", a.FeeSource, a.FeeAssumed)
+	}
+}
+
+func TestUnknownMarketFallsBackToBuilderAndSaysSo(t *testing.T) {
+	a := feeRun(t, nil, nil) // no label: schedule unknown
+	wantFee := 0.05
+	if math.Abs(a.ModelledFeesUSD-wantFee) > 1e-9 {
+		t.Fatalf("modelled=%v, want builder-only %v", a.ModelledFeesUSD, wantFee)
+	}
+	if a.FeeSource != FeeSourceModelled || a.FeeAssumed != 1 {
+		t.Fatalf("source=%q assumed=%d, want modelled/1", a.FeeSource, a.FeeAssumed)
+	}
+	all := strings.Join(a.Findings, "\n")
+	if !strings.Contains(all, "no known fee schedule") || !strings.Contains(all, "builder fee") {
+		t.Fatalf("findings do not say the fee was assumed:\n%s", all)
+	}
+}
+
+func TestMixedRecordedAndModelledFeesAreLabelled(t *testing.T) {
+	d := &miramarket.StrategyDetail{
+		ID: "s-mix", Name: "mixed", RunID: "r-mix", RunStatus: "completed", PrincipalUSD: 100,
+		Run: &miramarket.RunInfo{IsDemo: true},
+		Trades: []miramarket.RunTrade{
+			{At: 1, NodeKey: "buy_1", Side: "buy", Status: "completed", TokenID: "tok", FillPriceUSD: num(0.5), CostBasisUSD: num(50), FeePaidUSD: num(0.35), ShareSize: 100},
+			{At: 2, NodeKey: "buy_2", Side: "buy", Status: "completed", TokenID: "tok", FillPriceUSD: num(0.5), CostBasisUSD: num(50), ShareSize: 100},
+		},
+	}
+	a := Analyze(d, map[string]Market{"tok": {Venue: "polymarket", MarketID: "m", Label: "Q · Yes", FeeKnown: true, FeeRate: 0.07, FeeExponent: 1}})
+	if a.FeeSource != FeeSourceMixed || a.ModelledFeesUSD != 1.8 {
+		t.Fatalf("source=%q modelled=%v, want mixed/1.8", a.FeeSource, a.ModelledFeesUSD)
+	}
+	if math.Abs(a.PnLNetUSD-(a.PnLUSD-1.8)) > 1e-9 {
+		t.Fatalf("net %v, want gross %v minus 1.8", a.PnLNetUSD, a.PnLUSD)
+	}
+}
+
+func TestNoFillsKeepsFeesNone(t *testing.T) {
+	d := &miramarket.StrategyDetail{ID: "s-empty", Name: "empty", RunID: "r-empty", RunStatus: "completed", Run: &miramarket.RunInfo{IsDemo: true}}
+	a := Analyze(d, nil)
+	if a.FeesUSD != 0 || a.ModelledFeesUSD != 0 || a.FeeSource != FeeSourceNone {
+		t.Fatalf("fees=%v modelled=%v source=%q, want 0/0/none", a.FeesUSD, a.ModelledFeesUSD, a.FeeSource)
+	}
+	if a.PnLNetUSD != 0 {
+		t.Fatalf("net PnL = %v, want 0", a.PnLNetUSD)
+	}
+}
+
+func TestSummarizeUsesNetForKPIs(t *testing.T) {
+	rows := []Row{
+		{Name: "gross win, fee drag", Mode: "demo", RunStatus: "completed", Loaded: true, Trades: 2, PnLUSD: 10, ModelledFeesUSD: 8, FeesUSD: 8, FeeSource: FeeSourceModelled},
+		{Name: "recorded loss", Mode: "demo", RunStatus: "completed", Loaded: true, Trades: 2, PnLUSD: -2, FeeSource: FeeSourceRecorded},
+	}
+	rec := Summarize(rows)
+	if rec.PnLUSD != 8 || rec.PnLNetUSD != 0 {
+		t.Fatalf("record gross=%v net=%v, want 8/0", rec.PnLUSD, rec.PnLNetUSD)
+	}
+	if rec.WinRatePct != 50 || rec.ProfitFactor == nil || *rec.ProfitFactor != 1 {
+		t.Fatalf("KPIs should be on net: win rate=%v pf=%v", rec.WinRatePct, rec.ProfitFactor)
+	}
+	if rec.FeeSource != FeeSourceMixed || rec.ModelledFeesUSD != 8 {
+		t.Fatalf("source=%q modelled=%v, want mixed/8", rec.FeeSource, rec.ModelledFeesUSD)
+	}
+	if rec.Best == nil || rec.Best.Name != "gross win, fee drag" {
+		t.Fatalf("best should be chosen on net PnL: %+v", rec.Best)
+	}
+}

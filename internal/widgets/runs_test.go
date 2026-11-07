@@ -87,8 +87,11 @@ func TestSettledRunMarkIsZeroAndRealisedUntouched(t *testing.T) {
 		t.Fatalf("realised figure changed: %v", a.RealizedPnLUSD)
 	}
 	out := recordMetrics([]runs.Row{{Mode: "live", Loaded: true, SettledUSD: -50}}, "live", runs.Progress{})
-	if v := kpiValue(out, "Live PnL (settled)"); v != "-$50" {
-		t.Fatalf("settled KPI = %q, want -$50", v)
+	if v := kpiValue(out, "Live PnL (gross)"); v != "-$50" {
+		t.Fatalf("gross settled KPI = %q, want -$50", v)
+	}
+	if v := kpiValue(out, "Live PnL (net)"); v != "-$50" {
+		t.Fatalf("net settled KPI = %q, want -$50", v)
 	}
 	if v := kpiValue(out, "Live open P&L (marked)"); v != "no open positions" {
 		t.Fatalf("open KPI = %q, want no open positions", v)
@@ -96,15 +99,21 @@ func TestSettledRunMarkIsZeroAndRealisedUntouched(t *testing.T) {
 }
 
 func TestRecordLabelsSettledBesideMarked(t *testing.T) {
-	out := recordMetrics([]runs.Row{{Mode: "live", Loaded: true, PrincipalUSD: 100, SettledUSD: -50, PricedLegs: 1, UnpricedLegs: 0, OpenPnLUSD: 20}}, "live", runs.Progress{})
-	if v := kpiValue(out, "Live PnL (settled)"); v != "-$50" {
-		t.Fatalf("settled KPI = %q", v)
+	out := recordMetrics([]runs.Row{{Mode: "live", Loaded: true, PrincipalUSD: 100, SettledUSD: -50, SettledNetUSD: -55, FeesUSD: 5, ModelledFeesUSD: 5, FeeSource: runs.FeeSourceModelled, PricedLegs: 1, UnpricedLegs: 0, OpenPnLUSD: 20}}, "live", runs.Progress{})
+	if v := kpiValue(out, "Live PnL (gross)"); v != "-$50" {
+		t.Fatalf("gross KPI = %q", v)
+	}
+	if v := kpiValue(out, "Live PnL (net)"); v != "-$55" {
+		t.Fatalf("net KPI = %q", v)
 	}
 	if v := kpiValue(out, "Live open P&L (marked)"); v != "+$20" {
 		t.Fatalf("marked KPI = %q", v)
 	}
 	if v := kpiValue(out, "Live priced legs"); v != "1/0" {
 		t.Fatalf("priced legs KPI = %q", v)
+	}
+	if v := kpiValue(out, "Live fee source"); v != "modelled · $5.00 modelled" {
+		t.Fatalf("fee source KPI = %q", v)
 	}
 	for _, x := range out {
 		if x["label"] == "Live PnL" {
@@ -193,6 +202,15 @@ func TestRunHandlersMarkOneLegAndCountTheOther(t *testing.T) {
 	}
 	if row["pnl_usd"] != 0.0 {
 		t.Fatalf("settled PnL = %v, want 0 (open cost is not a loss): %s", row["pnl_usd"], raw)
+	}
+	if row["pnl_net_usd"] != -0.04 {
+		t.Fatalf("net settled PnL = %v, want -0.04 (0.1%% builder on the unlabelled $40 fill): %s", row["pnl_net_usd"], raw)
+	}
+	if row["fee_source"] != "modelled" {
+		t.Fatalf("fee source = %v, want modelled: %s", row["fee_source"], raw)
+	}
+	if !strings.Contains(payload.Footer, "recorded no fee") || !strings.Contains(payload.Footer, "market's schedule") {
+		t.Fatalf("footer does not say the fee was modelled: %q", payload.Footer)
 	}
 	if !strings.Contains(payload.Footer, "1 of 2 open leg(s) could not be priced") || !strings.Contains(payload.Footer, "not a sale price") {
 		t.Fatalf("footer = %q", payload.Footer)

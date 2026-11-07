@@ -46,7 +46,8 @@ type liveEntry struct {
 }
 
 // labelVersion bumps when labelling improves, so cached runs get relabelled.
-const labelVersion = 2
+// 3 carries the market's fee schedule, needed to model missing fill fees.
+const labelVersion = 3
 
 type cached struct {
 	Version   int               `json:"version"`
@@ -69,14 +70,19 @@ type Row struct {
 	EndedAt         string  `json:"ended_at"`
 	DurationMin     float64 `json:"duration_min"`
 	PrincipalUSD    float64 `json:"principal_usd"`
-	PnLUSD          float64 `json:"pnl_usd"`
+	PnLUSD          float64 `json:"pnl_usd"` // gross: recorded fees are already in it
+	PnLNetUSD       float64 `json:"pnl_net_usd"`
 	SettledUSD      float64 `json:"settled_pnl_usd"` // realized only, no open legs
-	OpenPnLUSD      float64 `json:"open_pnl_usd"`    // marked at the current mid, priced legs only
+	SettledNetUSD   float64 `json:"settled_net_pnl_usd"`
+	OpenPnLUSD      float64 `json:"open_pnl_usd"` // marked at the current mid, priced legs only
 	PricedLegs      int     `json:"priced_legs"`
 	UnpricedLegs    int     `json:"unpriced_legs"`
 	Marks           string  `json:"marks,omitempty"` // marked | partial | unpriced
 	ReturnPct       float64 `json:"return_pct"`
-	FeesUSD         float64 `json:"fees_usd"`
+	FeesUSD         float64 `json:"fees_usd"` // recorded + modelled
+	RecordedFeesUSD float64 `json:"recorded_fees_usd"`
+	ModelledFeesUSD float64 `json:"modelled_fees_usd"`
+	FeeSource       string  `json:"fee_source,omitempty"` // recorded | modelled | mixed | none
 	Venues          string  `json:"venues"`
 	Markets         string  `json:"markets"`
 	Trades          int     `json:"trades"`
@@ -185,8 +191,11 @@ func rowOf(a *Analysis, it miramarket.StrategyItem) Row {
 		mk = append(mk, l.Label)
 	}
 	r := Row{StrategyID: a.StrategyID, Name: a.Name, Mode: a.Mode, RunStatus: a.RunStatus, Source: a.Source, Runs: a.RunCount,
-		StartedAt: a.StartedAt, EndedAt: a.EndedAt, DurationMin: a.DurationMin, PrincipalUSD: a.PrincipalUSD, PnLUSD: round(a.PnLUSD, 4),
-		SettledUSD: round(a.SettledPnLUSD, 4), ReturnPct: a.ReturnPct, FeesUSD: round(a.FeesUSD, 4), Venues: strings.Join(a.Venues, ", "),
+		StartedAt: a.StartedAt, EndedAt: a.EndedAt, DurationMin: a.DurationMin, PrincipalUSD: a.PrincipalUSD,
+		PnLUSD: round(a.PnLUSD, 4), PnLNetUSD: round(a.PnLNetUSD, 4),
+		SettledUSD: round(a.SettledPnLUSD, 4), SettledNetUSD: round(a.SettledPnLUSD-a.ModelledFeesUSD, 4),
+		ReturnPct: a.ReturnPct, FeesUSD: round(a.FeesUSD, 4), RecordedFeesUSD: round(a.RecordedFeesUSD, 4),
+		ModelledFeesUSD: round(a.ModelledFeesUSD, 4), FeeSource: a.FeeSource, Venues: strings.Join(a.Venues, ", "),
 		Markets: short(strings.Join(mk, " | "), 160), Trades: len(a.Trades), Loaded: true}
 	if r.Name == "" {
 		r.Name = it.Name
@@ -401,7 +410,8 @@ func (b *Book) label(ctx context.Context, refs []TokenRef) map[string]Market {
 }
 
 func pmMarket(m *polymarket.Market, token string) Market {
-	out := Market{Venue: "polymarket", MarketID: m.ID, Label: short(m.Question, 70), URL: m.URL}
+	out := Market{Venue: "polymarket", MarketID: m.ID, Label: short(m.Question, 70), URL: m.URL,
+		FeeRate: m.FeeRate, FeeExponent: m.FeeExponent, FeeKnown: true}
 	for i, t := range m.TokenIDs {
 		if t != token || i >= len(m.Outcomes) {
 			continue
@@ -422,6 +432,7 @@ type Bucket struct {
 	Key       string  `json:"key"`
 	Runs      int     `json:"runs"`
 	PnLUSD    float64 `json:"pnl_usd"`
+	PnLNetUSD float64 `json:"pnl_net_usd"`
 	Principal float64 `json:"principal_usd"`
 	Wins      int     `json:"wins"`
 	Losses    int     `json:"losses"`
@@ -430,28 +441,35 @@ type Bucket struct {
 }
 
 type Record struct {
-	Runs         int      `json:"runs"`
-	Loaded       int      `json:"loaded"`
-	PnLUSD       float64  `json:"pnl_usd"`         // total: realized plus open value at the last mark
-	SettledUSD   float64  `json:"settled_pnl_usd"` // realized only, no open legs
-	PrincipalUSD float64  `json:"principal_usd"`
-	FeesUSD      float64  `json:"fees_usd"`
-	WinRatePct   float64  `json:"win_rate_pct"`
-	ProfitFactor *float64 `json:"profit_factor,omitempty"` // nil without losses
-	AvgWinUSD    float64  `json:"avg_win_usd"`
-	AvgLossUSD   float64  `json:"avg_loss_usd"`
-	FailRatePct  float64  `json:"fail_rate_pct"`
-	Best         *Row     `json:"best,omitempty"`
-	Worst        *Row     `json:"worst,omitempty"`
-	ByMode       []Bucket `json:"by_mode"`
-	ByVenue      []Bucket `json:"by_venue"`
-	ByStatus     []Bucket `json:"by_status"`
-	BySource     []Bucket `json:"by_source"`
-	Failures     []Bucket `json:"failure_categories"`
-	Note         string   `json:"note,omitempty"`
+	Runs            int      `json:"runs"`
+	Loaded          int      `json:"loaded"`
+	PnLUSD          float64  `json:"pnl_usd"`         // gross: recorded fees are already in it
+	PnLNetUSD       float64  `json:"pnl_net_usd"`     // minus the fees modelled from the market's schedule
+	SettledUSD      float64  `json:"settled_pnl_usd"` // realized only, no open legs
+	SettledNetUSD   float64  `json:"settled_net_pnl_usd"`
+	PrincipalUSD    float64  `json:"principal_usd"`
+	FeesUSD         float64  `json:"fees_usd"` // recorded + modelled
+	RecordedFeesUSD float64  `json:"recorded_fees_usd"`
+	ModelledFeesUSD float64  `json:"modelled_fees_usd"`
+	FeeSource       string   `json:"fee_source"` // recorded | modelled | mixed | none
+	WinRatePct      float64  `json:"win_rate_pct"`
+	ProfitFactor    *float64 `json:"profit_factor,omitempty"` // nil without losses
+	AvgWinUSD       float64  `json:"avg_win_usd"`
+	AvgLossUSD      float64  `json:"avg_loss_usd"`
+	FailRatePct     float64  `json:"fail_rate_pct"`
+	Best            *Row     `json:"best,omitempty"`
+	Worst           *Row     `json:"worst,omitempty"`
+	ByMode          []Bucket `json:"by_mode"`
+	ByVenue         []Bucket `json:"by_venue"`
+	ByStatus        []Bucket `json:"by_status"`
+	BySource        []Bucket `json:"by_source"`
+	Failures        []Bucket `json:"failure_categories"`
+	Note            string   `json:"note,omitempty"`
 }
 
 // Summarize builds the track record over rows (already filtered by mode).
+// Win rate, profit factor and best/worst use PnL net of modelled fees; the
+// gross totals stay alongside so the difference is visible.
 func Summarize(rows []Row) Record {
 	rec := Record{}
 	buckets := map[string]map[string]*Bucket{"mode": {}, "venue": {}, "status": {}, "source": {}, "fail": {}}
@@ -464,23 +482,30 @@ func Summarize(rows []Row) Record {
 			bk = &Bucket{Key: k}
 			buckets[dim][k] = bk
 		}
+		net := r.PnLUSD - r.ModelledFeesUSD
 		bk.Runs++
 		bk.PnLUSD += r.PnLUSD
+		bk.PnLNetUSD += net
 		bk.Principal += r.PrincipalUSD
 		bk.FeesUSD += r.FeesUSD
+		// A still-running run has no win/loss outcome yet: its modelled entry
+		// fee can make net negative, but that is not a closed result.
+		counted := net != 0 && (r.PnLUSD != 0 || miramarket.Terminal(r.RunStatus))
 		switch {
 		case r.RunStatus == "failed":
 			bk.Failed++
-		case r.PnLUSD > 0:
+		case counted && net > 0:
 			bk.Wins++
-		case r.PnLUSD < 0:
+		case counted && net < 0:
 			bk.Losses++
 		}
 	}
-	var grossWin, grossLoss float64
+	var netWin, netLoss float64
+	var bestNet, worstNet float64
 	wins, losses, failed := 0, 0, 0
 	for i := range rows {
 		r := rows[i]
+		net := r.PnLUSD - r.ModelledFeesUSD
 		rec.Runs++
 		if !r.Loaded {
 			add("status", r.RunStatus, r)
@@ -489,26 +514,31 @@ func Summarize(rows []Row) Record {
 		}
 		rec.Loaded++
 		rec.PnLUSD += r.PnLUSD
+		rec.PnLNetUSD += net
 		rec.SettledUSD += r.SettledUSD
+		rec.SettledNetUSD += r.SettledUSD - r.ModelledFeesUSD
 		rec.PrincipalUSD += r.PrincipalUSD
 		rec.FeesUSD += r.FeesUSD
+		rec.RecordedFeesUSD += r.RecordedFeesUSD
+		rec.ModelledFeesUSD += r.ModelledFeesUSD
+		counted := net != 0 && (r.PnLUSD != 0 || miramarket.Terminal(r.RunStatus))
 		switch {
-		case r.PnLUSD > 0:
+		case counted && net > 0:
 			wins++
-			grossWin += r.PnLUSD
-		case r.PnLUSD < 0:
+			netWin += net
+		case counted && net < 0:
 			losses++
-			grossLoss -= r.PnLUSD
+			netLoss -= net
 		}
 		if r.RunStatus == "failed" {
 			failed++
 			add("fail", r.FailureCategory, r)
 		}
-		if r.Trades > 0 && (rec.Best == nil || r.PnLUSD > rec.Best.PnLUSD) {
-			rec.Best = &rows[i]
+		if r.Trades > 0 && (rec.Best == nil || net > bestNet) {
+			rec.Best, bestNet = &rows[i], net
 		}
-		if r.Trades > 0 && (rec.Worst == nil || r.PnLUSD < rec.Worst.PnLUSD) {
-			rec.Worst = &rows[i]
+		if r.Trades > 0 && (rec.Worst == nil || net < worstNet) {
+			rec.Worst, worstNet = &rows[i], net
 		}
 		add("mode", r.Mode, r)
 		add("status", r.RunStatus, r)
@@ -526,13 +556,13 @@ func Summarize(rows []Row) Record {
 		rec.WinRatePct = round(float64(wins)/float64(wins+losses)*100, 1)
 	}
 	if wins > 0 {
-		rec.AvgWinUSD = round(grossWin/float64(wins), 4)
+		rec.AvgWinUSD = round(netWin/float64(wins), 4)
 	}
 	if losses > 0 {
-		rec.AvgLossUSD = round(-grossLoss/float64(losses), 4)
+		rec.AvgLossUSD = round(-netLoss/float64(losses), 4)
 	}
-	if grossLoss > 0 {
-		pf := round(grossWin/grossLoss, 3)
+	if netLoss > 0 {
+		pf := round(netWin/netLoss, 3)
 		rec.ProfitFactor = &pf
 	}
 	if rec.Loaded > 0 {
@@ -541,12 +571,21 @@ func Summarize(rows []Row) Record {
 	if wins+losses < 10 {
 		rec.Note = fmt.Sprintf("Only %d runs with PnL: win rate and profit factor are not meaningful yet.", wins+losses)
 	}
-	rec.PnLUSD, rec.PrincipalUSD, rec.FeesUSD = round(rec.PnLUSD, 4), round(rec.PrincipalUSD, 2), round(rec.FeesUSD, 4)
-	rec.SettledUSD = round(rec.SettledUSD, 4)
+	rec.FeeSource = combineFeeSource(rows)
+	if rec.ModelledFeesUSD > 0 {
+		s := fmt.Sprintf("$%.2f of fees were modelled from the market's schedule, so net PnL is an estimate.", rec.ModelledFeesUSD)
+		if rec.Note != "" {
+			rec.Note += " "
+		}
+		rec.Note += s
+	}
+	rec.PnLUSD, rec.PnLNetUSD, rec.PrincipalUSD, rec.FeesUSD = round(rec.PnLUSD, 4), round(rec.PnLNetUSD, 4), round(rec.PrincipalUSD, 2), round(rec.FeesUSD, 4)
+	rec.RecordedFeesUSD, rec.ModelledFeesUSD = round(rec.RecordedFeesUSD, 4), round(rec.ModelledFeesUSD, 4)
+	rec.SettledUSD, rec.SettledNetUSD = round(rec.SettledUSD, 4), round(rec.SettledNetUSD, 4)
 	list := func(dim string) []Bucket {
 		var out []Bucket
 		for _, bk := range buckets[dim] {
-			bk.PnLUSD, bk.Principal, bk.FeesUSD = round(bk.PnLUSD, 4), round(bk.Principal, 2), round(bk.FeesUSD, 4)
+			bk.PnLUSD, bk.PnLNetUSD, bk.Principal, bk.FeesUSD = round(bk.PnLUSD, 4), round(bk.PnLNetUSD, 4), round(bk.Principal, 2), round(bk.FeesUSD, 4)
 			out = append(out, *bk)
 		}
 		sort.Slice(out, func(i, j int) bool {
@@ -556,6 +595,39 @@ func Summarize(rows []Row) Record {
 	}
 	rec.ByMode, rec.ByVenue, rec.ByStatus, rec.BySource, rec.Failures = list("mode"), list("venue"), list("status"), list("source"), list("fail")
 	return rec
+}
+
+// combineFeeSource rolls per-run fee sources into one label for the record.
+func combineFeeSource(rows []Row) string {
+	var recorded, modelled bool
+	for _, r := range rows {
+		if !r.Loaded {
+			continue
+		}
+		switch r.FeeSource {
+		case FeeSourceModelled:
+			modelled = true
+		case FeeSourceMixed:
+			recorded, modelled = true, true
+		case FeeSourceRecorded:
+			recorded = true
+		case FeeSourceNone:
+		default:
+			// Older rows may not carry the label; the numbers still tell.
+			recorded = recorded || r.RecordedFeesUSD > 0 || r.FeesUSD > r.ModelledFeesUSD
+			modelled = modelled || r.ModelledFeesUSD > 0
+		}
+	}
+	switch {
+	case modelled && recorded:
+		return FeeSourceMixed
+	case modelled:
+		return FeeSourceModelled
+	case recorded:
+		return FeeSourceRecorded
+	default:
+		return FeeSourceNone
+	}
 }
 
 // Filter keeps rows of one mode ("live", "demo"; anything else = all).
@@ -598,7 +670,7 @@ func Cumulative(rows []Row) []map[string]any {
 // CumulativeSpec charts Cumulative rows: one mode, or live (left axis) and
 // demo (right axis) since their principals differ by orders of magnitude.
 func CumulativeSpec(rows []map[string]any, mode string) viz.Spec {
-	sp := viz.Spec{Title: "Cumulative realized PnL", Type: "step", Data: rows, X: "time", YTitle: "USD"}
+	sp := viz.Spec{Title: "Cumulative realized PnL (gross)", Type: "step", Data: rows, X: "time", YTitle: "USD"}
 	switch mode {
 	case "live", "demo":
 		sp.Y = []string{mode + "_usd"}

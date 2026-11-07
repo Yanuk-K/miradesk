@@ -71,7 +71,8 @@ func strategyRuns(c *Call, args json.RawMessage) (any, error) {
 		table := make([]map[string]any, 0, len(rows))
 		for _, r := range rows {
 			table = append(table, map[string]any{"name": r.Name, "strategy_id": r.StrategyID, "mode": r.Mode, "status": r.RunStatus, "ended": r.EndedAt,
-				"principal_usd": r.PrincipalUSD, "pnl_usd": r.PnLUSD, "return_pct": r.ReturnPct, "fees_usd": r.FeesUSD, "venues": r.Venues,
+				"principal_usd": r.PrincipalUSD, "pnl_gross_usd": r.PnLUSD, "pnl_net_usd": r.PnLNetUSD, "return_pct": r.ReturnPct,
+				"fees_usd": r.FeesUSD, "modelled_fees_usd": r.ModelledFeesUSD, "fee_source": r.FeeSource, "venues": r.Venues,
 				"markets": r.Markets, "failure": r.FailureCategory})
 		}
 		_ = c.Out.Table(c.Name("Miramarket runs"), "Latest run of each strategy", table)
@@ -222,8 +223,8 @@ func emitRunArtifacts(c *Call, an *runs.Analysis) {
 		attrib := []map[string]any{}
 		for _, l := range an.Legs {
 			legs = append(legs, map[string]any{"leg": l.Label, "venue": l.Venue, "bought_usd": l.BoughtUSD, "sold_usd": l.SoldUSD, "settled_usd": l.SettledUSD,
-				"fees_usd": l.FeesUSD, "open_usd": l.OpenValue, "pnl_usd": r(l.PnLUSD, 4), "return_pct": l.ReturnPct, "avg_entry": l.EntryPrice,
-				"avg_exit": l.ExitPrice, "exit": l.Exit, "hold_min": l.HoldMinutes})
+				"fees_usd": l.FeesUSD, "modelled_fees_usd": l.ModelledFeesUSD, "open_usd": l.OpenValue, "pnl_gross_usd": r(l.PnLUSD, 4), "pnl_net_usd": r(l.PnLNetUSD, 4),
+				"return_pct": l.ReturnPct, "avg_entry": l.EntryPrice, "avg_exit": l.ExitPrice, "exit": l.Exit, "hold_min": l.HoldMinutes})
 			attrib = append(attrib, map[string]any{"item": short(l.Label, 30), "usd": r(l.PnLUSD+l.FeesUSD, 4)})
 		}
 		_ = c.Out.Table(c.Name("Legs: "+title), "PnL per instrument from fills and settlements", legs)
@@ -238,7 +239,7 @@ func emitRunArtifacts(c *Call, an *runs.Analysis) {
 		rows := make([]map[string]any, 0, len(an.Trades))
 		for _, t := range an.Trades {
 			rows = append(rows, map[string]any{"time": t.At, "leg": t.Leg, "side": t.Side, "status": t.Status, "price": t.Price, "shares": t.Shares,
-				"usd": t.USD, "fee_usd": t.FeeUSD, "latency_s": t.LatencyS, "note": t.Note})
+				"usd": t.USD, "fee_usd": t.FeeUSD, "fee_modelled": t.FeeModelled, "fee_assumed": t.FeeAssumed, "latency_s": t.LatencyS, "note": t.Note})
 		}
 		_ = c.Out.Table(c.Name("Fills: "+title), "Executed trades in time order", rows)
 	}

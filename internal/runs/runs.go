@@ -17,6 +17,16 @@ import (
 
 	"github.com/Yanuk-K/miradesk/internal/miramarket"
 	"github.com/Yanuk-K/miradesk/internal/venues/basestocks"
+	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
+)
+
+// Fee-source values on an Analysis, Row and Record. A run whose fills carried
+// no fee is charged a modelled one, and must say so wherever its PnL is shown.
+const (
+	FeeSourceRecorded = "recorded"
+	FeeSourceModelled = "modelled"
+	FeeSourceMixed    = "mixed"
+	FeeSourceNone     = "none"
 )
 
 // Market describes the instrument behind a token.
@@ -28,6 +38,12 @@ type Market struct {
 	// Resolved is the payout (1 or 0) once a Polymarket market has closed.
 	Resolved *float64 `json:"resolved,omitempty"`
 	URL      string   `json:"url,omitempty"`
+	// Polymarket's own taker schedule for this market. FeeKnown separates
+	// "fee-free" from "we never fetched the market": both have FeeRate 0, but
+	// only the unknown one needs the conservative builder-only assumption.
+	FeeRate     float64 `json:"fee_rate,omitempty"`
+	FeeExponent float64 `json:"fee_exponent,omitempty"`
+	FeeKnown    bool    `json:"fee_known,omitempty"`
 }
 
 // Labeler looks up markets for (marketID, tokenID) pairs in bulk.
@@ -77,6 +93,11 @@ type Trade struct {
 	FeeUSD   float64 `json:"fee_usd"`
 	LatencyS float64 `json:"latency_s,omitempty"` // intent → fill
 	Note     string  `json:"note,omitempty"`
+	// FeeModelled is true when the fill recorded no fee and one was modelled
+	// from the market's schedule; FeeAssumed marks an unknown schedule, where
+	// only the builder fee could be charged.
+	FeeModelled bool `json:"fee_modelled,omitempty"`
+	FeeAssumed  bool `json:"fee_assumed,omitempty"`
 }
 
 type Leg struct {
@@ -87,9 +108,9 @@ type Leg struct {
 	BoughtUSD   float64  `json:"bought_usd"`
 	SoldUSD     float64  `json:"sold_usd"`
 	SettledUSD  float64  `json:"settled_usd"`
-	FeesUSD     float64  `json:"fees_usd"`
+	FeesUSD     float64  `json:"fees_usd"` // recorded fees only
 	OpenValue   float64  `json:"open_value_usd"`
-	PnLUSD      float64  `json:"pnl_usd"`
+	PnLUSD      float64  `json:"pnl_usd"` // gross of modelled fees
 	ReturnPct   float64  `json:"return_pct"`
 	EntryPrice  float64  `json:"avg_entry"`
 	ExitPrice   float64  `json:"avg_exit,omitempty"`
@@ -100,15 +121,23 @@ type Leg struct {
 	Resolved    *float64 `json:"resolved,omitempty"`
 	// EdgeAtEntry = resolution payout - entry price (Polymarket, resolved).
 	EdgeAtEntry *float64 `json:"edge_at_entry,omitempty"`
-	firstAt     int64
-	lastAt      int64
-	soldShares  float64
-	soldValue   float64 // Σ fill price × shares sold
-	entryValue  float64 // Σ fill price × shares bought
-	entryShares float64
+	// ModelledFeesUSD is the part of the leg's cost that was estimated from
+	// the market's fee schedule because the fills recorded none. PnLNetUSD
+	// subtracts it from the gross PnL above.
+	ModelledFeesUSD float64 `json:"modelled_fees_usd,omitempty"`
+	PnLNetUSD       float64 `json:"pnl_net_usd"`
+	firstAt         int64
+	lastAt          int64
+	soldShares      float64
+	soldValue       float64 // Σ fill price × shares sold
+	entryValue      float64 // Σ fill price × shares bought
+	entryShares     float64
 	// unknownShares: a buy's share count is missing, so prices per share
 	// can't be derived.
 	unknownShares bool
+	feeRate       float64
+	feeExp        float64
+	feeKnown      bool
 }
 
 type Failure struct {
@@ -138,7 +167,12 @@ type Analysis struct {
 	// position instead of being counted as a loss.
 	SettledPnLUSD    float64  `json:"settled_pnl_usd"`
 	ReturnPct        float64  `json:"return_pct"`
-	FeesUSD          float64  `json:"fees_usd"`
+	FeesUSD          float64  `json:"fees_usd"` // recorded + modelled
+	RecordedFeesUSD  float64  `json:"recorded_fees_usd"`
+	ModelledFeesUSD  float64  `json:"modelled_fees_usd"`
+	FeeSource        string   `json:"fee_source"` // recorded | modelled | mixed | none
+	FeeAssumed       int      `json:"fee_assumed_fills,omitempty"`
+	PnLNetUSD        float64  `json:"pnl_net_usd"` // PnLUSD minus modelled fees
 	FeesPctPrincipal float64  `json:"fees_pct_of_principal"`
 	Venues           []string `json:"venues"`
 	Legs             []Leg    `json:"legs"`
@@ -246,7 +280,8 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 		l := legs[token]
 		if l == nil {
 			m := market(nodeMarket[token], token)
-			l = &Leg{Token: token, Venue: m.Venue, Label: m.Label, Exit: "none", Resolved: m.Resolved}
+			l = &Leg{Token: token, Venue: m.Venue, Label: m.Label, Exit: "none", Resolved: m.Resolved,
+				feeRate: m.FeeRate, feeExp: m.FeeExponent, feeKnown: m.FeeKnown || m.FeeRate > 0}
 			legs[token] = l
 			order = append(order, token)
 		}
@@ -270,8 +305,9 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 		}
 	}
 	var pending, failed []miramarket.RunTrade
-	assumed := 0
+	assumedCost := 0
 	autosold := []string{}
+	recordedFeeLines, modelledFills, assumedFeeFills := 0, 0, 0
 	for _, t := range trades {
 		l := leg(t.TokenID)
 		tr := Trade{At: msTime(t.At), AtMs: t.At, Node: t.NodeKey, Leg: l.Label, Venue: l.Venue, Side: t.Side, Status: t.Status,
@@ -291,7 +327,7 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 			if amt, ok := atomicUSD(t.IntentAmountAtomic); ok && t.Side == "buy" && soldLater[t.TokenID] > t.At {
 				t.CostBasisUSD = &amt
 				tr.Note = strings.TrimSpace(tr.Note + " still pending, but its shares were sold later: cost taken from the order amount")
-				assumed++
+				assumedCost++
 				break
 			}
 			pending = append(pending, t)
@@ -307,7 +343,20 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 			l.firstAt = t.At
 		}
 		l.lastAt = t.At
-		l.FeesUSD += f(t.FeePaidUSD)
+		recorded := f(t.FeePaidUSD)
+		l.FeesUSD += recorded
+		if recorded != 0 {
+			recordedFeeLines++
+		} else if fee, wasAssumed, ok := l.fillFee(f(t.FillPriceUSD), t.ShareSize); ok {
+			// The demo executor records no fee. Price it from the market's own
+			// schedule, or the conservative builder-only rate when it is unknown.
+			tr.FeeUSD, tr.FeeModelled, tr.FeeAssumed = round(fee, 5), true, wasAssumed
+			l.ModelledFeesUSD += fee
+			modelledFills++
+			if wasAssumed {
+				assumedFeeFills++
+			}
+		}
 		if t.Side == "sell" {
 			tr.USD = round(f(t.ProceedsUSD), 6)
 			l.SoldUSD += f(t.ProceedsUSD)
@@ -338,7 +387,11 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 		l := leg(s.TokenID)
 		addNode(l, s.NodeKey)
 		l.SettledUSD += f(s.ProceedsUSD)
-		l.FeesUSD += f(s.FeePaidUSD)
+		settledFee := f(s.FeePaidUSD)
+		l.FeesUSD += settledFee
+		if settledFee != 0 {
+			recordedFeeLines++
+		}
 		switch held := l.Shares - l.soldShares; {
 		case l.soldShares > 0:
 		case s.FillPriceUSD != nil:
@@ -394,6 +447,7 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 			l.MovePct = round((l.ExitPrice/l.EntryPrice-1)*100, 2)
 		}
 		l.PnLUSD = l.SoldUSD + l.SettledUSD + l.OpenValue - l.BoughtUSD - l.FeesUSD
+		l.PnLNetUSD = l.PnLUSD - l.ModelledFeesUSD
 		if l.BoughtUSD > 0 {
 			l.ReturnPct = round(l.PnLUSD/l.BoughtUSD*100, 2)
 		}
@@ -402,8 +456,10 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 		}
 		a.CashFlowPnLUSD += l.SoldUSD + l.SettledUSD - l.BoughtUSD - l.FeesUSD
 		a.OpenValueUSD += l.OpenValue
-		a.FeesUSD += l.FeesUSD
-		for _, p := range []*float64{&l.BoughtUSD, &l.SoldUSD, &l.SettledUSD, &l.FeesUSD, &l.OpenValue, &l.PnLUSD, &l.EntryPrice, &l.ExitPrice} {
+		a.FeesUSD += l.FeesUSD + l.ModelledFeesUSD
+		a.RecordedFeesUSD += l.FeesUSD
+		a.ModelledFeesUSD += l.ModelledFeesUSD
+		for _, p := range []*float64{&l.BoughtUSD, &l.SoldUSD, &l.SettledUSD, &l.FeesUSD, &l.OpenValue, &l.PnLUSD, &l.ModelledFeesUSD, &l.PnLNetUSD, &l.EntryPrice, &l.ExitPrice} {
 			*p = round(*p, 6)
 		}
 		l.Shares = round(l.Shares, 6)
@@ -417,10 +473,16 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 	a.CashFlowPnLUSD = round(a.CashFlowPnLUSD, 6)
 	a.OpenValueUSD = round(a.OpenValueUSD, 6)
 	a.FeesUSD = round(a.FeesUSD, 6)
+	a.RecordedFeesUSD = round(a.RecordedFeesUSD, 6)
+	a.ModelledFeesUSD = round(a.ModelledFeesUSD, 6)
 	a.PnLUSD = a.CashFlowPnLUSD + a.OpenValueUSD
 	if d.RealizedPnlUSD != nil {
 		a.PnLUSD = *d.RealizedPnlUSD + a.OpenValueUSD
 	}
+	// PnL net of the fees we had to model: the recorded figure is gross of
+	// them (recorded fees are already in the cash flow, modelled ones are not).
+	a.FeeSource = feeSource(recordedFeeLines, modelledFills)
+	a.FeeAssumed = assumedFeeFills
 	// Settled P&L excludes the open legs' unrealized part. Their cost stays
 	// with the position, so cash spent on a still-open leg never reads as a
 	// realized loss.
@@ -444,6 +506,7 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 		a.SettledPnLUSD = round(a.PnLUSD-(a.OpenValueUSD-openCost), 6)
 	}
 	a.PnLUSD = round(a.PnLUSD, 6)
+	a.PnLNetUSD = round(a.PnLUSD-a.ModelledFeesUSD, 6)
 	if a.PrincipalUSD > 0 {
 		a.ReturnPct = round(a.PnLUSD/a.PrincipalUSD*100, 2)
 		a.FeesPctPrincipal = round(a.FeesUSD/a.PrincipalUSD*100, 2)
@@ -459,10 +522,42 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 		a.Failure = &Failure{Node: run.FailedNodeKey, Message: msg, Category: Classify(msg)}
 	}
 	a.Findings = findings(a, pending, failed, autosold)
-	if assumed > 0 {
-		a.Findings = append(a.Findings, fmt.Sprintf("%d buy(s) never confirmed but their shares were sold later. Their cost is taken from the order amount, so this PnL is an estimate.", assumed))
+	if assumedCost > 0 {
+		a.Findings = append(a.Findings, fmt.Sprintf("%d buy(s) never confirmed but their shares were sold later. Their cost is taken from the order amount, so this PnL is an estimate.", assumedCost))
 	}
 	return a
+}
+
+// fillFee returns the USD fee for one Polymarket fill: shares × rate ×
+// p(1−p)^exponent from the market's own schedule, plus Miramarket's builder
+// fee on the notional. It reuses polymarket.Market.TakerFee, the helper
+// preflight and backtest price a market with. ok is false when the fill has no
+// usable price/shares or is not a Polymarket fill; assumed reports that the
+// schedule was unknown, so only the conservative builder rate could be charged.
+func (l *Leg) fillFee(price, shares float64) (fee float64, assumed, ok bool) {
+	if l.Venue != "polymarket" || price <= 0 || shares <= 0 {
+		return 0, false, false
+	}
+	notional := price * shares
+	pm := polymarket.Market{FeeRate: l.feeRate, FeeExponent: l.feeExp}
+	fee = notional*pm.TakerFee(price) + notional*polymarket.BuilderFeeRate
+	return fee, !l.feeKnown, true
+}
+
+// feeSource classifies how a run's fees were obtained. A run with fills but
+// no recorded fee and no model (a non-Polymarket venue) says "none": there is
+// no fee information, and nothing claims to have estimated one.
+func feeSource(recorded, modelled int) string {
+	switch {
+	case modelled > 0 && recorded > 0:
+		return FeeSourceMixed
+	case modelled > 0:
+		return FeeSourceModelled
+	case recorded > 0:
+		return FeeSourceRecorded
+	default:
+		return FeeSourceNone
+	}
 }
 
 func atomicUSD(s string) (float64, bool) {
@@ -555,18 +650,28 @@ func findings(a *Analysis, pending, failed []miramarket.RunTrade, autosold []str
 	if len(failed) > 0 && a.Failure == nil {
 		out = append(out, fmt.Sprintf("%d trade(s) failed during the run.", len(failed)))
 	}
+	net := a.PnLNetUSD
 	if a.FeesUSD > 0 && a.PrincipalUSD > 0 {
 		s := fmt.Sprintf("Fees were %s (%.1f%% of principal)", usd(a.FeesUSD), a.FeesPctPrincipal)
 		switch {
-		case a.PnLUSD < 0 && a.FeesUSD >= -a.PnLUSD*0.5:
-			s += fmt.Sprintf(", %.0f%% of the loss: before fees the run was %s", math.Min(100, a.FeesUSD/-a.PnLUSD*100), signed(a.PnLUSD+a.FeesUSD))
-		case a.PnLUSD > 0:
-			s += fmt.Sprintf(", %.0f%% of gross profit", a.FeesUSD/(a.PnLUSD+a.FeesUSD)*100)
+		case net < 0 && a.FeesUSD >= -net*0.5:
+			s += fmt.Sprintf(", %.0f%% of the loss: before fees the run was %s", math.Min(100, a.FeesUSD/-net*100), signed(net+a.FeesUSD))
+		case net > 0:
+			s += fmt.Sprintf(", %.0f%% of gross profit", a.FeesUSD/(net+a.FeesUSD)*100)
 		}
 		out = append(out, s+".")
 		if a.FeesPctPrincipal > 3 && a.PrincipalUSD < 20 {
 			out = append(out, "On a small principal, fees and per-order minimums dominate. Fewer, larger orders cut that drag.")
 		}
+	}
+	switch a.FeeSource {
+	case FeeSourceModelled:
+		out = append(out, fmt.Sprintf("The fills recorded no fee, so %s was modelled from the market's schedule at the fill price; net PnL subtracts it.", usd(a.ModelledFeesUSD)))
+	case FeeSourceMixed:
+		out = append(out, fmt.Sprintf("Some fills recorded no fee, so %s was modelled from the market's schedule at the fill price; net PnL subtracts it.", usd(a.ModelledFeesUSD)))
+	}
+	if a.FeeAssumed > 0 {
+		out = append(out, fmt.Sprintf("%d fill(s) were on a market with no known fee schedule; the fee is assumed to be the 0.1%% builder fee only, so the cost may be understated.", a.FeeAssumed))
 	}
 	if len(autosold) > 0 {
 		out = append(out, fmt.Sprintf("Capital moved between legs: %s was auto-sold to fund the next leg, which adds a round trip of fees and spread.", strings.Join(dedupe(autosold), ", ")))
