@@ -243,6 +243,7 @@ The scanner runs in the background, every 15 minutes by default, and fills the *
 | `funding` | Lead | Perps with over $10M of open interest and funding at least 2.5σ from its 30-day mean and above 20% APR. |
 | `basis` | Lead | A Base stock token and the same ticker's HIP-3 perp, long token / short perp, when positive funding clears a 29 bps round trip inside 30 days. A token-vs-perp gap over 100 bps is flagged as an entry wait. |
 | `news_lag` | Lead | A burst of news on a liquid market whose price hasn't moved. |
+| `catalyst` | Lead | A liquid market that resolves within 72 hours after a scheduled, important event (FOMC, a FRED release, earnings) while YES hasn't moved more than 2 points in a week. One row per market, against its nearest event; the event's "Moves" line can name the question but never filters it. |
 | `flow` | Lead | Unusual whale trades from the Flow scanner. |
 
 </details>

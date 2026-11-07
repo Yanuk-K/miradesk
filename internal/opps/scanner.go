@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Yanuk-K/miradesk/internal/calendar"
 	"github.com/Yanuk-K/miradesk/internal/flow"
 	"github.com/Yanuk-K/miradesk/internal/links"
 	"github.com/Yanuk-K/miradesk/internal/markets"
@@ -26,6 +28,9 @@ type Scanner struct {
 	Markets *markets.Hub
 	// News searches recent news (research.Hub.GoogleNews); optional.
 	News func(ctx context.Context, query string, days int) ([]research.Item, error)
+	// Calendar supplies the scheduled events the catalyst scanner needs;
+	// optional, and without it that kind is skipped.
+	Calendar *calendar.Calendar
 	// FeeRate is the per-side fee observed on the account's Polymarket
 	// fills; the builder fee is used when nil or out of range.
 	FeeRate func(ctx context.Context) float64
@@ -126,7 +131,8 @@ func (s *Scanner) Scan(ctx context.Context, kinds []string) (Summary, error) {
 	}
 
 	var events []polymarket.Event
-	if want(KindSumToOne) || want(KindLadder) || want(KindLongshot) || want(KindCrypto) || want(KindNewsLag) || want(KindCross) || want(KindLogical) {
+	wantCatalyst := want(KindCatalyst) && s.Calendar != nil
+	if want(KindSumToOne) || want(KindLadder) || want(KindLongshot) || want(KindCrypto) || want(KindNewsLag) || want(KindCross) || want(KindLogical) || wantCatalyst {
 		n := s.Events
 		if n <= 0 {
 			n = 200
@@ -137,6 +143,9 @@ func (s *Scanner) Scan(ctx context.Context, kinds []string) (Summary, error) {
 				if want(k) {
 					sum.Errors[k] = "polymarket events: " + err.Error()
 				}
+			}
+			if wantCatalyst {
+				sum.Errors[KindCatalyst] = "polymarket events: " + err.Error()
 			}
 		}
 		sum.Events = len(events)
@@ -173,6 +182,27 @@ func (s *Scanner) Scan(ctx context.Context, kinds []string) (Summary, error) {
 			wg.Add(1)
 			go func() { defer wg.Done(); set(KindNewsLag, s.newsLag(ctx, events, now), nil) }()
 		}
+		if wantCatalyst {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				os, err := s.catalyst(ctx, events, now)
+				if err != nil {
+					mu.Lock()
+					if src, ok := err.(sourceErrors); ok {
+						for k, msg := range src {
+							sum.Errors[KindCatalyst+":"+k] = msg
+						}
+					} else {
+						sum.Errors[KindCatalyst] = err.Error()
+					}
+					mu.Unlock()
+				}
+				// Partial calendar failures still leave the events that
+				// came back, so the hits are recorded even with the error.
+				set(KindCatalyst, os, nil)
+			}()
+		}
 	}
 	if want(KindFlow) {
 		wg.Add(1)
@@ -206,8 +236,19 @@ func (s *Scanner) Scan(ctx context.Context, kinds []string) (Summary, error) {
 			keep = append(keep, os[i].ID)
 		}
 		sum.Found[kind] = len(keep)
-		if n, err := s.Repo.Store.ExpireOpportunities(ctx, kind, keep); err == nil {
-			sum.Expired += n
+		// A partial scan must not expire leads it could not look for: a
+		// calendar source error keeps the kind's previous rows alive.
+		partial := false
+		for k := range sum.Errors {
+			if k == kind || strings.HasPrefix(k, kind+":") {
+				partial = true
+				break
+			}
+		}
+		if !partial {
+			if n, err := s.Repo.Store.ExpireOpportunities(ctx, kind, keep); err == nil {
+				sum.Expired += n
+			}
 		}
 	}
 	if len(sum.Errors) == 0 {
@@ -367,6 +408,45 @@ func (s *Scanner) basis(ctx context.Context, now time.Time) ([]Opportunity, erro
 		return nil, err
 	}
 	return Basis(rows, now), nil
+}
+
+// sourceErrors carries per-source calendar failures together with the events
+// that did come back, so the scan can report each source and still keep the
+// partial hits.
+type sourceErrors map[string]string
+
+func (e sourceErrors) Error() string {
+	keys := make([]string, 0, len(e))
+	for k := range e {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+": "+e[k])
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (s *Scanner) catalyst(ctx context.Context, events []polymarket.Event, now time.Time) ([]Opportunity, error) {
+	if s.Calendar == nil {
+		return nil, nil
+	}
+	// Only external, scheduled, public events. The calendar also carries the
+	// desk's own bookkeeping -- a tracked thesis's deadline, a market's own
+	// resolution time -- and matching a market to its own deadline is the desk
+	// talking to itself: the first live scan put "Deadline: ... blockade" at the
+	// top of the inbox, which is a thesis about a market, not news.
+	evs, errs := s.Calendar.Events(ctx, catalystEventHorizonDays, []string{calendar.KindMacro, calendar.KindFOMC, calendar.KindEarnings})
+	var ms []polymarket.Market
+	for i := range events {
+		ms = append(ms, events[i].Markets...)
+	}
+	out := Catalyst(evs, ms, now)
+	if len(errs) > 0 {
+		return out, sourceErrors(errs)
+	}
+	return out, nil
 }
 
 func (s *Scanner) newsLag(ctx context.Context, events []polymarket.Event, now time.Time) []Opportunity {

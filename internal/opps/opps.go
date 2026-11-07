@@ -12,6 +12,8 @@
 //   - basis: long the Base stock token, short the same ticker's HIP-3 perp,
 //     collecting positive funding while the price move cancels (basis.go).
 //   - news_lag: a burst of fresh news on a liquid market whose price is flat.
+//   - catalyst: a liquid market that resolves just after an important
+//     scheduled event without having moved for it (catalyst.go).
 //   - flow: an unusual large trade (fresh or concentrated wallet, big share
 //     of the day's volume) on a non-sports market.
 //   - logical: markets in different events whose LLM-labelled relation
@@ -47,6 +49,7 @@ const (
 	KindFunding  = "funding"
 	KindBasis    = "basis"
 	KindNewsLag  = "news_lag"
+	KindCatalyst = "catalyst"
 	KindFlow     = "flow"
 	KindCross    = "cross_venue"
 	KindLogical  = "logical"
@@ -58,12 +61,12 @@ const (
 	StatusExpired   = "expired"  // the last scan didn't find it again
 )
 
-var Kinds = []string{KindSumToOne, KindLadder, KindLogical, KindCarry, KindCrypto, KindLongshot, KindFunding, KindBasis, KindNewsLag, KindFlow, KindCross}
+var Kinds = []string{KindSumToOne, KindLadder, KindLogical, KindCarry, KindCrypto, KindLongshot, KindFunding, KindBasis, KindNewsLag, KindCatalyst, KindFlow, KindCross}
 
 var KindLabels = map[string]string{
 	KindSumToOne: "Sum-to-one arbitrage", KindLadder: "Ladder mispricing", KindCrypto: "Crypto price vs perp model",
 	KindLongshot: "Longshot NO yield", KindFunding: "Funding extreme", KindBasis: "Stock vs perp carry",
-	KindNewsLag: "News without a price move", KindFlow: "Unusual flow",
+	KindNewsLag: "News without a price move", KindCatalyst: "Scheduled-event catalyst", KindFlow: "Unusual flow",
 	KindCross: "Polymarket vs Kalshi", KindLogical: "Linked-market arbitrage", KindCarry: "Settlement carry",
 }
 

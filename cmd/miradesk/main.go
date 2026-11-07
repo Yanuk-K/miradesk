@@ -111,7 +111,7 @@ func build(cfg config.Config) (*app, error) {
 	oppRepo := &opps.Repo{Store: st}
 	kc := kalshi.New(h)
 	labeler := &links.Labeler{LLM: lc, Model: cfg.LLMFastModel, Store: st}
-	oppScan := &opps.Scanner{Repo: oppRepo, Markets: mk, News: rh.GoogleNews, Every: cfg.OppsInterval, Kalshi: kc, Links: labeler,
+	oppScan := &opps.Scanner{Repo: oppRepo, Markets: mk, News: rh.GoogleNews, Every: cfg.OppsInterval, Kalshi: kc, Links: labeler, Calendar: cal,
 		FeeRate: func(ctx context.Context) float64 { // what the account's live Polymarket fills paid
 			if r, n := book.FeeRate(ctx, "polymarket"); n > 0 {
 				return r
