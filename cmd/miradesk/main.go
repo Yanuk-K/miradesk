@@ -120,7 +120,7 @@ func build(cfg config.Config) (*app, error) {
 		}}
 	ag := agent.New(agent.Deps{LLM: lc, Model: cfg.LLMModel, FastModel: cfg.LLMFastModel, MaxSteps: cfg.AgentMaxSteps, MaxTokens: cfg.LLMMaxTokens,
 		Markets: mk, Research: rh, Scorer: scorer, Store: st, Miramarket: mm, Runs: book, Account: acct, Theses: theses, ThesisMonitor: monitor, Opps: oppRepo, OppScanner: oppScan, Calendar: cal, Kalshi: kc, Links: labeler, Jev: jev, PublicURL: cfg.PublicURL,
-		FRED: fc, SEC: sc,
+		FRED: fc, SEC: sc, BankrollUSD: cfg.BankrollUSD,
 		Widgets: agent.WidgetInfos((&widgets.Server{}).Catalog(), func(e widgets.CatalogEntry) agent.WidgetInfo {
 			return agent.WidgetInfo{ID: e.ID, Name: e.Name, Desc: e.Description, W: e.W, H: e.H, Params: e.Params}
 		})})

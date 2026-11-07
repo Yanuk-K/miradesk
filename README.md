@@ -346,6 +346,7 @@ Everything is set through environment variables or `.env`. See [`.env.example`](
 | Miramarket | `MIRAMARKET_CLI`, `MIRAMARKET_CONFIG_DIR`, `MIRAMARKET_API_URL`, `MIRAMARKET_WEB_URL` | `MIRAMARKET_CLI` defaults to `miramarket-cli` and can also be e.g. `node /path/to/miramarket-cli/bin/run.js`. Other `MIRAMARKET_*` variables pass through to the CLI unchanged. |
 | Server | `MMR_ADDR`, `MMR_PUBLIC_URL`, `MMR_API_KEYS`, `MMR_CORS_ORIGINS`, `MMR_DATA_DIR`, `MMR_ENV_FILE`, `MMR_LOG_LEVEL` | Binds `127.0.0.1:7070` by default. Set `MMR_API_KEYS` before binding beyond loopback. A relative `MMR_DATA_DIR` resolves against the `.env` folder. |
 | Background jobs | `MMR_WATCH_INTERVAL_MINUTES` (default 60), `MMR_OPPS_INTERVAL_MINUTES` (default 15) | Sentiment watchlist and opportunity scanner intervals. `0` turns a job off. |
+| Position sizing | `MMR_BANKROLL_USD` (default 250) | Bankroll the forecast sizes from when neither `thesis_forecast`'s `bankroll_usd` nor a connected Miramarket account supplies one. `sizing.usd` is quarter Kelly on a probability shrunk halfway to the market, capped at 10% of this book and 10% of the market's liquidity; below the venue minimum it skips instead of rounding up. |
 
 ## Agent protocol & API
 

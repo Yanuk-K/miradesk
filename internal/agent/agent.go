@@ -75,6 +75,9 @@ type Deps struct {
 	FRED          *fred.Client
 	SEC           *sec.Client
 	PublicURL     string
+	// BankrollUSD is the desk's own book for position sizing when the caller
+	// gives none and no live Miramarket cash is available (config default 250).
+	BankrollUSD float64
 }
 
 type Agent struct {

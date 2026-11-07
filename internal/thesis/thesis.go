@@ -131,8 +131,8 @@ type Thesis struct {
 	// FeeSource says where it came from (market | observed).
 	FeeSide   float64 `json:"fee_per_side,omitempty"`
 	FeeSource string  `json:"fee_source,omitempty"`
-	PExt    float64  `json:"p_extremized"`           // log-odds × √3, kept for calibration
-	IQR     float64  `json:"samples_iqr"`
+	PExt      float64 `json:"p_extremized"` // log-odds × √3, kept for calibration
+	IQR       float64 `json:"samples_iqr"`
 
 	PMarket     float64 `json:"p_market"` // YES mid at forecast time
 	AskYes      float64 `json:"ask_yes"`

@@ -57,7 +57,7 @@ func strategyTools() []*Tool {
 	return []*Tool{
 		{
 			Name: "strategy_create", Label: "Building Miramarket strategy",
-			Description: "Create (or replace) a Miramarket strategy and save it locally as a draft. Prefer `spec` (compact: entry gates, legs, tiered take-profits, stop-loss, time exit) which compiles into a valid ConditionalActionStrategy graph with real market ids. Use `graph` only for advanced hand-built graphs. Returns the strategy id, a plain-English flow, validation errors/warnings and estimated capital per action.",
+			Description: "Create (or replace) a Miramarket strategy and save it locally as a draft. Prefer `spec` (compact: entry gates, legs, tiered take-profits, stop-loss, time exit) which compiles into a valid ConditionalActionStrategy graph with real market ids. Use `graph` only for advanced hand-built graphs. `principal_usd` is required: take it from the thesis_forecast for this market, whose `sizing.usd` is the quarter-Kelly size on a shrunk probability (capped at 10% of bankroll and 10% of the market's liquidity), not a fixed default. If the user asks to post without a forecast, run thesis_forecast first, and never post when its sizing is skipped. Returns the strategy id, a plain-English flow, validation errors/warnings and estimated capital per action.",
 			Schema: schema(nil, map[string]string{"spec": specSchema, "graph": `{"type":"object","description":"Raw ConditionalActionStrategy JSON (advanced)"}`,
 				"name": "string|Display name (defaults to spec.name)", "replace_id": "string|Existing local strategy id to overwrite",
 				"user_request": "string|The user's own words describing the strategy (used to resolve free-text markets with Jev and to critic-check the result)",

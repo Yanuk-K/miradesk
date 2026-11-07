@@ -188,15 +188,19 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 		t.Flags = append(t.Flags, "CONFLICT with the deterministic barrier model: "+note)
 	}
 	if t.Side != "PASS" {
-		cost := t.AskYes
-		if t.Side == "NO" {
-			cost = t.AskNo
-		}
-		var note string
-		t.SizeUSD, note = Size(t.Kelly, o.Bankroll, m.Liquidity, cost*(1+o.FeeRate))
-		t.SizeUSD = round(t.SizeUSD, 2)
-		if note != "" {
-			t.Flags = append(t.Flags, note)
+		// One sizing path. Size() was a second, more generous rule (2% of
+		// liquidity, a $1 floor, full Kelly on an unshrunk probability) and the
+		// two disagreed inside one response: size_usd $14.40 next to
+		// sizing.usd 0, skipped for being under the $25 minimum. A skipped
+		// sizing means do not post, and it must not leave a postable size
+		// behind it for a caller to pick up.
+		rec := Recommend(t, o.Bankroll)
+		t.SizeUSD = round(rec.USD, 2)
+		// Kelly is reported as the fraction actually staked, which is the raw
+		// Kelly divided by the divisor and computed on the shrunk probability.
+		t.Kelly = round(rec.Kelly/rec.KellyDivisor, 4)
+		if rec.Reason != "" {
+			t.Flags = append(t.Flags, rec.Reason)
 		}
 	}
 
@@ -205,7 +209,12 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	if err := p.redTeam(ctx, t, m); err != nil {
 		t.Flags = append(t.Flags, "red team failed: "+err.Error())
 	}
-	t.SuggestedSpec = SuggestSpec(t, t.SizeUSD)
+	// No postable size means no postable strategy: a spec carrying $0 would be
+	// rejected by the validator, and one carrying a size the sizing declined
+	// would quietly undo the decision.
+	if t.SizeUSD > 0 {
+		t.SuggestedSpec = SuggestSpec(t, t.SizeUSD)
+	}
 	return t, nil
 }
 

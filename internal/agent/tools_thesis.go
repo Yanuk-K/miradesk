@@ -26,7 +26,7 @@ func thesisTools() []*Tool {
 				"claim":          "string|The user's thesis in their own words (optional; evaluated, not assumed)",
 				"days":           "integer|Evidence lookback in days (default 14)",
 				"rounds":         "integer|Samples per model and view (default 1 → 4 samples; 2 for important calls)",
-				"bankroll_usd":   "number|Bankroll for Kelly sizing (default: your Miramarket cash when connected)",
+				"bankroll_usd":   "number|Bankroll for quarter-Kelly sizing (default: your Miramarket cash when connected, else MMR_BANKROLL_USD, 250)",
 				"min_edge":       "number|Minimum edge per $1 share after fees to take a side (default 0.03)",
 				"new":            "boolean|Start a new thesis even if one is open on this market",
 			}),
@@ -137,6 +137,11 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 		}
 		cancel()
 	}
+	if bankroll <= 0 {
+		// No explicit bankroll and no connected account: fall back to the
+		// configured desk bankroll so sizing still says what it would post.
+		bankroll, bankNote = d.BankrollUSD, "configured desk bankroll"
+	}
 	var prev *thesis.Thesis
 	if !a.New {
 		if open, err := d.Theses.List(c.Ctx, thesis.Open, 500); err == nil {
@@ -188,6 +193,7 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 		"p_extremized": t.PExt, "samples_iqr": t.IQR, "p_market": t.PMarket, "blend_weight_on_model": t.BlendWeight, "p_blend": t.PBlend,
 		"ask_yes": t.AskYes, "ask_no": t.AskNo, "fee": feeNote, "fee_per_side": t.FeeSide, "fee_source": t.FeeSource,
 		"side": t.Side, "edge_yes": t.EdgeYes, "edge_no": t.EdgeNo, "edge": t.Edge,
+		"sizing":                   thesis.Recommend(t, bankroll),
 		"return_to_resolution_pct": t.ReturnPct, "annualized_pct": t.AnnualizedPct, "days_left": t.DaysLeft,
 		"quarter_kelly_fraction": t.Kelly, "size_usd": t.SizeUSD, "flags": t.Flags, "risks": t.Risks, "kill_criteria": t.KillCriteria,
 		"invalidations": t.Invalidations, "catalysts": t.Catalysts, "samples": sampleRows(t), "evidence_items": len(t.Evidence)}

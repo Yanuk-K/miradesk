@@ -55,6 +55,12 @@ type Config struct {
 	FREDAPIKey   string // optional: full FRED search + series metadata
 	SECUserAgent string // SEC EDGAR requires "Name email@example.com"
 
+	// BankrollUSD is the book position sizing works from when neither the
+	// caller nor a connected Miramarket account supplies one. Conservative by
+	// default: sizing a demo-size desk as if it had a large book would post
+	// orders the desk cannot fund.
+	BankrollUSD float64
+
 	WatchInterval time.Duration
 	OppsInterval  time.Duration // opportunity scanner; 0 disables
 	LogLevel      string
@@ -97,6 +103,8 @@ func Load() Config {
 		MiramarketAPIURL:    strings.TrimRight(env("MIRAMARKET_API_URL", "https://api.miramarket.org"), "/"),
 		MiramarketAppURL:    strings.TrimRight(env("MIRAMARKET_WEB_URL", "https://app.miramarket.org"), "/"),
 
+		BankrollUSD: envFloat("MMR_BANKROLL_USD", 250),
+
 		TypesafeKey:   env("TYPESAFE_API_KEY", ""),
 		TypesafeModel: env("TYPESAFE_MODEL", "jev-latest"),
 
@@ -123,6 +131,13 @@ func env(k, def string) string {
 func envInt(k string, def int) int {
 	if n, err := strconv.Atoi(env(k, "")); err == nil {
 		return n
+	}
+	return def
+}
+
+func envFloat(k string, def float64) float64 {
+	if f, err := strconv.ParseFloat(env(k, ""), 64); err == nil {
+		return f
 	}
 	return def
 }
