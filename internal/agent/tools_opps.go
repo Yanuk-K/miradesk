@@ -3,10 +3,17 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/Yanuk-K/miradesk/internal/opps"
 )
+
+// maxKindShare caps any one kind's share of the rows a list or scan shows (see
+// opps.MaxKindShare). It is a display cap: matched counts and the stored inbox
+// still include everything.
+const maxKindShare = opps.MaxKindShare
 
 func oppTools() []*Tool {
 	return []*Tool{{
@@ -107,19 +114,35 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 			keep = append(keep, o)
 			used += len(b)
 		}
-		out := map[string]any{"count": len(keep), "matched": matched, "limit": a.Limit,
-			"has_more": len(keep) < matched || cut, "opportunities": compactOpps(keep)}
-		if len(keep) > 0 {
+		// An explicit kind filter is the owner asking for that kind, so it is
+		// also how the rows the share cap hides stay reachable; don't cap it.
+		kept, omitted := keep, map[string]int{}
+		if len(kinds) == 0 {
+			kept, omitted = opps.CapByKind(keep, maxKindShare, a.Limit)
+		}
+		out := map[string]any{"count": len(kept), "matched": matched, "limit": a.Limit,
+			"has_more": len(kept) < matched || cut, "opportunities": compactOpps(kept)}
+		if len(kept) > 0 {
+			// The offset advances over the rows that were selected, including
+			// any the cap dropped, so paging doesn't repeat a page.
 			out["next_offset"] = a.Offset + len(keep)
 		}
+		var notes []string
 		if cut {
-			out["note"] = "The reply stopped at the payload size cap. Narrow it with kind, min_score, a smaller limit, or offset."
+			notes = append(notes, "The reply stopped at the payload size cap. Narrow it with kind, min_score, a smaller limit, or offset.")
+		}
+		if len(omitted) > 0 {
+			out["omitted"] = omitted
+			notes = append(notes, capNote(omitted, kept))
+		}
+		if len(notes) > 0 {
+			out["note"] = strings.Join(notes, " ")
 		}
 		if s := c.A.d.OppScanner; s != nil {
 			out["last_scan"] = s.Last()
 		}
-		if len(keep) > 0 {
-			_ = c.Out.Table(c.Name("Opportunities"), "Scanner hits by score", opps.Rows(keep))
+		if len(kept) > 0 {
+			_ = c.Out.Table(c.Name("Opportunities"), "Scanner hits by score", opps.Rows(kept))
 			out["shown_to_user"] = true
 		} else {
 			out["note"] = "Nothing matches. Try status=all, a lower min_score, or action=scan."
@@ -145,11 +168,21 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		os, _ := repo.List(c.Ctx, []string{opps.StatusNew}, kinds, 15)
-		if len(os) > 0 {
-			_ = c.Out.Table(c.Name("Opportunities"), "Scanner hits by score", opps.Rows(os))
+		const topN = 15
+		os, _ := repo.List(c.Ctx, []string{opps.StatusNew}, kinds, topN)
+		kept, omitted := os, map[string]int{}
+		if len(kinds) == 0 {
+			kept, omitted = opps.CapByKind(os, maxKindShare, topN)
 		}
-		return map[string]any{"shown_to_user": len(os) > 0, "scan": sum, "top": compactOpps(os)}, nil
+		if len(kept) > 0 {
+			_ = c.Out.Table(c.Name("Opportunities"), "Scanner hits by score", opps.Rows(kept))
+		}
+		out := map[string]any{"shown_to_user": len(kept) > 0, "scan": sum, "top": compactOpps(kept)}
+		if len(omitted) > 0 {
+			out["omitted"] = omitted
+			out["note"] = capNote(omitted, kept)
+		}
+		return out, nil
 	}
 	return nil, fmt.Errorf("unknown action %q", a.Action)
 }
@@ -160,6 +193,52 @@ func compactOpps(os []opps.Opportunity) []map[string]any {
 		out = append(out, compactOpp(o))
 	}
 	return out
+}
+
+// capNote is the one-sentence disclosure for a reply the kind cap trimmed: what
+// was hidden and the filter that shows it. When even keeping the best row of
+// every kind cannot meet the share, the note says the cap was not met.
+func capNote(omitted map[string]int, kept []opps.Opportunity) string {
+	kinds := make([]string, 0, len(omitted))
+	total := 0
+	for k, n := range omitted {
+		kinds = append(kinds, k)
+		total += n
+	}
+	sort.Strings(kinds)
+	parts := make([]string, 0, len(kinds))
+	for _, k := range kinds {
+		parts = append(parts, fmt.Sprintf("%d %s", omitted[k], k))
+	}
+	noun, them := "rows", "them"
+	if total == 1 {
+		noun, them = "row", "it"
+	}
+	filter := "kind=" + strings.Join(kinds, ",")
+	if unmet := capUnmet(kept); unmet != "" {
+		return fmt.Sprintf("Omitted %s %s to keep one kind from taking over the inbox, but the %d%% cap cannot be met because too few kinds matched to fill it; see %s with %s.",
+			strings.Join(parts, ", "), noun, int(maxKindShare*100), them, filter)
+	}
+	return fmt.Sprintf("Omitted %s %s to keep one kind from taking over the inbox; see %s with %s.",
+		strings.Join(parts, ", "), noun, them, filter)
+}
+
+// capUnmet names a kind still above the share after capping, if any.
+func capUnmet(kept []opps.Opportunity) string {
+	if len(kept) == 0 {
+		return ""
+	}
+	counts := map[string]int{}
+	for _, o := range kept {
+		counts[o.Kind]++
+	}
+	worst, n := "", 0
+	for k, c := range counts {
+		if float64(c) > maxKindShare*float64(len(kept)) && (c > n || (c == n && k < worst)) {
+			worst, n = k, c
+		}
+	}
+	return worst
 }
 
 // compactOpp is one inbox row as the agent sees it.

@@ -104,6 +104,12 @@ func (s *Server) oppsTable(ctx context.Context, q query) (any, error) {
 			keep = append(keep, o)
 		}
 	}
+	// Match the tool's inbox: no kind takes more than its share of the table.
+	// An explicit kind filter is the owner asking for that kind, so show it
+	// whole (that is also how a row the cap hides stays reachable).
+	if q.s("kind", "") == "" {
+		keep, _ = opps.CapByKind(keep, opps.MaxKindShare, 0)
+	}
 	return opps.Rows(keep), nil
 }
 
