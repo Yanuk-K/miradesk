@@ -10,10 +10,10 @@ import (
 	"github.com/Yanuk-K/miradesk/internal/opps"
 )
 
-// maxKindShare caps any one kind's share of the rows a list or scan shows (see
-// opps.MaxKindShare). It is a display cap: matched counts and the stored inbox
-// still include everything.
-const maxKindShare = opps.MaxKindShare
+// maxGroupShare caps any one kind's, and any one subject's, share of the rows
+// a list or scan shows (see opps.MaxSharePerGroup). It is a display cap:
+// matched counts and the stored inbox still include everything.
+const maxGroupShare = opps.MaxSharePerGroup
 
 func oppTools() []*Tool {
 	return []*Tool{{
@@ -31,10 +31,12 @@ func oppTools() []*Tool {
 			"- logical: markets in different events whose relation (implies, exclusive, same, opposite; LLM-labelled once and cached) the books violate; a two-leg basket that pays at least $1. Check both rulebooks.\n" +
 			"- cross_venue: a Polymarket side cheaper than the same (or a linked) Kalshi question implies; a relative-value lead (Kalshi isn't tradable here).\n" +
 			"- settlement_carry: an outcome is proposed to UMA and still trades under 0.99 while the dispute window runs out; priced from the proposed side's asks after Polymarket's p(1-p) fee and Miramarket's 10 bps, with the expected settlement time. The risk is a dispute (2-4 day delay, can flip); check the proposal against the rules.\n" +
-			"action=list (filter by kind, min_score), get (one hit with legs, details and spec), scan (run now; kinds optional), dismiss (id, reason). Arbitrage hits are opportunities only after fees, depth and per-leg minimums; everything else is a lead for thesis_forecast (pass opportunity_id to link them).",
+			"Every row also has a subject (crypto, stocks, politics, geopolitics, economy, sports, culture, weather, other) derived from the market itself, not from the kind: a BTC ladder, a BTC whale and a BTC event are all crypto. Both kind and subject are capped at 40% of the inbox, so filter by subject (subject=crypto) or kind to see what a cap held back.\n" +
+			"action=list (filter by kind, subject, min_score), get (one hit with legs, details and spec), scan (run now; kinds and subject optional), dismiss (id, reason). Arbitrage hits are opportunities only after fees, depth and per-leg minimums; everything else is a lead for thesis_forecast (pass opportunity_id to link them).",
 		Schema: schema([]string{"action"}, map[string]string{
 			"action":    "string(list,get,scan,dismiss)|",
 			"kind":      "string|Comma-separated kinds (list, scan): sum_to_one, ladder, logical, settlement_carry, crypto_threshold, longshot, funding, basis, news_lag, catalyst, flow, cross_venue",
+			"subject":   "string|list, scan: only this subject (crypto, stocks, politics, geopolitics, economy, sports, culture, weather, other)",
 			"status":    "string|list: new (default), all, dismissed, forecast, expired",
 			"min_score": "number|list: minimum score 0-100",
 			"limit":     "integer|list: max rows (default 25)",
@@ -50,6 +52,7 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 	a, err := decode[struct {
 		Action   string  `json:"action"`
 		Kind     string  `json:"kind"`
+		Subject  string  `json:"subject"`
 		Status   string  `json:"status"`
 		MinScore float64 `json:"min_score"`
 		Limit    int     `json:"limit"`
@@ -85,6 +88,7 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		subject := strings.ToLower(strings.TrimSpace(a.Subject))
 		// Rows are added until the serialised payload nears the tool's char cap,
 		// so a client never receives a document cut mid-object. has_more and
 		// next_offset tell it how to ask for the rest.
@@ -93,6 +97,9 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 		matched, used, cut, skipped := 0, 0, false, 0
 		for _, o := range os {
 			if o.Score < a.MinScore {
+				continue
+			}
+			if subject != "" && !strings.EqualFold(o.SubjectOrOther(), subject) {
 				continue
 			}
 			matched++
@@ -114,11 +121,17 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 			keep = append(keep, o)
 			used += len(b)
 		}
-		// An explicit kind filter is the owner asking for that kind, so it is
-		// also how the rows the share cap hides stay reachable; don't cap it.
-		kept, omitted := keep, map[string]int{}
+		// An explicit kind or subject filter is the owner asking for that group,
+		// so it is also how the rows a cap hides stay reachable; don't cap the
+		// dimension that was filtered. Both caps still run when neither is set:
+		// crypto arrives as a longshot, a flow and a catalyst at once.
+		kept := keep
+		kindOmitted, subjectOmitted := map[string]int{}, map[string]int{}
 		if len(kinds) == 0 {
-			kept, omitted = opps.CapByKind(keep, maxKindShare, a.Limit)
+			kept, kindOmitted = opps.CapByKind(kept, maxGroupShare, a.Limit)
+		}
+		if subject == "" {
+			kept, subjectOmitted = opps.CapBySubject(kept, maxGroupShare, a.Limit)
 		}
 		out := map[string]any{"count": len(kept), "matched": matched, "limit": a.Limit,
 			"has_more": len(kept) < matched || cut, "opportunities": compactOpps(kept)}
@@ -131,9 +144,9 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 		if cut {
 			notes = append(notes, "The reply stopped at the payload size cap. Narrow it with kind, min_score, a smaller limit, or offset.")
 		}
-		if len(omitted) > 0 {
+		if omitted := mergeCounts(kindOmitted, subjectOmitted); len(omitted) > 0 {
 			out["omitted"] = omitted
-			notes = append(notes, capNote(omitted, kept))
+			notes = append(notes, capNote(kindOmitted, subjectOmitted, kept))
 		}
 		if len(notes) > 0 {
 			out["note"] = strings.Join(notes, " ")
@@ -169,18 +182,36 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 			return nil, err
 		}
 		const topN = 15
-		os, _ := repo.List(c.Ctx, []string{opps.StatusNew}, kinds, topN)
-		kept, omitted := os, map[string]int{}
+		subject := strings.ToLower(strings.TrimSpace(a.Subject))
+		n := topN
+		if subject != "" {
+			n = 300 // filter first, then take the top of the subject
+		}
+		os, _ := repo.List(c.Ctx, []string{opps.StatusNew}, kinds, n)
+		kept := os
+		if subject != "" {
+			filtered := make([]opps.Opportunity, 0, len(os))
+			for _, o := range os {
+				if strings.EqualFold(o.SubjectOrOther(), subject) {
+					filtered = append(filtered, o)
+				}
+			}
+			kept = filtered
+		}
+		kindOmitted, subjectOmitted := map[string]int{}, map[string]int{}
 		if len(kinds) == 0 {
-			kept, omitted = opps.CapByKind(os, maxKindShare, topN)
+			kept, kindOmitted = opps.CapByKind(kept, maxGroupShare, topN)
+		}
+		if subject == "" {
+			kept, subjectOmitted = opps.CapBySubject(kept, maxGroupShare, topN)
 		}
 		if len(kept) > 0 {
 			_ = c.Out.Table(c.Name("Opportunities"), "Scanner hits by score", opps.Rows(kept))
 		}
 		out := map[string]any{"shown_to_user": len(kept) > 0, "scan": sum, "top": compactOpps(kept)}
-		if len(omitted) > 0 {
+		if omitted := mergeCounts(kindOmitted, subjectOmitted); len(omitted) > 0 {
 			out["omitted"] = omitted
-			out["note"] = capNote(omitted, kept)
+			out["note"] = capNote(kindOmitted, subjectOmitted, kept)
 		}
 		return out, nil
 	}
@@ -195,55 +226,82 @@ func compactOpps(os []opps.Opportunity) []map[string]any {
 	return out
 }
 
-// capNote is the one-sentence disclosure for a reply the kind cap trimmed: what
-// was hidden and the filter that shows it. When even keeping the best row of
-// every kind cannot meet the share, the note says the cap was not met.
-func capNote(omitted map[string]int, kept []opps.Opportunity) string {
-	kinds := make([]string, 0, len(omitted))
+// capNote is the disclosure for a reply a cap trimmed: what was hidden and the
+// filter that shows it. Kinds and subjects are reported separately because
+// each is reachable through its own filter.
+func capNote(kindOmitted, subjectOmitted map[string]int, kept []opps.Opportunity) string {
+	var notes []string
+	if len(kindOmitted) > 0 {
+		notes = append(notes, groupNote(kindOmitted, "kind", "kinds",
+			groupShare(kept, func(o opps.Opportunity) string { return o.Kind })))
+	}
+	if len(subjectOmitted) > 0 {
+		notes = append(notes, groupNote(subjectOmitted, "subject", "subjects",
+			groupShare(kept, func(o opps.Opportunity) string { return o.SubjectOrOther() })))
+	}
+	return strings.Join(notes, " ")
+}
+
+// groupNote renders one cap's disclosure. unmet names a group still above the
+// share after capping, if any.
+func groupNote(omitted map[string]int, filter, plural, unmet string) string {
+	names := make([]string, 0, len(omitted))
 	total := 0
 	for k, n := range omitted {
-		kinds = append(kinds, k)
+		names = append(names, k)
 		total += n
 	}
-	sort.Strings(kinds)
-	parts := make([]string, 0, len(kinds))
-	for _, k := range kinds {
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, k := range names {
 		parts = append(parts, fmt.Sprintf("%d %s", omitted[k], k))
 	}
 	noun, them := "rows", "them"
 	if total == 1 {
 		noun, them = "row", "it"
 	}
-	filter := "kind=" + strings.Join(kinds, ",")
-	if unmet := capUnmet(kept); unmet != "" {
-		return fmt.Sprintf("Omitted %s %s to keep one kind from taking over the inbox, but the %d%% cap cannot be met because too few kinds matched to fill it; see %s with %s.",
-			strings.Join(parts, ", "), noun, int(maxKindShare*100), them, filter)
+	filterArg := filter + "=" + strings.Join(names, ",")
+	if unmet != "" {
+		return fmt.Sprintf("Omitted %s %s to keep one %s from taking over the inbox, but the %d%% cap cannot be met because too few %s matched to fill it; see %s with %s.",
+			strings.Join(parts, ", "), noun, filter, int(maxGroupShare*100), plural, them, filterArg)
 	}
-	return fmt.Sprintf("Omitted %s %s to keep one kind from taking over the inbox; see %s with %s.",
-		strings.Join(parts, ", "), noun, them, filter)
+	return fmt.Sprintf("Omitted %s %s to keep one %s from taking over the inbox; see %s with %s.",
+		strings.Join(parts, ", "), noun, filter, them, filterArg)
 }
 
-// capUnmet names a kind still above the share after capping, if any.
-func capUnmet(kept []opps.Opportunity) string {
+// groupShare names a group still above the share after capping, if any.
+func groupShare(kept []opps.Opportunity, group func(opps.Opportunity) string) string {
 	if len(kept) == 0 {
 		return ""
 	}
 	counts := map[string]int{}
 	for _, o := range kept {
-		counts[o.Kind]++
+		counts[group(o)]++
 	}
 	worst, n := "", 0
 	for k, c := range counts {
-		if float64(c) > maxKindShare*float64(len(kept)) && (c > n || (c == n && k < worst)) {
+		if float64(c) > maxGroupShare*float64(len(kept)) && (c > n || (c == n && k < worst)) {
 			worst, n = k, c
 		}
 	}
 	return worst
 }
 
+// mergeCounts folds the two caps' omission counts into one map for the reply.
+// Kind slugs and subject names don't overlap, so the keys stay unambiguous.
+func mergeCounts(ms ...map[string]int) map[string]int {
+	out := map[string]int{}
+	for _, m := range ms {
+		for k, n := range m {
+			out[k] += n
+		}
+	}
+	return out
+}
+
 // compactOpp is one inbox row as the agent sees it.
 func compactOpp(o opps.Opportunity) map[string]any {
-	m := map[string]any{"id": o.ID, "kind": o.Kind, "score": o.Score, "title": o.Title, "why": o.Why, "action": o.Action,
+	m := map[string]any{"id": o.ID, "kind": o.Kind, "subject": o.SubjectOrOther(), "score": o.Score, "title": o.Title, "why": o.Why, "action": o.Action,
 		"edge": o.Edge, "return_pct": o.ReturnPct, "days_left": o.DaysLeft, "status": o.Status}
 	if o.MarketID != "" {
 		m["market_id"] = o.MarketID

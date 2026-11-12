@@ -180,3 +180,160 @@ func TestCapByKindBackfillsTheInbox(t *testing.T) {
 		t.Fatalf("omitted %v does not account for the %d rows held back", omitted, len(rows)-len(kept))
 	}
 }
+
+func subjectOpp(id, kind, subject string, score float64) Opportunity {
+	return Opportunity{ID: id, Kind: kind, Subject: subject, Score: score, Title: id}
+}
+
+func subjectCounts(os []Opportunity) map[string]int {
+	n := map[string]int{}
+	for _, o := range os {
+		n[o.SubjectOrOther()]++
+	}
+	return n
+}
+
+// TestCapBySubjectCapsAtShareAndKeepsOtherSubjects is the live shape: one
+// subject fills the top of the ranking and another arrives below it. The
+// ceiling is a slice of the display budget (25 rows -> 10), so both subjects
+// are returned and only the crypto overflow is held back.
+func TestCapBySubjectCapsAtShareAndKeepsOtherSubjects(t *testing.T) {
+	var rows []Opportunity
+	for i := 0; i < 20; i++ {
+		rows = append(rows, subjectOpp(fmt.Sprintf("c%02d", i), KindLongshot, SubjectCrypto, 100-float64(i)))
+	}
+	for i := 0; i < 5; i++ {
+		rows = append(rows, subjectOpp(fmt.Sprintf("p%02d", i), KindCatalyst, SubjectPolitics, 50-float64(i)))
+	}
+
+	kept, omitted := CapBySubject(rows, 0.4, 25)
+	n := subjectCounts(kept)
+	if got := n[SubjectCrypto]; got != 10 {
+		t.Fatalf("crypto rows = %d, want the ceiling of 10 (40%% of 25)", got)
+	}
+	if got := n[SubjectPolitics]; got != 5 {
+		t.Fatalf("politics rows = %d, want all 5 kept", got)
+	}
+	if len(kept) != 15 {
+		t.Fatalf("kept %d rows, want 15", len(kept))
+	}
+	if omitted[SubjectCrypto] != 10 || len(omitted) != 1 {
+		t.Fatalf("omitted = %v, want 10 crypto held back and nothing else", omitted)
+	}
+	if len(kept)+omitted[SubjectCrypto] != len(rows) {
+		t.Fatalf("kept %d + omitted %d != %d input rows", len(kept), omitted[SubjectCrypto], len(rows))
+	}
+}
+
+// TestCapBySubjectNeverEmptiesASingleSubjectInbox: when every row is one
+// subject the ceiling still applies, so the row set is short, but the best
+// rows survive and the overflow is reported.
+func TestCapBySubjectNeverEmptiesASingleSubjectInbox(t *testing.T) {
+	var rows []Opportunity
+	for i := 0; i < 15; i++ {
+		rows = append(rows, subjectOpp(fmt.Sprintf("c%02d", i), KindCrypto, SubjectCrypto, 100-float64(i)))
+	}
+
+	kept, omitted := CapBySubject(rows, 0.4, 15)
+	if len(kept) != 6 {
+		t.Fatalf("kept %d rows, want the ceiling of 6", len(kept))
+	}
+	if kept[0].ID != "c00" {
+		t.Fatalf("kept %q, want the highest-scored row", kept[0].ID)
+	}
+	if omitted[SubjectCrypto] != 9 {
+		t.Fatalf("omitted = %v, want 9 crypto held back", omitted)
+	}
+	if len(kept)+omitted[SubjectCrypto] != len(rows) {
+		t.Fatalf("kept %d + omitted %d != %d input rows", len(kept), omitted[SubjectCrypto], len(rows))
+	}
+}
+
+func TestCapBySubjectPreservesRanking(t *testing.T) {
+	rows := []Opportunity{
+		subjectOpp("a", KindCrypto, SubjectCrypto, 90), subjectOpp("b", KindCatalyst, SubjectPolitics, 85),
+		subjectOpp("c", KindLongshot, SubjectCrypto, 80), subjectOpp("d", KindBasis, SubjectStocks, 75),
+		subjectOpp("e", KindFlow, SubjectCrypto, 70), subjectOpp("f", KindNewsLag, SubjectPolitics, 65),
+		subjectOpp("g", KindCrypto, SubjectCrypto, 60), subjectOpp("h", KindFunding, SubjectCrypto, 55),
+	}
+
+	kept, _ := CapBySubject(rows, 0.4, 15)
+	next := 0
+	for _, k := range kept {
+		for next < len(rows) && rows[next].ID != k.ID {
+			next++
+		}
+		if next == len(rows) {
+			t.Fatalf("kept row %q is out of rank order: %+v", k.ID, kept)
+		}
+		next++
+	}
+	// Ceiling floor(0.4*8)=3: the fourth and later crypto rows are skipped,
+	// while every lower-ranked row of another subject backfills.
+	if got := subjectCounts(kept)[SubjectCrypto]; got != 3 {
+		t.Fatalf("crypto rows = %d, want 3", got)
+	}
+}
+
+// TestCapsCompose pins the order the inbox applies them: the kind cap cannot
+// see one subject arriving through several kinds, so the subject cap still
+// has to cut after it.
+func TestCapsCompose(t *testing.T) {
+	var rows []Opportunity
+	cryptoKinds := []string{KindLongshot, KindFlow, KindCatalyst, KindCrypto}
+	for i := 0; i < 20; i++ {
+		rows = append(rows, subjectOpp(fmt.Sprintf("c%02d", i), cryptoKinds[i%len(cryptoKinds)], SubjectCrypto, 100-float64(i)))
+	}
+	for i := 0; i < 5; i++ {
+		rows = append(rows, subjectOpp(fmt.Sprintf("p%02d", i), KindNewsLag, SubjectPolitics, 50-float64(i)))
+	}
+
+	afterKind, _ := CapByKind(rows, 0.4, 25)
+	if got := subjectCounts(afterKind)[SubjectCrypto]; got != 20 {
+		t.Fatalf("kind cap alone left %d crypto rows, want all 20 (the bug)", got)
+	}
+	kept, omitted := CapBySubject(afterKind, 0.4, 25)
+	if got := subjectCounts(kept)[SubjectCrypto]; got != 10 {
+		t.Fatalf("crypto rows after both caps = %d, want the ceiling of 10", got)
+	}
+	if subjectCounts(kept)[SubjectPolitics] != 5 {
+		t.Fatalf("politics rows = %d, want all 5", subjectCounts(kept)[SubjectPolitics])
+	}
+	if omitted[SubjectCrypto] != 10 {
+		t.Fatalf("omitted = %v, want 10 crypto held back", omitted)
+	}
+}
+
+// TestSubjectOf pins one derivation per subject, including the five live
+// titles the mapping was checked against.
+func TestSubjectOf(t *testing.T) {
+	cases := []struct {
+		name  string
+		title string
+		tags  []string
+		coin  string
+		want  string
+	}{
+		{"btc price", "What price will Bitcoin hit on November 7? ↓ 75,000", nil, "", SubjectCrypto},
+		{"btc title fallback", "Will Bitcoin dip below $60,000?", nil, "", SubjectCrypto},
+		{"tokenized stock", "xyz:MU funding -114% APR", nil, "xyz:MU", SubjectStocks},
+		{"stock tag", "Will NVDA close above $200?", []string{"stocks"}, "", SubjectStocks},
+		{"fed", "Will the Fed cut rates in December?", []string{"economy", "fed"}, "", SubjectEconomy},
+		{"oil", "NO on Will WTI Crude Oil hit (HIGH) $115 in November?", []string{"commodities", "oil"}, "", SubjectEconomy},
+		{"football", "Will Arsenal beat Chelsea in the Premier League?", []string{"sports", "soccer"}, "", SubjectSports},
+		{"politics", "Will Pedro Sánchez be the next Prime Minister of Spain?", []string{"politics"}, "", SubjectPolitics},
+		{"geopolitics", "Will the U.S. invade Iran before 2027?", []string{"geopolitics", "iran"}, "", SubjectGeopolitics},
+		{"culture", "Will the new movie win the Oscar for Best Picture?", []string{"pop-culture", "movies"}, "", SubjectCulture},
+		{"weather", "Will a hurricane hit Miami in September?", []string{"weather"}, "", SubjectWeather},
+		{"other", "Will the number of clouds be odd on Tuesday?", nil, "", SubjectOther},
+	}
+	for _, tc := range cases {
+		if got := subjectOf(tc.title, tc.tags, tc.coin); got != tc.want {
+			t.Errorf("%s: subjectOf(%q, %v, %q) = %q, want %q", tc.name, tc.title, tc.tags, tc.coin, got, tc.want)
+		}
+	}
+	// A ticker only counts as uppercase; "link" in prose is not LINK.
+	if got := subjectOf("Will the missing link be found?", nil, ""); got != SubjectOther {
+		t.Errorf("prose 'link' read as a coin: %q", got)
+	}
+}

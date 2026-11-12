@@ -207,7 +207,7 @@ func Crypto(events []polymarket.Event, spot, vol map[string]float64, fee float64
 			worstEdge := math.Min(sideEdge(side, pLo, yesCost, noCost), sideEdge(side, pHi, yesCost, noCost))
 			days := daysLeft(m.EndDate, now)
 			o := Opportunity{ID: oppID(KindCrypto, m.ID), Kind: KindCrypto, Venue: "polymarket", EventID: e.ID, EventTitle: e.Title, URL: m.URL,
-				MarketID: m.ID, Coin: coin, Edge: round(edge, 4), ReturnPct: round(edge/cost*100, 2), DaysLeft: days, Liquidity: m.Liquidity,
+				MarketID: m.ID, Coin: coin, Subject: SubjectCrypto, Edge: round(edge, 4), ReturnPct: round(edge/cost*100, 2), DaysLeft: days, Liquidity: m.Liquidity,
 				Title: fmt.Sprintf("%s %s: market %.1f%% vs model %.1f%%, buy %s", short(e.Title, 50), m.GroupItem, mid*100, p*100, side),
 				Why: fmt.Sprintf("%s at %s with %.0f%% annualized realized vol gives %.1f%% for %q by %s; the market says %.1f%%. Edge after fees on %s: %+.3f per share.",
 					coin, fmtPrice(S), sig*100, p*100, strings.ReplaceAll(kind, "_", " ")+" "+m.GroupItem, end.UTC().Format("Jan 2 15:04 MST"), mid*100, side, edge),

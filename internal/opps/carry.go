@@ -79,7 +79,8 @@ func Carry(m polymarket.Market, v *polymarket.Review, book *polymarket.Book, now
 	hours := v.HoursLeft
 	outcome := m.Outcomes[v.ProposedIndex]
 	o := &Opportunity{ID: oppID(KindCarry, m.ID+"/"+outcome), Kind: KindCarry, Venue: "polymarket", MarketID: m.ID, EventID: m.EventID,
-		EventTitle: m.EventTitle, URL: m.URL, Liquidity: m.Liquidity, Edge: round(edge, 4), ReturnPct: round(ret*100, 2),
+		EventTitle: m.EventTitle, URL: m.URL, Subject: subjectOf(m.Question+" "+m.EventTitle, m.Tags, ""),
+		Liquidity: m.Liquidity, Edge: round(edge, 4), ReturnPct: round(ret*100, 2),
 		DaysLeft: round(hours/24, 2),
 		Legs:     []Leg{{MarketID: m.ID, Question: m.Question, Outcome: outcome, Price: best, Shares: round(book.Asks[0].Size, 2), TokenID: m.TokenIDs[v.ProposedIndex]}}}
 	when := "any moment now"

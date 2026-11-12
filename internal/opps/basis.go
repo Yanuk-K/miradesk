@@ -106,7 +106,7 @@ func Basis(rows []markets.BasisRow, now time.Time) []Opportunity {
 
 		o := Opportunity{
 			ID: oppID(KindBasis, r.Symbol), Kind: KindBasis, Status: StatusNew,
-			Venue: "BASE+HYPERLIQUID", Coin: r.Perp,
+			Venue: "BASE+HYPERLIQUID", Coin: r.Perp, Subject: SubjectStocks,
 			Title: title, Why: why, Action: action,
 			ReturnPct: net30, DaysLeft: breakEvenDays,
 			Liquidity: r.PerpOIUSD, Edge: net30 / 100,

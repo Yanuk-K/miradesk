@@ -23,8 +23,14 @@ func Flow(ws []flow.Whale, now time.Time) []Opportunity {
 		if w.DaysLeft <= 0 || w.Mid >= 0.995 || w.Mid <= 0.005 {
 			continue
 		}
+		// The market's own tags are not on the whale, but its sports flag is
+		// enough to keep a game out of the politics/economy reads.
+		var tags []string
+		if w.Sports {
+			tags = []string{"sports"}
+		}
 		o := Opportunity{ID: oppID(KindFlow, w.MarketID, w.Wallet), Kind: KindFlow, Venue: "polymarket", URL: w.URL, MarketID: w.MarketID,
-			DaysLeft: w.DaysLeft, Liquidity: w.Liquidity,
+			DaysLeft: w.DaysLeft, Liquidity: w.Liquidity, Subject: subjectOf(w.Question, tags, ""),
 			Title: fmt.Sprintf("%s %s $%.0f of %s at %.3f: %s", w.Name, strings.ToLower(w.Side), w.USD, w.Outcome, w.Price, short(w.Question, 70)),
 			Why: fmt.Sprintf("Flow score %.0f: %s. Trade at %s UTC; the market now trades the outcome at %.3f.", w.Score, strings.Join(w.Flags, ", "),
 				time.Unix(w.Time, 0).UTC().Format("Jan 2 15:04"), w.Mid),

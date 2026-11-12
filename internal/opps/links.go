@@ -176,7 +176,8 @@ func CrossVenue(p CrossPair, lb links.Label, pb, pa, fee float64, now time.Time)
 	}
 	cost := price * (1 + fee)
 	o := &Opportunity{ID: oppID(KindCross, m.ID, p.K.Ticker), Kind: KindCross, Venue: "polymarket", EventID: e.ID, EventTitle: e.Title,
-		URL: e.URL, MarketID: m.ID, Edge: round(edge, 4), ReturnPct: round(edge/cost*100, 2), DaysLeft: daysLeft(m.EndDate, now), Liquidity: m.Liquidity,
+		URL: e.URL, MarketID: m.ID, Subject: subjectOf(e.Title+" "+m.Question, e.Tags, ""),
+		Edge: round(edge, 4), ReturnPct: round(edge/cost*100, 2), DaysLeft: daysLeft(m.EndDate, now), Liquidity: m.Liquidity,
 		Legs: []Leg{{MarketID: m.ID, Question: m.Question, Outcome: side, Price: price, TokenID: token}}}
 	o.Title = fmt.Sprintf("%s: Polymarket %s at %.2f vs Kalshi-implied ≥ %.2f", short(m.Question, 70), side, price, fair)
 	o.Why = fmt.Sprintf("Kalshi's %q (%s) %s this market by the labeller's reading (%.0f%% confident: %s). Kalshi quotes YES %.2f/%.2f, which puts this market's %s at %.2f or more; Polymarket sells it at %.2f.",

@@ -55,7 +55,8 @@ func Funding(perps []hyperliquid.Perp, hist map[string][]hyperliquid.Funding, no
 			payer, receiver, side = "shorts", "longs", "LONG"
 		}
 		carry7 := math.Abs(p.FundingHourly) * 24 * 7
-		o := Opportunity{ID: oppID(KindFunding, p.Coin), Kind: KindFunding, Venue: "hyperliquid", Coin: p.Coin, Liquidity: p.OIUSD,
+		o := Opportunity{ID: oppID(KindFunding, p.Coin), Kind: KindFunding, Venue: "hyperliquid", Coin: p.Coin,
+			Subject: subjectOfPerp(p.Coin, p.Category), Liquidity: p.OIUSD,
 			Edge: round(carry7, 5), ReturnPct: round(carry7*100, 3),
 			Title: fmt.Sprintf("%s funding %+.0f%% APR, %.1fσ from its 30-day mean", p.Coin, p.FundingAPR, z),
 			Why: fmt.Sprintf("%s are paying %s %+.0f%% APR (30-day mean %+.0f%%). Open interest is $%.0fM and the price moved %+.1f%% in 24h. Crowded positioning tends to unwind; a %s collects about %.2f%% a week while funding stays here.",

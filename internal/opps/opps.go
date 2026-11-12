@@ -93,9 +93,10 @@ type Opportunity struct {
 	URL        string         `json:"url,omitempty"`
 	MarketID   string         `json:"market_id,omitempty"` // the market to forecast
 	Coin       string         `json:"coin,omitempty"`
-	Score      float64        `json:"score"`      // 0–100, for ranking
-	Edge       float64        `json:"edge"`       // $ per $1 payout (or carry), after fees
-	ReturnPct  float64        `json:"return_pct"` // edge / cost
+	Subject    string         `json:"subject,omitempty"` // what the market is about: crypto, stocks, politics, ... (never "")
+	Score      float64        `json:"score"`             // 0–100, for ranking
+	Edge       float64        `json:"edge"`              // $ per $1 payout (or carry), after fees
+	ReturnPct  float64        `json:"return_pct"`        // edge / cost
 	DaysLeft   float64        `json:"days_left"`
 	Liquidity  float64        `json:"liquidity_usd"`
 	Legs       []Leg          `json:"legs,omitempty"`
@@ -134,7 +135,11 @@ func (r *Repo) Save(ctx context.Context, o *Opportunity) error {
 		if o.ThesisID == "" {
 			o.ThesisID = old.ThesisID
 		}
+		if o.Subject == "" {
+			o.Subject = old.Subject
+		}
 	}
+	o.ensureSubject()
 	js, err := json.Marshal(o)
 	if err != nil {
 		return err
@@ -149,6 +154,7 @@ func fromRow(row store.OpportunityRow) (*Opportunity, error) {
 	}
 	o.Status, o.Score = row.Status, row.Score
 	o.FoundAt, o.UpdatedAt = row.FoundAt.Format("2006-01-02 15:04"), row.UpdatedAt.Format("2006-01-02 15:04")
+	o.ensureSubject() // rows written before subjects existed still get one
 	return &o, nil
 }
 

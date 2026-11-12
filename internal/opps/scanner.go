@@ -318,6 +318,12 @@ func (s *Scanner) verifyArbs(ctx context.Context, os []Opportunity, fee float64,
 			continue // the books don't confirm it
 		}
 		v.ID, v.Title, v.DaysLeft = o.ID, o.Title, o.DaysLeft
+		// The synthetic event carries only the title, not the tags the row was
+		// classified with, so keep the original subject.
+		v.Subject = o.Subject
+		if v.Subject == "" {
+			v.ensureSubject()
+		}
 		for k, val := range o.Details {
 			if _, set := v.Details[k]; !set {
 				v.Details[k] = val

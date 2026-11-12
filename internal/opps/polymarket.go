@@ -138,7 +138,8 @@ func ArbFromLegs(kind string, e *polymarket.Event, legs []Leg, payout, fee float
 		return nil
 	}
 	o := &Opportunity{Kind: kind, Venue: "polymarket", EventID: e.ID, EventTitle: e.Title, URL: e.URL, Legs: legs,
-		Edge: round(edge, 4), ReturnPct: round(edge/cost*100, 2), Liquidity: e.Liquidity, Why: why, Action: action}
+		Subject: subjectOf(e.Title, eventTags(e), ""),
+		Edge:    round(edge, 4), ReturnPct: round(edge/cost*100, 2), Liquidity: e.Liquidity, Why: why, Action: action}
 	keys := []string{}
 	for _, l := range legs {
 		keys = append(keys, l.MarketID+"/"+l.Outcome)
@@ -416,7 +417,7 @@ func Longshots(events []polymarket.Event, fee float64, now time.Time) []Opportun
 				continue
 			}
 			o := Opportunity{ID: oppID(KindLongshot, m.ID), Kind: KindLongshot, Venue: "polymarket", EventID: e.ID, EventTitle: e.Title, URL: m.URL,
-				MarketID: m.ID, Edge: round(1-noCost, 4), ReturnPct: round(ret*100, 2), DaysLeft: days, Liquidity: m.Liquidity,
+				MarketID: m.ID, Subject: subjectOf(e.Title+" "+m.Question, e.Tags, ""), Edge: round(1-noCost, 4), ReturnPct: round(ret*100, 2), DaysLeft: days, Liquidity: m.Liquidity,
 				Title:   fmt.Sprintf("NO on %s at %.3f: %+.1f%% in %.0f days (%s annualized)", short(m.Question, 70), 1-m.BestBid, ret*100, days, annStr(ann)),
 				Why:     fmt.Sprintf("YES trades at %.1f%% with %.0f days left and hasn't risen this week (%+.1f pts). If the status quo holds, NO returns %.1f%% after fees.", mid*100, days, m.Change1w*100, ret*100),
 				Action:  "Run thesis_forecast on this market: the yield only counts if the blind forecast agrees YES is overpriced.",
@@ -758,7 +759,7 @@ func NewsLag(ms []polymarket.Market, news map[string][]research.Item, now time.T
 		}
 		mid := (m.BestBid + m.BestAsk) / 2
 		o := Opportunity{ID: oppID(KindNewsLag, m.ID), Kind: KindNewsLag, Venue: "polymarket", EventID: m.EventID, EventTitle: m.EventTitle, URL: m.URL,
-			MarketID: m.ID, DaysLeft: daysLeft(m.EndDate, now), Liquidity: m.Liquidity,
+			MarketID: m.ID, Subject: subjectOf(m.Question+" "+m.EventTitle, m.Tags, ""), DaysLeft: daysLeft(m.EndDate, now), Liquidity: m.Liquidity,
 			Title:   fmt.Sprintf("%d stories in 6h, price flat: %s", len(fresh), short(m.Question, 80)),
 			Why:     fmt.Sprintf("%d news items in the last 6 hours, but YES (%.1f%%) moved only %+.1f pts in 1h and %+.1f pts in 24h.", len(fresh), mid*100, m.Change1h*100, m.Change1d*100),
 			Action:  "Read the headlines; if they change the odds, run thesis_forecast before the market catches up.",

@@ -137,7 +137,8 @@ func Catalyst(events []calendar.Event, ms []polymarket.Market, now time.Time) []
 		o := Opportunity{
 			ID: "catalyst:" + m.ID, Kind: KindCatalyst, Venue: "POLYMARKET",
 			MarketID: m.ID, EventID: m.EventID, EventTitle: m.EventTitle, URL: m.URL,
-			Title: title, Why: why,
+			Subject: subjectOf(m.Question+" "+m.EventTitle, m.Tags, ""),
+			Title:   title, Why: why,
 			Action:   "Research the event's likely outcome with thesis_forecast before the print; if the market is still flat after the release, that is the entry.",
 			DaysLeft: daysToEvent, Liquidity: m.Volume24h,
 			Details: map[string]any{

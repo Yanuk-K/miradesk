@@ -19,16 +19,21 @@ func (s *Server) oppDefs() []*Def {
 	for _, k := range opps.Kinds {
 		kinds = append(kinds, Option{Label: opps.KindLabels[k], Value: k})
 	}
+	subjects := []Option{{Label: "All", Value: ""}}
+	for _, sub := range opps.Subjects {
+		subjects = append(subjects, Option{Label: strings.ToUpper(sub[:1]) + sub[1:], Value: sub})
+	}
 	return []*Def{
 		{ID: "mm_opp_status", Name: "Scanner", Description: "Open opportunities by kind and the last scan.",
 			Category: "Miramarket", SubCategory: "Opportunities", Type: "metric", Endpoint: "widgets/opps/status", GridData: grid(40, 5), Refetch: 60000, handler: s.oppStatus},
 		{ID: "mm_opps", Name: "Opportunities", Description: "The scanner's inbox: arbitrage baskets, ladder mispricings, crypto price markets vs a volatility model, longshot NO yields, funding extremes, stock-vs-perp carry (the Base token against the same ticker's HIP-3 perp), news the price hasn't caught up with and markets that close just after a scheduled release without having moved for it. Click one to investigate it.",
 			Category: "Miramarket", SubCategory: "Opportunities", Type: "table", Endpoint: "widgets/opps", GridData: grid(40, 14),
 			Params: []Param{{Name: "kind", Value: "", Label: "Kind", Type: "text", Options: kinds},
+				{Name: "subject", Value: "", Label: "Subject", Type: "text", Options: subjects},
 				{Name: "status", Value: "new", Label: "Show", Type: "text", Options: opts("New=new", "All=all", "Forecast=forecast", "Dismissed=dismissed", "Expired=expired")},
 				{Name: "min_score", Value: 0, Label: "Min score", Type: "number"}, groupParam("opp_id", "")},
 			Data: cols(col("title", "Opportunity", "text", append([]any{"pinned", "left", "width", 420}, sendToAgent("Investigate opportunity {id} ({title}). Check it against live prices and the resolution rules; if it's a lead rather than an arbitrage, run thesis_forecast with opportunity_id={id}. Tell me whether it's worth acting on.")...)...),
-				col("kind", "Kind", "text"), col("score", "Score", "number"), col("edge", "Edge", "number", "renderFn", "greenRed"),
+				col("kind", "Kind", "text"), col("subject", "Subject", "text"), col("score", "Score", "number"), col("edge", "Edge", "number", "renderFn", "greenRed"),
 				col("return_pct", "Return %", "number", "renderFn", "greenRed"), col("days_left", "Days", "number"), col("status", "Status", "text"),
 				col("thesis", "Thesis", "text"), col("note", "Note", "text", "width", 220), col("updated", "Seen", "dateString"),
 				col("id", "ID", "text", groupBy("opp_id", "id")...)),
@@ -98,17 +103,22 @@ func (s *Server) oppsTable(ctx context.Context, q query) (any, error) {
 		return nil, err
 	}
 	min := q.f("min_score", 0)
+	subject := strings.ToLower(strings.TrimSpace(q.s("subject", "")))
 	var keep []opps.Opportunity
 	for _, o := range os {
-		if o.Score >= min {
+		if o.Score >= min && (subject == "" || strings.EqualFold(o.SubjectOrOther(), subject)) {
 			keep = append(keep, o)
 		}
 	}
-	// Match the tool's inbox: no kind takes more than its share of the table.
-	// An explicit kind filter is the owner asking for that kind, so show it
-	// whole (that is also how a row the cap hides stays reachable).
+	// Match the tool's inbox: no kind and no subject takes more than its share
+	// of the table. An explicit filter on a dimension is the owner asking for
+	// that group, so show it whole (that is also how a row the cap hides stays
+	// reachable).
 	if q.s("kind", "") == "" {
-		keep, _ = opps.CapByKind(keep, opps.MaxKindShare, 0)
+		keep, _ = opps.CapByKind(keep, opps.MaxSharePerGroup, 0)
+	}
+	if subject == "" {
+		keep, _ = opps.CapBySubject(keep, opps.MaxSharePerGroup, 0)
 	}
 	return opps.Rows(keep), nil
 }
