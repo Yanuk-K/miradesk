@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -356,24 +357,34 @@ func (s *Scanner) crypto(ctx context.Context, events []polymarket.Event, fee flo
 			coins = append(coins, c)
 		}
 	}
-	spot, vol, err := SpotVols(ctx, s.Markets.HL, coins, now)
+	spot, vol, atr, err := SpotVolsATR(ctx, s.Markets.HL, coins, now)
 	if err != nil {
 		return nil, err
 	}
-	return Crypto(cev, spot, vol, fee, now), nil
+	return Crypto(cev, spot, vol, fee, now, atr), nil
 }
 
 // SpotVols returns the perp mark price and 30-day annualized realized
 // volatility for each coin, from the same Hyperliquid path the scanner uses.
-// Coins without a mark or enough candles are absent from the maps.
+// Coins without a mark or enough candles are absent from the maps. It is
+// SpotVolsATR without the ATR.
 func SpotVols(ctx context.Context, hl *hyperliquid.Client, coins []string, now time.Time) (spot, vol map[string]float64, err error) {
-	spot, vol = map[string]float64{}, map[string]float64{}
+	spot, vol, _, err = SpotVolsATR(ctx, hl, coins, now)
+	return spot, vol, err
+}
+
+// SpotVolsATR also returns each coin's daily ATR as a fraction of spot
+// (0.0416 = 4.16%/day), computed from the same 1h candles aggregated into
+// daily bars. Touch markets need this input: a 1-minute wick is an intrabar
+// range, not a close-to-close move.
+func SpotVolsATR(ctx context.Context, hl *hyperliquid.Client, coins []string, now time.Time) (spot, vol, atr map[string]float64, err error) {
+	spot, vol, atr = map[string]float64{}, map[string]float64{}, map[string]float64{}
 	if hl == nil || len(coins) == 0 {
-		return spot, vol, nil
+		return spot, vol, atr, nil
 	}
 	perps, err := hl.Perps(ctx)
 	if err != nil {
-		return spot, vol, err
+		return spot, vol, atr, err
 	}
 	want := make(map[string]bool, len(coins))
 	for _, c := range coins {
@@ -396,8 +407,30 @@ func SpotVols(ctx context.Context, hl *hyperliquid.Client, coins []string, now t
 			closes[i] = c.Close
 		}
 		vol[coin] = quant.AnnualizedVol(closes, 3600)
+		if hi, lo, cl, ok := dailyBars(cs); ok && len(cl) > 15 {
+			if a := quant.Last(quant.ATR(hi, lo, cl, 14)); !math.IsNaN(a) && a > 0 {
+				atr[coin] = a / quant.Last(cl)
+			}
+		}
 	}
-	return spot, vol, nil
+	return spot, vol, atr, nil
+}
+
+// dailyBars folds 1h candles into calendar-day OHLC so the ATR is a per-day
+// range rather than a per-hour one.
+func dailyBars(cs []hyperliquid.Candle) (hi, lo, cl []float64, ok bool) {
+	day := ""
+	for _, c := range cs {
+		d := time.UnixMilli(c.T).UTC().Format("2006-01-02")
+		if d != day {
+			day = d
+			hi, lo, cl = append(hi, c.High), append(lo, c.Low), append(cl, c.Close)
+			continue
+		}
+		i := len(hi) - 1
+		hi[i], lo[i], cl[i] = math.Max(hi[i], c.High), math.Min(lo[i], c.Low), c.Close
+	}
+	return hi, lo, cl, len(cl) > 0
 }
 
 func (s *Scanner) funding(ctx context.Context, now time.Time) ([]Opportunity, error) {

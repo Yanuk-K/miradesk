@@ -38,9 +38,10 @@ type Pipeline struct {
 	Jev        *typesafe.Client // optional extra forecaster
 	// Resolve finds a Polymarket market named by a red-team invalidation.
 	Resolve func(ctx context.Context, ref string) (*polymarket.Market, error)
-	// Anchor returns the deterministic barrier probability for a threshold market.
-	// ok=false means "this market has no objective reference; use the LLM as-is".
-	Anchor func(ctx context.Context, question string, endDate time.Time) (pDet float64, vol float64, ok bool)
+	// Anchor returns the deterministic barrier probability for a threshold
+	// market and the volatility input behind it. ok=false means "this market
+	// has no objective reference; use the LLM as-is".
+	Anchor func(ctx context.Context, question string, endDate time.Time) (VolInput, bool)
 	Status func(msg string)
 	Now    func() time.Time
 	// RetryDelay spaces sample retries (default 1 s).
@@ -124,13 +125,18 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	t.PBlind, t.IQR, t.PExt = round(med, 4), round(iqr, 4), round(ext, 4)
 
 	// Anchor the blind prior to the deterministic barrier, when the market has
-	// an objective threshold and a perp mark + realized vol are available.
+	// an objective threshold and a perp mark plus a volatility input (ATR for
+	// touch markets, close vol for settlement) are available.
 	t.PLLMRaw = t.PBlind
 	if p.Anchor != nil && endErr == nil {
 		p.status("Checking the deterministic barrier model")
-		if pDet, vol, ok := p.Anchor(ctx, m.Question, end); ok && !math.IsNaN(pDet) && pDet > 0 {
-			t.PDet, t.Vol, t.Anchor = round(pDet, 4), round(vol, 4), "barrier"
-			t.PBlind, t.Clamped = anchorBlind(t.PLLMRaw, pDet)
+		if v, ok := p.Anchor(ctx, m.Question, end); ok && !math.IsNaN(v.P) && v.P > 0 {
+			t.PDet, t.Vol, t.Anchor = round(v.P, 4), round(v.Vol, 4), "barrier"
+			t.VolSource, t.VolNote = v.Source, v.Note
+			if t.VolSource == "" {
+				t.VolSource = "close" // a callback that does not name its input
+			}
+			t.PBlind, t.Clamped = anchorBlind(t.PLLMRaw, v.P)
 		}
 	}
 

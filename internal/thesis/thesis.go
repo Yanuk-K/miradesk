@@ -35,6 +35,17 @@ const (
 // Open statuses are watched by the monitor.
 var Open = []string{StatusForecast, StatusDrafted, StatusLive, StatusInvalidated}
 
+// VolInput is a deterministic barrier probability and the volatility that
+// produced it: Source is "atr" for a touch market priced off ATR, or "close"
+// when close-to-close realized vol was the input (a settlement market, or a
+// touch market with no ATR available).
+type VolInput struct {
+	P      float64 `json:"p_det"`
+	Vol    float64 `json:"realized_vol"`
+	Source string  `json:"vol_source"`
+	Note   string  `json:"vol_note,omitempty"`
+}
+
 type Resolution struct {
 	Criteria  string   `json:"criteria"`
 	Source    string   `json:"source,omitempty"`
@@ -121,12 +132,17 @@ type Thesis struct {
 	Lessons        []string   `json:"lessons_used,omitempty"`
 
 	Samples []Sample `json:"samples"`
-	PBlind  float64  `json:"p_blind"`                // median of samples after the barrier clamp, P(YES)
-	PLLMRaw float64  `json:"p_llm_raw"`              // median before the barrier clamp
-	PDet    float64  `json:"p_det,omitempty"`        // deterministic barrier probability
-	Vol     float64  `json:"realized_vol,omitempty"` // 30-day annualized realized vol used
-	Anchor  string   `json:"anchor"`                 // barrier | none
-	Clamped bool     `json:"clamped,omitempty"`      // the LLM median was outside the barrier range
+	PBlind  float64  `json:"p_blind"`         // median of samples after the barrier clamp, P(YES)
+	PLLMRaw float64  `json:"p_llm_raw"`       // median before the barrier clamp
+	PDet    float64  `json:"p_det,omitempty"` // deterministic barrier probability
+	// Vol is the annualized sigma the barrier model used. VolSource says
+	// which input produced it: ATR for a touch market, close-to-close
+	// realized vol for a settlement market (or a touch with no ATR).
+	Vol       float64 `json:"realized_vol,omitempty"`
+	VolSource string  `json:"vol_source,omitempty"` // atr | close
+	VolNote   string  `json:"vol_note,omitempty"`
+	Anchor    string  `json:"anchor"`            // barrier | none
+	Clamped   bool    `json:"clamped,omitempty"` // the LLM median was outside the barrier range
 	// FeeSide is the per-side cost used for pricing, as a fraction of notional;
 	// FeeSource says where it came from (market | observed).
 	FeeSide   float64 `json:"fee_per_side,omitempty"`
@@ -323,7 +339,11 @@ func Flags(t *Thesis, resolvedTheses int) []string {
 	}
 	if t.Clamped {
 		lo, hi := math.Max(t.PDet*0.5, 0.005), math.Min(t.PDet*2, 0.995)
-		f = append(f, fmt.Sprintf("LLM median %.2f clamped to the barrier model's %.0f%% (range %.2f–%.2f at %.0f%% realized vol)", t.PLLMRaw, t.PDet*100, lo, hi, t.Vol*100))
+		vol := fmt.Sprintf("%.0f%% realized vol", t.Vol*100)
+		if t.VolSource == "atr" {
+			vol = fmt.Sprintf("%.2f%% ATR/day (%.0f%% annualized)", t.Vol/math.Sqrt(365)*100, t.Vol*100)
+		}
+		f = append(f, fmt.Sprintf("LLM median %.2f clamped to the barrier model's %.0f%% (range %.2f–%.2f at %s)", t.PLLMRaw, t.PDet*100, lo, hi, vol))
 	}
 	if math.Abs(t.PBlind-t.PMarket) > 0.25 {
 		f = append(f, "the blind forecast is far from the market: check for missed news or a misread of the resolution rules before trusting it")

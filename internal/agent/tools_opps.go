@@ -301,7 +301,7 @@ func mergeCounts(ms ...map[string]int) map[string]int {
 
 // compactOpp is one inbox row as the agent sees it.
 func compactOpp(o opps.Opportunity) map[string]any {
-	m := map[string]any{"id": o.ID, "kind": o.Kind, "subject": o.SubjectOrOther(), "score": o.Score, "title": o.Title, "why": o.Why, "action": o.Action,
+	m := map[string]any{"id": o.ID, "kind": o.Kind, "subject": o.SubjectOrOther(), "underlying": o.Underlying, "underlying_note": o.UnderlyingNote, "score": o.Score, "title": o.Title, "why": o.Why, "action": o.Action,
 		"edge": o.Edge, "return_pct": o.ReturnPct, "days_left": o.DaysLeft, "status": o.Status}
 	if o.MarketID != "" {
 		m["market_id"] = o.MarketID

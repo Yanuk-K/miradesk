@@ -59,24 +59,24 @@ func (a *Agent) thesisPipeline(c *Call) *thesis.Pipeline {
 		models = models[:2]
 	}
 	return &thesis.Pipeline{LLM: a.d.LLM, Models: models, FrameModel: a.d.FastModel, Search: a.d.Research, Jev: a.d.Jev, Status: func(m string) { c.Status(m) },
-		Anchor: func(ctx context.Context, question string, endDate time.Time) (float64, float64, bool) {
+		Anchor: func(ctx context.Context, question string, endDate time.Time) (thesis.VolInput, bool) {
 			if a.d.Markets == nil || a.d.Markets.HL == nil {
-				return 0, 0, false
+				return thesis.VolInput{}, false
 			}
-			coin := opps.CoinOf(question)
+			coin, _ := opps.UnderlyingOf(question, nil, "polymarket", "", "")
 			if coin == "" {
-				return 0, 0, false
+				return thesis.VolInput{}, false
 			}
 			now := time.Now().UTC()
-			spot, vol, err := opps.SpotVols(ctx, a.d.Markets.HL, []string{coin}, now)
-			if err != nil || spot[coin] <= 0 || vol[coin] <= 0 {
-				return 0, 0, false
+			spot, vol, atr, err := opps.SpotVolsATR(ctx, a.d.Markets.HL, []string{coin}, now)
+			if err != nil || spot[coin] <= 0 || vol[coin] <= 0 && atr[coin] <= 0 {
+				return thesis.VolInput{}, false
 			}
-			p, _, _, ok := opps.DetProb(question, spot[coin], vol[coin], endDate, now)
+			br, ok := opps.BarrierProb(question, spot[coin], vol[coin], atr[coin], endDate, now)
 			if !ok {
-				return 0, 0, false
+				return thesis.VolInput{}, false
 			}
-			return p, vol[coin], true
+			return thesis.VolInput{P: br.P, Vol: br.Vol, Source: br.VolSource, Note: br.VolNote}, true
 		},
 		Resolve: func(ctx context.Context, ref string) (*polymarket.Market, error) {
 			m, _, err := a.d.Markets.FindPolymarket(ctx, ref)
@@ -189,7 +189,7 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 	emitThesis(c, t)
 	out := map[string]any{"shown_to_user": true, "thesis_id": t.ID, "status": t.Status, "claim": t.Claim, "question": t.Question,
 		"resolution": t.Resolution, "reference_class": t.ReferenceClass, "base_rate": t.BaseRate,
-		"p_blind": t.PBlind, "p_llm_raw": t.PLLMRaw, "p_det": t.PDet, "realized_vol": t.Vol, "anchor": t.Anchor, "clamped": t.Clamped,
+		"p_blind": t.PBlind, "p_llm_raw": t.PLLMRaw, "p_det": t.PDet, "realized_vol": t.Vol, "vol_source": t.VolSource, "vol_note": t.VolNote, "anchor": t.Anchor, "clamped": t.Clamped,
 		"p_extremized": t.PExt, "samples_iqr": t.IQR, "p_market": t.PMarket, "blend_weight_on_model": t.BlendWeight, "p_blend": t.PBlend,
 		"ask_yes": t.AskYes, "ask_no": t.AskNo, "fee": feeNote, "fee_per_side": t.FeeSide, "fee_source": t.FeeSource,
 		"side": t.Side, "edge_yes": t.EdgeYes, "edge_no": t.EdgeNo, "edge": t.Edge,

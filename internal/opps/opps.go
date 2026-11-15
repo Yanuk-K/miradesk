@@ -81,30 +81,36 @@ type Leg struct {
 }
 
 type Opportunity struct {
-	ID         string         `json:"id"`
-	Kind       string         `json:"kind"`
-	Status     string         `json:"status"`
-	Title      string         `json:"title"`
-	Why        string         `json:"why"`
-	Action     string         `json:"action"`
-	Venue      string         `json:"venue"`
-	EventID    string         `json:"event_id,omitempty"`
-	EventTitle string         `json:"event_title,omitempty"`
-	URL        string         `json:"url,omitempty"`
-	MarketID   string         `json:"market_id,omitempty"` // the market to forecast
-	Coin       string         `json:"coin,omitempty"`
-	Subject    string         `json:"subject,omitempty"` // what the market is about: crypto, stocks, politics, ... (never "")
-	Score      float64        `json:"score"`             // 0–100, for ranking
-	Edge       float64        `json:"edge"`              // $ per $1 payout (or carry), after fees
-	ReturnPct  float64        `json:"return_pct"`        // edge / cost
-	DaysLeft   float64        `json:"days_left"`
-	Liquidity  float64        `json:"liquidity_usd"`
-	Legs       []Leg          `json:"legs,omitempty"`
-	MaxSets    float64        `json:"max_sets,omitempty"` // baskets fillable at the quoted prices
-	MinUSD     float64        `json:"min_principal_usd,omitempty"`
-	Details    map[string]any `json:"details,omitempty"`
-	Spec       *strategy.Spec `json:"suggested_spec,omitempty"`
-	ThesisID   string         `json:"thesis_id,omitempty"`
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Status     string `json:"status"`
+	Title      string `json:"title"`
+	Why        string `json:"why"`
+	Action     string `json:"action"`
+	Venue      string `json:"venue"`
+	EventID    string `json:"event_id,omitempty"`
+	EventTitle string `json:"event_title,omitempty"`
+	URL        string `json:"url,omitempty"`
+	MarketID   string `json:"market_id,omitempty"` // the market to forecast
+	Coin       string `json:"coin,omitempty"`
+	Subject    string `json:"subject,omitempty"` // what the market is about: crypto, stocks, politics, ... (never "")
+	// Underlying is the traded asset (BTC, ETH, WTI, SPX, AAPL, …). It is the
+	// axis exposure is capped on: five BTC strikes are one bet. UnderlyingNote
+	// says why it could not be derived, so an unclassifiable row is never
+	// silently counted as a new underlying.
+	Underlying     string         `json:"underlying,omitempty"`
+	UnderlyingNote string         `json:"underlying_note,omitempty"`
+	Score          float64        `json:"score"`      // 0–100, for ranking
+	Edge           float64        `json:"edge"`       // $ per $1 payout (or carry), after fees
+	ReturnPct      float64        `json:"return_pct"` // edge / cost
+	DaysLeft       float64        `json:"days_left"`
+	Liquidity      float64        `json:"liquidity_usd"`
+	Legs           []Leg          `json:"legs,omitempty"`
+	MaxSets        float64        `json:"max_sets,omitempty"` // baskets fillable at the quoted prices
+	MinUSD         float64        `json:"min_principal_usd,omitempty"`
+	Details        map[string]any `json:"details,omitempty"`
+	Spec           *strategy.Spec `json:"suggested_spec,omitempty"`
+	ThesisID       string         `json:"thesis_id,omitempty"`
 	// Conflicting marks a hit whose side a fresh thesis contradicted; the
 	// note says which way each surface leans.
 	Conflicting  bool   `json:"conflicting,omitempty"`
@@ -140,6 +146,7 @@ func (r *Repo) Save(ctx context.Context, o *Opportunity) error {
 		}
 	}
 	o.ensureSubject()
+	o.ensureUnderlying()
 	js, err := json.Marshal(o)
 	if err != nil {
 		return err
@@ -154,7 +161,8 @@ func fromRow(row store.OpportunityRow) (*Opportunity, error) {
 	}
 	o.Status, o.Score = row.Status, row.Score
 	o.FoundAt, o.UpdatedAt = row.FoundAt.Format("2006-01-02 15:04"), row.UpdatedAt.Format("2006-01-02 15:04")
-	o.ensureSubject() // rows written before subjects existed still get one
+	o.ensureSubject()    // rows written before subjects existed still get one
+	o.ensureUnderlying() // and so do underlying and its note
 	return &o, nil
 }
 

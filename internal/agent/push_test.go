@@ -119,3 +119,32 @@ func TestPushLiveStartRejectedKeepsDraft(t *testing.T) {
 		t.Fatalf("a rejected start must record the saved draft: %v %+v", out, row)
 	}
 }
+
+// Three BTC legs in one draft, different strikes, no account book needed to
+// see them: the third is refused at the point the post is prepared, before
+// the CLI is called.
+const threeBTCLegs = `{"version":"1","strategy_id":"s","initial_principal_usd":30,"root_node_id":"b1","nodes":[
+{"node_id":"b1","type":"ACTION","level":0,"action":{"action_type":"BUY_MARKET_OUTCOME","allocation_pct":33,"target":{"venue":"POLYMARKET","market":{"market_id":"6507384","outcome_token":"NO","token_id":"n1"}}}},
+{"node_id":"b2","type":"ACTION","level":0,"action":{"action_type":"BUY_MARKET_OUTCOME","allocation_pct":33,"target":{"venue":"POLYMARKET","market":{"market_id":"6507386","outcome_token":"NO","token_id":"n2"}}}},
+{"node_id":"b3","type":"ACTION","level":0,"action":{"action_type":"BUY_MARKET_OUTCOME","allocation_pct":34,"target":{"venue":"POLYMARKET","market":{"market_id":"6507388","outcome_token":"NO","token_id":"n3"}}}}],"edges":[],"decision_groups":[]}`
+
+func TestPushRefusedByUnderlyingCap(t *testing.T) {
+	a, st, log := pushAgent(t, `{"ok":true,"command":"post","posted":true,"started":false,"strategyId":"k1","name":"n","demo":false}`)
+	labels := json.RawMessage(`{"POLYMARKET|6507384":"Will Bitcoin dip to $60,000 in November?","POLYMARKET|6507386":"Will Bitcoin dip to $62,500 in November?","POLYMARKET|6507388":"Will Bitcoin dip to $65,000 in November?"}`)
+	row := &store.StrategyRow{Name: "n", Graph: json.RawMessage(threeBTCLegs), Labels: labels}
+	if err := st.SaveStrategy(t.Context(), row); err != nil {
+		t.Fatal(err)
+	}
+	run := &Run{Ctx: t.Context(), A: a, Out: &recorder{}, In: &Input{}, data: &dataSession{charts: map[string]protocol.Artifact{}}}
+	args, _ := json.Marshal(map[string]string{"strategy_id": row.ID})
+	var out map[string]any
+	if err := json.Unmarshal([]byte(a.callTool(run, llm.ToolCall{ID: "t", Name: "miramarket_push", Arguments: string(args)})), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["posted"] != false || out["allowed"] != false || !strings.Contains(out["reason"].(string), "underlying BTC already at 2 open legs") {
+		t.Fatalf("third BTC leg must be refused with a structured reason: %v", out)
+	}
+	if b, _ := os.ReadFile(log); strings.Contains(string(b), "post ") {
+		t.Fatalf("a refused post must not reach the CLI: %s", b)
+	}
+}

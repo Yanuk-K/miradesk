@@ -16,7 +16,8 @@ const MaxSharePerGroup = 0.4
 func Rows(os []Opportunity) []map[string]any {
 	rows := make([]map[string]any, 0, len(os))
 	for _, o := range os {
-		rows = append(rows, map[string]any{"id": o.ID, "kind": KindLabels[o.Kind], "subject": o.SubjectOrOther(), "score": o.Score, "title": o.Title,
+		rows = append(rows, map[string]any{"id": o.ID, "kind": KindLabels[o.Kind], "subject": o.SubjectOrOther(), "underlying": o.Underlying,
+			"underlying_note": o.UnderlyingNote, "score": o.Score, "title": o.Title,
 			"edge": o.Edge, "return_pct": o.ReturnPct, "days_left": o.DaysLeft, "status": o.Status, "note": strings.TrimSpace(o.Note),
 			"thesis": o.ThesisID, "updated": o.UpdatedAt})
 	}

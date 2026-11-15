@@ -394,6 +394,14 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The desk's exposure rule runs before anything is sent to the venue: two
+	// open legs per underlying, never two in the same expiry family, and no
+	// unclassifiable underlying. A refusal is structured so the caller can
+	// journal why, and it never becomes a generic error or a silent skip.
+	exp := postExposure(c, ss.s, ss.labels)
+	if !exp.Allowed {
+		return map[string]any{"posted": false, "allowed": false, "reason": exp.Reason, "exposure": exp}, nil
+	}
 	// X-ray the draft against today's books first; the result travels with
 	// the post so the user sees blocking issues before starting it.
 	pre := preflight.Run(c.Ctx, ss.s, ss.row.Name, ss.labels, preflight.Inputs{Markets: c.A.d.Markets, Fees: c.feeFunc()})
@@ -421,7 +429,8 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 		ss.row.MiramarketStatus = "live_running"
 	}
 	_ = c.A.d.Store.SaveStrategy(c.Ctx, ss.row)
-	out := map[string]any{"posted": true, "miramarket_strategy_id": res.StrategyID, "status": ss.row.MiramarketStatus, "open_in_app": mm.StrategyURL(res.StrategyID)}
+	out := map[string]any{"posted": true, "miramarket_strategy_id": res.StrategyID, "status": ss.row.MiramarketStatus, "open_in_app": mm.StrategyURL(res.StrategyID),
+		"exposure": exp}
 	switch {
 	case err != nil:
 		out["started"] = false
@@ -566,7 +575,8 @@ func accountPortfolio(c *Call) (any, error) {
 		if p.Status != "open" && p.Status != "redeemable" {
 			continue
 		}
-		rows = append(rows, map[string]any{"wallet": p.Wallet, "venue": p.Venue, "market": p.Market, "outcome": p.Outcome, "size": p.Size,
+		rows = append(rows, map[string]any{"wallet": p.Wallet, "venue": p.Venue, "market": p.Market, "underlying": p.Underlying,
+			"underlying_note": p.UnderlyingNote, "outcome": p.Outcome, "size": p.Size,
 			"avg_price": p.AvgPrice, "price": p.Price, "value_usd": p.ValueUSD, "pnl_usd": p.PnLUSD, "pnl_pct": p.PnLPct, "status": p.Status})
 	}
 	if len(rows) > 0 {

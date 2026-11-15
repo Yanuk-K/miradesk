@@ -276,6 +276,37 @@ func TestPipelineForecast(t *testing.T) {
 	}
 }
 
+// The result carries which volatility input priced the barrier, so a later
+// reader can tell an ATR touch from a close-vol settlement.
+func TestBarrierAnchorRecordsVolSource(t *testing.T) {
+	now := time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC)
+	m := &polymarket.Market{ID: "6507384", Question: "Will Bitcoin dip to $65,000 in November?", Outcomes: []string{"Yes", "No"},
+		Prices: []float64{0.185, 0.815}, TokenIDs: []string{"y", "n"}, BestBid: 0.17, BestAsk: 0.20, Liquidity: 54976,
+		EndDate: "2026-12-01T05:00:00Z"}
+	p := &Pipeline{LLM: fixedSampleLLM{p: 0.35}, Models: []string{"m"}, Now: func() time.Time { return now },
+		Anchor: func(context.Context, string, time.Time) (VolInput, bool) {
+			return VolInput{P: 0.20, Vol: 0.795, Source: "atr", Note: ""}, true
+		}}
+	th, err := p.Forecast(context.Background(), m, Options{FeeRate: 0.001, Bankroll: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.VolSource != "atr" || th.VolNote != "" {
+		t.Fatalf("vol source not recorded: %+v", th)
+	}
+	// A callback that names no source is conservatively recorded as close.
+	p.Anchor = func(context.Context, string, time.Time) (VolInput, bool) {
+		return VolInput{P: 0.20, Vol: 0.795}, true
+	}
+	th, err = p.Forecast(context.Background(), m, Options{FeeRate: 0.001, Bankroll: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th.VolSource != "close" {
+		t.Fatalf("empty source should default to close: %+v", th)
+	}
+}
+
 // fixedSampleLLM answers every blind sample with the same probability.
 type fixedSampleLLM struct{ p float64 }
 
@@ -297,7 +328,9 @@ func TestBarrierAnchorClampsBlind(t *testing.T) {
 		Prices: []float64{0.185, 0.815}, TokenIDs: []string{"y", "n"}, BestBid: 0.17, BestAsk: 0.20, Liquidity: 54976,
 		EndDate: "2026-12-01T05:00:00Z", Description: "Resolves YES if BTC touches 65,000."}
 	p := &Pipeline{LLM: fixedSampleLLM{p: 0.35}, Models: []string{"m"}, Now: func() time.Time { return now },
-		Anchor: func(context.Context, string, time.Time) (float64, float64, bool) { return 0.109, 0.372, true }}
+		Anchor: func(context.Context, string, time.Time) (VolInput, bool) {
+			return VolInput{P: 0.109, Vol: 0.372, Source: "close"}, true
+		}}
 	th, err := p.Forecast(context.Background(), m, Options{FeeRate: 0.001, Bankroll: 1000})
 	if err != nil {
 		t.Fatal(err)
@@ -305,7 +338,7 @@ func TestBarrierAnchorClampsBlind(t *testing.T) {
 	if !near(th.PLLMRaw, 0.35, 1e-9) || !near(th.PBlind, 0.218, 1e-9) || !th.Clamped {
 		t.Fatalf("clamp: raw %v blind %v clamped %v", th.PLLMRaw, th.PBlind, th.Clamped)
 	}
-	if th.Anchor != "barrier" || !near(th.PDet, 0.109, 1e-9) || !near(th.Vol, 0.372, 1e-9) {
+	if th.Anchor != "barrier" || !near(th.PDet, 0.109, 1e-9) || !near(th.Vol, 0.372, 1e-9) || th.VolSource != "close" {
 		t.Fatalf("anchor fields: %+v", th)
 	}
 	if !strings.Contains(strings.Join(th.Flags, " "), "clamped") {
@@ -313,7 +346,7 @@ func TestBarrierAnchorClampsBlind(t *testing.T) {
 	}
 
 	// Without an objective anchor the LLM median is untouched.
-	p.Anchor = func(context.Context, string, time.Time) (float64, float64, bool) { return 0, 0, false }
+	p.Anchor = func(context.Context, string, time.Time) (VolInput, bool) { return VolInput{}, false }
 	th, err = p.Forecast(context.Background(), m, Options{FeeRate: 0.001, Bankroll: 1000})
 	if err != nil {
 		t.Fatal(err)

@@ -64,23 +64,27 @@ func (w Wallets) Role(addr string) string {
 }
 
 type Position struct {
-	Wallet      string  `json:"wallet"` // proxy | owner
-	Venue       string  `json:"venue"`  // polymarket | hyperliquid | base_stocks
-	Market      string  `json:"market"`
-	Outcome     string  `json:"outcome,omitempty"`
-	Slug        string  `json:"slug,omitempty"`
-	ConditionID string  `json:"condition_id,omitempty"`
-	Asset       string  `json:"asset,omitempty"`
-	Size        float64 `json:"size"`
-	AvgPrice    float64 `json:"avg_price"`
-	Price       float64 `json:"price"`
-	CostUSD     float64 `json:"cost_usd"`
-	ValueUSD    float64 `json:"value_usd"`
-	PnLUSD      float64 `json:"pnl_usd"`
-	PnLPct      float64 `json:"pnl_pct"`
-	RealizedUSD float64 `json:"realized_usd,omitempty"`
-	Status      string  `json:"status"` // open | redeemable | lost | settled
-	EndDate     string  `json:"end_date,omitempty"`
+	Wallet  string `json:"wallet"` // proxy | owner
+	Venue   string `json:"venue"`  // polymarket | hyperliquid | base_stocks
+	Market  string `json:"market"`
+	Outcome string `json:"outcome,omitempty"`
+	// Underlying is the traded asset (BTC, ETH, WTI, SPX, AAPL, …), the axis
+	// exposure is capped on. UnderlyingNote says why it could not be derived.
+	Underlying     string  `json:"underlying,omitempty"`
+	UnderlyingNote string  `json:"underlying_note,omitempty"`
+	Slug           string  `json:"slug,omitempty"`
+	ConditionID    string  `json:"condition_id,omitempty"`
+	Asset          string  `json:"asset,omitempty"`
+	Size           float64 `json:"size"`
+	AvgPrice       float64 `json:"avg_price"`
+	Price          float64 `json:"price"`
+	CostUSD        float64 `json:"cost_usd"`
+	ValueUSD       float64 `json:"value_usd"`
+	PnLUSD         float64 `json:"pnl_usd"`
+	PnLPct         float64 `json:"pnl_pct"`
+	RealizedUSD    float64 `json:"realized_usd,omitempty"`
+	Status         string  `json:"status"` // open | redeemable | lost | settled
+	EndDate        string  `json:"end_date,omitempty"`
 	// Polymarket markets someone has proposed an outcome on.
 	Resolution     string `json:"resolution,omitempty"` // proposed | disputed
 	ResolutionNote string `json:"resolution_note,omitempty"`
@@ -428,6 +432,12 @@ func (b *Book) build(ctx context.Context, refresh bool) (*Snapshot, error) {
 		}
 	}
 
+	for i := range s.Positions {
+		s.Positions[i].EnsureUnderlying()
+	}
+	for i := range s.Settled {
+		s.Settled[i].EnsureUnderlying()
+	}
 	for _, pos := range s.Positions {
 		switch pos.Status {
 		case "open":
