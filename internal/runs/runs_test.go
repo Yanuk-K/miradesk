@@ -319,7 +319,14 @@ func pmLabel() map[string]Market {
 
 func TestOpenDemoLegUsesMarketMark(t *testing.T) {
 	const shares, price, mark = 12.161415, 0.90, 0.895
-	a := AnalyzeWithMarks(context.Background(), demoOpenRun(shares, price, mark), pmLabel(), testQuotes{"tok": mark})
+	d := demoOpenRun(shares, price, mark)
+	// The production run that exposed this reported a realized figure (the entry
+	// fee), so the analysis takes the RealizedPnlUSD path - the one that must not
+	// add the raw open value as profit.
+	fee := 0.054726
+	realized := -fee
+	d.RealizedPnlUSD = &realized
+	a := AnalyzeWithMarks(context.Background(), d, pmLabel(), testQuotes{"tok": mark})
 	if len(a.Legs) != 1 {
 		t.Fatalf("legs: %+v", a.Legs)
 	}
@@ -330,6 +337,14 @@ func TestOpenDemoLegUsesMarketMark(t *testing.T) {
 	}
 	if math.Abs(l.OpenValue-wantOpen) > 1e-6 || math.Abs(a.OpenValueUSD-wantOpen) > 1e-6 {
 		t.Fatalf("open value = %.9f (analysis %.9f), want %.9f", l.OpenValue, a.OpenValueUSD, wantOpen)
+	}
+	// Run totals must agree with the leg: an open position's mark is not profit.
+	wantPnL := -fee + (wantOpen - shares*price)
+	if math.Abs(a.PnLUSD-wantPnL) > 1e-3 {
+		t.Fatalf("analysis pnl = %.6f, want %.6f (realized fee plus the mark move, never the whole stake)", a.PnLUSD, wantPnL)
+	}
+	if a.ReturnPct > 1 || a.ReturnPct < -5 {
+		t.Fatalf("analysis return = %.2f%%, want about -1%% - a +98%% return is the stake counted as profit", a.ReturnPct)
 	}
 	// PnL is the mark move minus the modelled fee, not -100% of the cost.
 	if l.PnLUSD < -0.1 || l.PnLUSD > 0.05 {

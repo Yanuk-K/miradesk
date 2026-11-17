@@ -556,9 +556,18 @@ func AnalyzeWithMarks(ctx context.Context, d *miramarket.StrategyDetail, labels 
 	a.FeesUSD = round(a.FeesUSD, 6)
 	a.RecordedFeesUSD = round(a.RecordedFeesUSD, 6)
 	a.ModelledFeesUSD = round(a.ModelledFeesUSD, 6)
+	// What the still-open legs cost, so their mark can be added without the
+	// stake being counted as profit too.
+	var openCost float64
+	for i := range a.Legs {
+		openCost += a.Legs[i].OpenCostUSD
+	}
 	a.PnLUSD = a.CashFlowPnLUSD + a.OpenValueUSD
 	if d.RealizedPnlUSD != nil {
-		a.PnLUSD = *d.RealizedPnlUSD + a.OpenValueUSD
+		// Realized covers only what closed; an open leg's mark therefore has to
+		// arrive net of its own cost. Adding the raw open value booked a fresh
+		// $10.88 position as +98% profit on an $11 stake.
+		a.PnLUSD = *d.RealizedPnlUSD + (a.OpenValueUSD - openCost)
 	}
 	// PnL net of the fees we had to model: the recorded figure is gross of
 	// them (recorded fees are already in the cash flow, modelled ones are not).
@@ -567,10 +576,6 @@ func AnalyzeWithMarks(ctx context.Context, d *miramarket.StrategyDetail, labels 
 	// Settled P&L excludes the open legs' unrealized part. Their cost stays
 	// with the position, so cash spent on a still-open leg never reads as a
 	// realized loss.
-	var openCost float64
-	for i := range a.Legs {
-		openCost += a.Legs[i].OpenCostUSD
-	}
 	if d.RealizedPnlUSD != nil {
 		a.SettledPnLUSD = round(*d.RealizedPnlUSD, 6)
 	} else {
