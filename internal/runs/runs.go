@@ -785,22 +785,33 @@ func findings(a *Analysis, pending, failed []miramarket.RunTrade, autosold []str
 	if len(unpriced) > 0 {
 		out = append(out, fmt.Sprintf("No mark is available for %s (mark_source none), so the open position's value is unknown rather than zero: no -100%% return is reported. Cash flow keeps the cost, and settled PnL excludes it.", strings.Join(unpriced, ", ")))
 	}
-	if a.RealizedPnLUSD != nil && math.Abs(*a.RealizedPnLUSD-a.CashFlowPnLUSD) > 0.01+0.01*math.Abs(*a.RealizedPnLUSD) {
-		missing := "the fills do not price it"
-		var causes []string
-		if len(pending) > 0 {
-			causes = append(causes, fmt.Sprintf("%d pending trade(s) not confirmed", len(pending)))
+	if a.RealizedPnLUSD != nil {
+		// Cash flow counts the cost of legs that are still open; realized does
+		// not. Comparing them raw made every fresh position look like an
+		// accounting hole ("fills add up to -11.00"), when the money is simply
+		// still in the position.
+		var openCost float64
+		for i := range a.Legs {
+			openCost += a.Legs[i].OpenCostUSD
 		}
-		if len(unpriced) > 0 {
-			causes = append(causes, fmt.Sprintf("%d open leg(s) with no mark", len(unpriced)))
+		expected := a.CashFlowPnLUSD + openCost
+		if math.Abs(*a.RealizedPnLUSD-expected) > 0.01+0.01*math.Abs(*a.RealizedPnLUSD) {
+			missing := "the fills do not price it"
+			var causes []string
+			if len(pending) > 0 {
+				causes = append(causes, fmt.Sprintf("%d pending trade(s) not confirmed", len(pending)))
+			}
+			if len(unpriced) > 0 {
+				causes = append(causes, fmt.Sprintf("%d open leg(s) with no mark", len(unpriced)))
+			}
+			if n := unknownShareLegs(a); n > 0 {
+				causes = append(causes, fmt.Sprintf("%d leg(s) whose buy recorded no share count", n))
+			}
+			if len(causes) > 0 {
+				missing = strings.Join(causes, " and ")
+			}
+			out = append(out, fmt.Sprintf("Miramarket reports realized PnL %s, but fills and settlements add up to %s once the %s still held in open legs is excluded. The difference is %s.", signed(*a.RealizedPnLUSD), signed(expected), usd(openCost), missing))
 		}
-		if n := unknownShareLegs(a); n > 0 {
-			causes = append(causes, fmt.Sprintf("%d leg(s) whose buy recorded no share count", n))
-		}
-		if len(causes) > 0 {
-			missing = strings.Join(causes, " and ")
-		}
-		out = append(out, fmt.Sprintf("Miramarket reports realized PnL %s, but fills and settlements add up to %s. The difference is %s.", signed(*a.RealizedPnLUSD), signed(a.CashFlowPnLUSD), missing))
 	}
 	if a.OpenValueUSD > 0 {
 		out = append(out, fmt.Sprintf("Still holding positions worth %s at the latest mark (the run's own mark, or a current market price when the run had none).", usd(a.OpenValueUSD)))
