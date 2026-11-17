@@ -355,3 +355,45 @@ func TestBarrierAnchorClampsBlind(t *testing.T) {
 		t.Fatalf("the non-threshold path changed: %+v", th)
 	}
 }
+
+func TestPriceGateOnROIAndCents(t *testing.T) {
+	g := Gate{MinEdgeCents: 0.01, MinEdgeROI: 0.08}
+	// 6.75c ask, p 0.0818, 0.35%/side: edge 1.406c, ROI 20.84%.
+	pr := PriceWithGate(0.0818, 0.0675, 1-0.0675, 0.0035, 30, g)
+	if pr.Side != "YES" || !near(pr.EdgeCents, 1.4064, 1e-3) || !near(pr.EdgeROI, 0.20835, 1e-4) {
+		t.Fatalf("cheap contract should clear both bars: %+v", pr)
+	}
+	if pr.ReturnPct < 15 || pr.Kelly <= 0 {
+		t.Fatalf("return and sizing: %+v", pr)
+	}
+	// The same side at 0.90 has a negative edge, so it clears neither bar.
+	pr = PriceWithGate(0.0818, 0.90, 0, 0.0035, 30, g)
+	if pr.Side != "PASS" || pr.EdgeCents >= 0 || pr.EdgeROI >= 0 || pr.GateNote == "" {
+		t.Fatalf("0.90 ask must fail both bars: %+v", pr)
+	}
+	// A dust-price contract clears ROI (1c on 1c = 100%) but not the absolute
+	// floor, which is exactly 1c.
+	pr = PriceWithGate(0.02, 0.01, 0.99, 0, 30, g)
+	if pr.Side != "PASS" || !near(pr.EdgeROI, 1, 1e-9) || !strings.Contains(pr.GateNote, "floor") {
+		t.Fatalf("dust price must fail the cents floor: %+v", pr)
+	}
+}
+
+func TestLegacyMinEdgeIsCentsOnly(t *testing.T) {
+	o := Options{MinEdge: 0.03}
+	g := o.edgeGate()
+	if g.MinEdgeCents != 0.03 || g.MinEdgeROI != 0 || !g.LegacyCents {
+		t.Fatalf("legacy override should disable the ROI gate: %+v", g)
+	}
+	// With only the legacy cents bar, a 3.25c edge on a 6.75c ask qualifies
+	// even though the 8% ROI bar was not consulted.
+	pr := PriceWithGate(0.10, 0.0675, 1-0.0675, 0, 30, g)
+	if pr.Side != "YES" {
+		t.Fatalf("legacy cents gate: %+v", pr)
+	}
+	o = Options{}
+	g = o.edgeGate()
+	if g.MinEdgeCents != 0.01 || g.MinEdgeROI != 0.08 {
+		t.Fatalf("new defaults: %+v", g)
+	}
+}

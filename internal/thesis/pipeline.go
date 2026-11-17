@@ -49,15 +49,38 @@ type Pipeline struct {
 }
 
 type Options struct {
-	Claim    string  // the user's thesis in their words (optional)
-	Days     int     // evidence lookback (default 14)
-	Rounds   int     // samples per model and view (default 1)
-	FeeRate  float64 // per side
-	MinEdge  float64 // per $1 share after fees (default 0.03)
-	Bankroll float64
-	Weight   float64  // blend weight override (0 = by liquidity)
-	Lessons  []string // from earlier resolved theses on related markets
-	Resolved int      // resolved theses so far (calibration flag)
+	Claim   string  // the user's thesis in their words (optional)
+	Days    int     // evidence lookback (default 14)
+	Rounds  int     // samples per model and view (default 1)
+	FeeRate float64 // per side
+	// MinEdge is the legacy cents-only gate, in USD per share. When > 0 it
+	// replaces both newer gates so an explicit override keeps the old
+	// behaviour.
+	MinEdge float64
+	// MinEdgeCents is the absolute per-share floor (default 0.01) that keeps a
+	// dust-price contract from qualifying on a meaningless ROI.
+	MinEdgeCents float64
+	// MinEdgeROI is the required return on the capital actually committed,
+	// (p - ask - fees)/ask (default 0.08). Both gates must pass.
+	MinEdgeROI float64
+	Bankroll   float64
+	Weight     float64  // blend weight override (0 = by liquidity)
+	Lessons    []string // from earlier resolved theses on related markets
+	Resolved   int      // resolved theses so far (calibration flag)
+}
+
+// edgeGate applies the defaults and the legacy override.
+func (o *Options) edgeGate() Gate {
+	if o.MinEdge > 0 {
+		return Gate{MinEdgeCents: o.MinEdge, LegacyCents: true} // explicit cents-only override
+	}
+	if o.MinEdgeCents <= 0 {
+		o.MinEdgeCents = 0.01
+	}
+	if o.MinEdgeROI <= 0 {
+		o.MinEdgeROI = 0.08
+	}
+	return Gate{MinEdgeCents: o.MinEdgeCents, MinEdgeROI: o.MinEdgeROI}
 }
 
 func (p *Pipeline) status(msg string) {
@@ -88,9 +111,7 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	if o.Rounds <= 0 {
 		o.Rounds = 1
 	}
-	if o.MinEdge <= 0 {
-		o.MinEdge = 0.03
-	}
+	gate := o.edgeGate()
 	now := p.now().UTC()
 	t := &Thesis{Status: StatusForecast, Claim: strings.TrimSpace(o.Claim), MarketID: m.ID, Question: m.Question, EventID: m.EventID,
 		EventTitle: m.EventTitle, URL: m.URL, Outcomes: m.Outcomes, TokenIDs: m.TokenIDs, EndDate: m.EndDate, FeeRate: o.FeeRate,
@@ -185,11 +206,16 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	if o.FeeRate > 0 {
 		t.FeeSource = "observed"
 	}
-	pr := Price(t.PBlend, t.AskYes, t.AskNo, fee, t.DaysLeft, o.MinEdge)
+	pr := PriceWithGate(t.PBlend, t.AskYes, t.AskNo, fee, t.DaysLeft, gate)
 	t.Side, t.EdgeYes, t.EdgeNo, t.Edge = pr.Side, round(pr.EdgeYes, 4), round(pr.EdgeNo, 4), round(pr.Edge, 4)
+	t.EdgeCents, t.EdgeROI = round(pr.EdgeCents, 2), round(pr.EdgeROI, 4)
+	t.MinEdgeCents, t.MinEdgeROI = gate.MinEdgeCents, gate.MinEdgeROI
 	t.ReturnPct, t.AnnualizedPct, t.Kelly = round(pr.ReturnPct, 2), round(pr.AnnualizedPct, 1), round(pr.Kelly, 4)
 	t.BankrollUSD = o.Bankroll
 	t.Flags = Flags(t, o.Resolved)
+	if pr.GateNote != "" {
+		t.Flags = append(t.Flags, pr.GateNote)
+	}
 	if bad, note := t.Conflict(); bad {
 		t.Flags = append(t.Flags, "CONFLICT with the deterministic barrier model: "+note)
 	}

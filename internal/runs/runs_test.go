@@ -1,6 +1,7 @@
 package runs
 
 import (
+	"context"
 	"math"
 	"strings"
 	"testing"
@@ -278,5 +279,104 @@ func TestSummarizeUsesNetForKPIs(t *testing.T) {
 	}
 	if rec.Best == nil || rec.Best.Name != "gross win, fee drag" {
 		t.Fatalf("best should be chosen on net PnL: %+v", rec.Best)
+	}
+}
+
+// ---- open-leg marks ----
+
+type testQuotes map[string]float64
+
+func (q testQuotes) PolymarketMid(_ context.Context, tokenID string) (float64, bool) {
+	v, ok := q[tokenID]
+	return v, ok
+}
+
+func (q testQuotes) HyperliquidMark(_ context.Context, coin string) (float64, bool) {
+	v, ok := q[coin]
+	return v, ok
+}
+
+// demoOpenRun is the production shape that read as a total loss: a demo BUY
+// with real shares but lastMarkPriceUsd = 0.
+func demoOpenRun(shares, price, mark float64) *miramarket.StrategyDetail {
+	zero := 0.0
+	return &miramarket.StrategyDetail{
+		ID: "s-demo", Name: "demo open", RunID: "r-demo", RunStatus: "completed", PrincipalUSD: 11,
+		Run: &miramarket.RunInfo{IsDemo: true, StartedAt: "2026-11-07T00:00:00Z", CompletedAt: "2026-11-07T01:00:00Z"},
+		Trades: []miramarket.RunTrade{{
+			At: 1, NodeKey: "buy_1", Side: "buy", Status: "completed", TokenID: "tok",
+			FillPriceUSD: num(price), CostBasisUSD: num(shares * price), ShareSize: shares,
+		}},
+		NodeResults: map[string]miramarket.NodeResult{"buy_1": {
+			Side: "buy", TokenID: "tok", Shares: num(shares), FillPriceUSD: num(price), LastMarkPriceUSD: &zero,
+		}},
+	}
+}
+
+func pmLabel() map[string]Market {
+	return map[string]Market{"tok": {Venue: "polymarket", MarketID: "1", Label: "Q · No", FeeKnown: true}}
+}
+
+func TestOpenDemoLegUsesMarketMark(t *testing.T) {
+	const shares, price, mark = 12.161415, 0.90, 0.895
+	a := AnalyzeWithMarks(context.Background(), demoOpenRun(shares, price, mark), pmLabel(), testQuotes{"tok": mark})
+	if len(a.Legs) != 1 {
+		t.Fatalf("legs: %+v", a.Legs)
+	}
+	l := a.Legs[0]
+	wantOpen := shares * mark
+	if l.MarkSource != MarkSourceMarket {
+		t.Fatalf("mark source = %q, want %q", l.MarkSource, MarkSourceMarket)
+	}
+	if math.Abs(l.OpenValue-wantOpen) > 1e-6 || math.Abs(a.OpenValueUSD-wantOpen) > 1e-6 {
+		t.Fatalf("open value = %.9f (analysis %.9f), want %.9f", l.OpenValue, a.OpenValueUSD, wantOpen)
+	}
+	// PnL is the mark move minus the modelled fee, not -100% of the cost.
+	if l.PnLUSD < -0.1 || l.PnLUSD > 0.05 {
+		t.Fatalf("pnl = %v, want about -fee (-0.01) plus the mark move", l.PnLUSD)
+	}
+	if l.ReturnPct < -5 || l.ReturnPct > 5 {
+		t.Fatalf("return = %.2f%%, want nowhere near -100%%", l.ReturnPct)
+	}
+	if l.CashFlowPnLUSD >= 0 || l.OpenPnLUSD == 0 || l.OpenCostUSD <= 0 {
+		t.Fatalf("cash flow and mark-to-market must stay separable: %+v", l)
+	}
+}
+
+func TestOpenDemoLegPrefersRunMark(t *testing.T) {
+	d := demoOpenRun(10, 0.5, 0.6)
+	mark := 0.6
+	n := d.NodeResults["buy_1"]
+	n.LastMarkPriceUSD = &mark
+	d.NodeResults["buy_1"] = n
+	a := AnalyzeWithMarks(context.Background(), d, pmLabel(), testQuotes{"tok": 0.9})
+	if got := a.Legs[0]; got.MarkSource != MarkSourceRun || math.Abs(got.OpenValue-6) > 1e-9 {
+		t.Fatalf("run mark should win: %+v", got)
+	}
+}
+
+func TestOpenLegWithNoMarkSaysSo(t *testing.T) {
+	a := AnalyzeWithMarks(context.Background(), demoOpenRun(10, 0.5, 0), pmLabel(), nil)
+	l := a.Legs[0]
+	if l.MarkSource != MarkSourceNone || l.OpenValue != 0 {
+		t.Fatalf("no mark: source %q open %v", l.MarkSource, l.OpenValue)
+	}
+	if l.ReturnPct != 0 {
+		t.Fatalf("an unmarked open leg must not report a -100%% return: %v", l.ReturnPct)
+	}
+	all := strings.Join(a.Findings, "\n")
+	if !strings.Contains(all, "mark_source none") || !strings.Contains(all, "No mark is available") {
+		t.Fatalf("findings must name the missing mark:\n%s", all)
+	}
+}
+
+func TestReconcileNoteNamesTheMissingPiece(t *testing.T) {
+	d := demoOpenRun(10, 0.5, 0)
+	zero := 0.0
+	d.RealizedPnlUSD = &zero
+	a := AnalyzeWithMarks(context.Background(), d, pmLabel(), nil)
+	all := strings.Join(a.Findings, "\n")
+	if !strings.Contains(all, "Miramarket reports realized PnL") || !strings.Contains(all, "open leg(s) with no mark") {
+		t.Fatalf("the reconciling note must name the unpriced open leg:\n%s", all)
 	}
 }

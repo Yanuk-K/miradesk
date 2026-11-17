@@ -94,8 +94,8 @@ func strategyTools() []*Tool {
 // Validation is the verdict shown to the agent: the official miramarket-cli
 // validator (the one `post` and the server run) decides validity; the
 // built-in port adds runtime lint for footguns the CLI accepts but that
-// execute wrongly (AUTHORING.md rules such as no ROI_PCT, allocation_pct on
-// every action). Without the CLI, the built-in port is used alone.
+// execute wrongly (allocation_pct on every action, ROI_PCT only under the BUY
+// it measures). Without the CLI, the built-in port is used alone.
 type Validation struct {
 	Valid     bool     `json:"valid"`
 	Validator string   `json:"validator"`

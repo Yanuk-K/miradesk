@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Yanuk-K/miradesk/internal/venues/hyperliquid"
 	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
@@ -176,4 +177,37 @@ func (h HubQuotes) HyperliquidMark(ctx context.Context, coin string) (float64, b
 		return 0, false
 	}
 	return p.MarkPx, true
+}
+
+// HistoryQuotes prices a Polymarket token from the last point in its recent
+// price history: the same current-market-price source Stats uses for an open
+// leg's closing_price. It falls back to another Quotes source (the CLOB mid)
+// when history is unavailable.
+type HistoryQuotes struct {
+	PM       *polymarket.Client
+	Fallback Quotes
+}
+
+func (h HistoryQuotes) PolymarketMid(ctx context.Context, tokenID string) (float64, bool) {
+	if h.PM != nil && tokenID != "" {
+		now := time.Now()
+		if hist, err := h.PM.HistoryRange(ctx, tokenID, now.Add(-24*time.Hour).Unix(), now.Unix(), 10); err == nil {
+			for i := len(hist) - 1; i >= 0; i-- {
+				if hist[i].P > 0 {
+					return hist[i].P, true
+				}
+			}
+		}
+	}
+	if h.Fallback != nil {
+		return h.Fallback.PolymarketMid(ctx, tokenID)
+	}
+	return 0, false
+}
+
+func (h HistoryQuotes) HyperliquidMark(ctx context.Context, coin string) (float64, bool) {
+	if h.Fallback != nil {
+		return h.Fallback.HyperliquidMark(ctx, coin)
+	}
+	return 0, false
 }

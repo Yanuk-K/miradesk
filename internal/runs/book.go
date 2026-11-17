@@ -172,7 +172,7 @@ func (b *Book) cachedAnalysis(ctx context.Context, it miramarket.StrategyItem) *
 		if c, ok := b.load(ctx, it); ok {
 			d, err := miramarket.ParseDetail(c.Detail)
 			if err == nil {
-				return Analyze(d, c.Labels)
+				return b.analyze(ctx, d, c.Labels)
 			}
 		}
 		return nil
@@ -183,6 +183,22 @@ func (b *Book) cachedAnalysis(ctx context.Context, it miramarket.StrategyItem) *
 		return e.a
 	}
 	return nil
+}
+
+// analyze prices open legs: the run's own mark when it has one, else the same
+// current market price the rest of the desk marks positions with.
+func (b *Book) analyze(ctx context.Context, d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
+	q := b.Quotes
+	if b.PM != nil {
+		fallback := q
+		if fallback == nil {
+			fallback = HubQuotes{PM: b.PM}
+		}
+		// Prefer the price-history point Stats uses for closing_price, then
+		// the CLOB/Gamma mid, so an open demo leg is not left at zero.
+		q = HistoryQuotes{PM: b.PM, Fallback: fallback}
+	}
+	return AnalyzeWithMarks(ctx, d, labels, q)
 }
 
 func rowOf(a *Analysis, it miramarket.StrategyItem) Row {
@@ -291,7 +307,7 @@ func (b *Book) fetch(ctx context.Context, it miramarket.StrategyItem) (*Analysis
 		}
 	}
 	labels := b.label(ctx, Refs(d))
-	a := Analyze(d, labels)
+	a := b.analyze(ctx, d, labels)
 	if miramarket.Terminal(d.RunStatus) {
 		c := cached{Version: labelVersion, RunID: d.RunID, RunStatus: d.RunStatus, Detail: raw, Labels: labels, LabeledAt: time.Now()}
 		if js, err := json.Marshal(c); err == nil {

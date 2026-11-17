@@ -164,6 +164,10 @@ type Thesis struct {
 	EdgeYes       float64  `json:"edge_yes"`
 	EdgeNo        float64  `json:"edge_no"`
 	Edge          float64  `json:"edge"`           // chosen side, per $1 share, net of fees
+	EdgeCents     float64  `json:"edge_cents"`     // chosen side's edge in cents per share
+	EdgeROI       float64  `json:"edge_roi"`       // chosen side's edge / ask (fraction of capital)
+	MinEdgeCents  float64  `json:"min_edge_cents"` // absolute per-share floor (USD) in force
+	MinEdgeROI    float64  `json:"min_edge_roi"`   // return-on-capital bar in force (fraction)
 	ReturnPct     float64  `json:"return_pct"`     // edge / cost, if held to resolution
 	AnnualizedPct float64  `json:"annualized_pct"` // compounding over days left
 	Kelly         float64  `json:"kelly_fraction"` // quarter Kelly, share of bankroll
@@ -265,25 +269,83 @@ func BlendWeight(liquidity, pMarket float64) float64 {
 // probability against the asks, net of a per-side fee, held to resolution.
 type Pricing struct {
 	EdgeYes, EdgeNo, Edge, ReturnPct, AnnualizedPct, Kelly float64
-	Side                                                   string
+	// EdgeCents and EdgeROI describe the best side even when the gate rejects
+	// it, so a reader can see which bar failed. EdgeCents is per share (cents);
+	// EdgeROI is the edge as a share of the ask (fraction), so it compares
+	// directly with Gate.MinEdgeROI.
+	EdgeCents, EdgeROI float64
+	BestSide           string
+	Side               string
+	// GateNote says why a best side with positive edge was still a PASS.
+	GateNote string
 }
 
+// Gate is the profitability bar. Both an absolute per-share floor (so a
+// dust-price contract cannot qualify on a meaningless ROI) and a return on
+// the capital actually committed must pass. A zero field disables that bar;
+// that is how the legacy cents-only override keeps working.
+type Gate struct {
+	MinEdgeCents float64 // USD per share; must be strictly above
+	MinEdgeROI   float64 // fraction of the ask (0.08 = 8%)
+	// LegacyCents restores the old inclusive cents comparison (edge >= the
+	// bar) for an explicit min_edge override. The new floor is strict, so a
+	// 1c edge does not qualify against a 1c dust floor.
+	LegacyCents bool
+}
+
+// Price is the legacy cents-only gate, kept for callers and tests that want a
+// single threshold. New code should use PriceWithGate.
 func Price(pBlend, askYes, askNo, fee, daysLeft, minEdge float64) Pricing {
+	return PriceWithGate(pBlend, askYes, askNo, fee, daysLeft, Gate{MinEdgeCents: minEdge, LegacyCents: true})
+}
+
+// PriceWithGate prices both sides and takes the better one only when it
+// clears every enabled gate. The ROI is measured on the capital committed:
+// (p − ask − fees) / ask, where fees are fee × ask per share.
+func PriceWithGate(pBlend, askYes, askNo, fee, daysLeft float64, g Gate) Pricing {
 	var pr Pricing
 	costY, costN := askYes*(1+fee), askNo*(1+fee)
 	pr.EdgeYes = pBlend - costY
 	pr.EdgeNo = (1 - pBlend) - costN
-	pr.Side = "PASS"
-	cost, p := 0.0, 0.0
-	switch {
-	case pr.EdgeYes >= pr.EdgeNo && pr.EdgeYes >= minEdge && askYes > 0:
-		pr.Side, pr.Edge, cost, p = "YES", pr.EdgeYes, costY, pBlend
-	case pr.EdgeNo > pr.EdgeYes && pr.EdgeNo >= minEdge && askNo > 0:
-		pr.Side, pr.Edge, cost, p = "NO", pr.EdgeNo, costN, 1-pBlend
-	default:
-		pr.Edge = math.Max(pr.EdgeYes, pr.EdgeNo)
+	bestSide, bestEdge, bestAsk, bestCost, bestP := "", 0.0, 0.0, 0.0, 0.0
+	take := func(side string, edge, ask, cost, p float64) {
+		if ask <= 0 {
+			return
+		}
+		if bestSide == "" || edge > bestEdge {
+			bestSide, bestEdge, bestAsk, bestCost, bestP = side, edge, ask, cost, p
+		}
+	}
+	take("YES", pr.EdgeYes, askYes, costY, pBlend)
+	take("NO", pr.EdgeNo, askNo, costN, 1-pBlend)
+	pr.BestSide = bestSide
+	if bestSide == "" {
+		pr.Side = "PASS"
+		pr.GateNote = "no ask to price on either side"
 		return pr
 	}
+	pr.Edge = bestEdge
+	pr.EdgeCents = bestEdge * 100
+	pr.EdgeROI = bestEdge / bestAsk
+	pr.Side = "PASS"
+	centsOK := g.MinEdgeCents <= 0 || bestEdge > g.MinEdgeCents || g.LegacyCents && bestEdge >= g.MinEdgeCents
+	roiOK := g.MinEdgeROI <= 0 || bestEdge/bestAsk >= g.MinEdgeROI
+	switch {
+	case bestEdge < 0:
+		pr.GateNote = fmt.Sprintf("no side clears the fees: best is %s at %+.2f c (%+.1f%% on capital)", bestSide, pr.EdgeCents, pr.EdgeROI*100)
+		return pr
+	case !centsOK && !roiOK:
+		pr.GateNote = fmt.Sprintf("%s fails both bars: edge %+.2f c (floor %.2f c) and ROI %+.1f%% (bar %.0f%%)", bestSide, pr.EdgeCents, g.MinEdgeCents*100, pr.EdgeROI*100, g.MinEdgeROI*100)
+		return pr
+	case !centsOK:
+		pr.GateNote = fmt.Sprintf("%s edge %+.2f c is at or below the %.2f c absolute floor even though ROI is %+.1f%%", bestSide, pr.EdgeCents, g.MinEdgeCents*100, pr.EdgeROI*100)
+		return pr
+	case !roiOK:
+		pr.GateNote = fmt.Sprintf("%s ROI %+.1f%% is under the %.0f%% return-on-capital bar even though edge %+.2f c clears the %.2f c floor", bestSide, pr.EdgeROI*100, g.MinEdgeROI*100, pr.EdgeCents, g.MinEdgeCents*100)
+		return pr
+	}
+	cost, p := bestCost, bestP
+	pr.Side, pr.Edge = bestSide, bestEdge
 	if cost > 0 && cost < 1 {
 		pr.ReturnPct = pr.Edge / cost * 100
 		if daysLeft >= 1 {

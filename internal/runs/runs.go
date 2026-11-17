@@ -29,6 +29,14 @@ const (
 	FeeSourceNone     = "none"
 )
 
+// Mark-source values on an open leg: the run's own last mark, a current
+// market quote, or no obtainable mark. An unpriced leg is never assumed flat.
+const (
+	MarkSourceRun    = "run"
+	MarkSourceMarket = "market"
+	MarkSourceNone   = "none"
+)
+
 // Market describes the instrument behind a token.
 type Market struct {
 	Venue    string `json:"venue"` // polymarket | hyperliquid | base_stocks
@@ -101,24 +109,34 @@ type Trade struct {
 }
 
 type Leg struct {
-	Token       string   `json:"token"`
-	Venue       string   `json:"venue"`
-	Label       string   `json:"label"`
-	Nodes       []string `json:"nodes"`
-	BoughtUSD   float64  `json:"bought_usd"`
-	SoldUSD     float64  `json:"sold_usd"`
-	SettledUSD  float64  `json:"settled_usd"`
-	FeesUSD     float64  `json:"fees_usd"` // recorded fees only
-	OpenValue   float64  `json:"open_value_usd"`
-	PnLUSD      float64  `json:"pnl_usd"` // gross of modelled fees
-	ReturnPct   float64  `json:"return_pct"`
-	EntryPrice  float64  `json:"avg_entry"`
-	ExitPrice   float64  `json:"avg_exit,omitempty"`
-	MovePct     float64  `json:"price_move_pct,omitempty"`
-	Shares      float64  `json:"shares_bought"`
-	Exit        string   `json:"exit"` // sold | rotated (sold to fund the next leg) | auto_sell / redeem (settled when the run ended) | open | none
-	HoldMinutes float64  `json:"hold_minutes,omitempty"`
-	Resolved    *float64 `json:"resolved,omitempty"`
+	Token      string   `json:"token"`
+	Venue      string   `json:"venue"`
+	Label      string   `json:"label"`
+	Nodes      []string `json:"nodes"`
+	BoughtUSD  float64  `json:"bought_usd"`
+	SoldUSD    float64  `json:"sold_usd"`
+	SettledUSD float64  `json:"settled_usd"`
+	FeesUSD    float64  `json:"fees_usd"` // recorded fees only
+	OpenValue  float64  `json:"open_value_usd"`
+	// MarkSource says where OpenValue came from: the run's own last mark
+	// ("run"), a current market quote ("market"), or no mark at all ("none").
+	MarkSource string `json:"mark_source"`
+	// CashFlowPnLUSD is realized cash flow only (sold + settled - bought -
+	// recorded fees); OpenPnLUSD is the mark-to-market part on the shares
+	// still held, and OpenCostUSD is their cost basis. PnLUSD is the sum of
+	// the two, so a pending/open buy is never mistaken for a realized loss.
+	CashFlowPnLUSD float64  `json:"cash_flow_pnl_usd"`
+	OpenPnLUSD     float64  `json:"open_pnl_usd,omitempty"`
+	OpenCostUSD    float64  `json:"open_cost_usd,omitempty"`
+	PnLUSD         float64  `json:"pnl_usd"` // gross of modelled fees
+	ReturnPct      float64  `json:"return_pct"`
+	EntryPrice     float64  `json:"avg_entry"`
+	ExitPrice      float64  `json:"avg_exit,omitempty"`
+	MovePct        float64  `json:"price_move_pct,omitempty"`
+	Shares         float64  `json:"shares_bought"`
+	Exit           string   `json:"exit"` // sold | rotated (sold to fund the next leg) | auto_sell / redeem (settled when the run ended) | open | none
+	HoldMinutes    float64  `json:"hold_minutes,omitempty"`
+	Resolved       *float64 `json:"resolved,omitempty"`
 	// EdgeAtEntry = resolution payout - entry price (Polymarket, resolved).
 	EdgeAtEntry *float64 `json:"edge_at_entry,omitempty"`
 	// ModelledFeesUSD is the part of the leg's cost that was estimated from
@@ -221,8 +239,25 @@ func Refs(d *miramarket.StrategyDetail) []TokenRef {
 }
 
 // Analyze turns one `show --verbose` payload into an Analysis. labels may be
-// nil; venues and stock symbols are still inferred.
-func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
+// nil; venues and stock symbols are still inferred. An optional Quotes source
+// prices open legs the payload left unmarked (see AnalyzeWithMarks).
+func Analyze(d *miramarket.StrategyDetail, labels map[string]Market, quotes ...Quotes) *Analysis {
+	var q Quotes
+	if len(quotes) > 0 {
+		q = quotes[0]
+	}
+	return AnalyzeWithMarks(context.Background(), d, labels, q)
+}
+
+// AnalyzeWithMarks is Analyze plus a current-price source for open legs whose
+// run payload carries no mark (a demo fill's lastMarkPriceUsd is zero). The
+// quote is the same current-market-price notion leg_stats uses for its
+// closing_price; a leg with no quote is marked "none", never valued at zero
+// silently.
+func AnalyzeWithMarks(ctx context.Context, d *miramarket.StrategyDetail, labels map[string]Market, q Quotes) *Analysis {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	a := &Analysis{StrategyID: d.ID, Name: d.Name, RunID: d.RunID, RunStatus: d.RunStatus, RunCount: d.RunCount, Source: d.Source,
 		SettlementPolicy: d.SettlementPolicy, PrincipalUSD: d.PrincipalUSD, RealizedPnLUSD: d.RealizedPnlUSD, Mode: "live",
 		Legs: []Leg{}, Trades: []Trade{}, Findings: []string{}, Venues: []string{}}
@@ -281,7 +316,7 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 		if l == nil {
 			m := market(nodeMarket[token], token)
 			l = &Leg{Token: token, Venue: m.Venue, Label: m.Label, Exit: "none", Resolved: m.Resolved,
-				feeRate: m.FeeRate, feeExp: m.FeeExponent, feeKnown: m.FeeKnown || m.FeeRate > 0}
+				MarkSource: MarkSourceNone, feeRate: m.FeeRate, feeExp: m.FeeExponent, feeKnown: m.FeeKnown || m.FeeRate > 0}
 			legs[token] = l
 			order = append(order, token)
 		}
@@ -408,7 +443,9 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 	// Open positions: shares still held at the last mark. A run can also end
 	// with positions held and no mark at all (redeem_and_hold), so the node's
 	// shares — not its last mark — decide whether the leg is open; the mark is
-	// only used when it exists.
+	// only used when it exists. A demo fill records lastMarkPriceUsd = 0, so
+	// fall back to a current market quote before calling the leg unpriced.
+	marked := map[string]bool{}
 	for key, n := range d.NodeResults {
 		if f(n.Shares) <= 0 || (n.Side != "buy" && n.Side != "sell") || strings.HasSuffix(key, "__autosell") {
 			continue
@@ -420,8 +457,33 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 		if l.Exit == "none" {
 			l.Exit = "open"
 		}
-		if (l.Exit == "open" || l.Exit == "sold") && n.LastMarkPriceUSD != nil {
-			l.OpenValue += f(n.Shares) * f(n.LastMarkPriceUSD)
+		if marked[l.Token] || (l.Exit != "open" && l.Exit != "sold") {
+			continue
+		}
+		if px := f(n.LastMarkPriceUSD); px > 0 {
+			l.OpenValue = heldShares(l) * px
+			l.MarkSource = MarkSourceRun
+			marked[l.Token] = true
+		}
+	}
+	for _, tok := range order {
+		l := legs[tok]
+		if l.Exit == "none" && l.Shares > 0 && heldShares(l) > 0 {
+			l.Exit = "open"
+		}
+		held := openShares(l)
+		if held <= 0 {
+			continue
+		}
+		if !marked[tok] && q != nil {
+			if px, ok := quote(ctx, q, l); ok && px > 0 {
+				l.OpenValue = held * px
+				l.MarkSource = MarkSourceMarket
+				marked[tok] = true
+			}
+		}
+		if !marked[tok] {
+			l.MarkSource = MarkSourceNone
 		}
 	}
 
@@ -446,20 +508,39 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 		if l.EntryPrice > 0 && l.ExitPrice > 0 {
 			l.MovePct = round((l.ExitPrice/l.EntryPrice-1)*100, 2)
 		}
-		l.PnLUSD = l.SoldUSD + l.SettledUSD + l.OpenValue - l.BoughtUSD - l.FeesUSD
+		l.CashFlowPnLUSD = l.SoldUSD + l.SettledUSD - l.BoughtUSD - l.FeesUSD
+		l.OpenCostUSD = 0
+		if held := openShares(l); held > 0 && l.Shares > 0 {
+			// Cost basis, not notional: a perp's BoughtUSD is the margin tied up.
+			l.OpenCostUSD = l.BoughtUSD * (held / l.Shares)
+		}
+		if l.MarkSource == MarkSourceNone && openShares(l) > 0 {
+			// No mark: the open value is unknown, not zero. Keep the cost in
+			// cash flow and leave the mark-to-market part unset.
+			l.OpenPnLUSD = 0
+		} else {
+			l.OpenPnLUSD = l.OpenValue - l.OpenCostUSD
+		}
+		l.PnLUSD = l.CashFlowPnLUSD + l.OpenValue
 		l.PnLNetUSD = l.PnLUSD - l.ModelledFeesUSD
 		if l.BoughtUSD > 0 {
-			l.ReturnPct = round(l.PnLUSD/l.BoughtUSD*100, 2)
+			if l.MarkSource == MarkSourceNone && openShares(l) > 0 {
+				// There is no mark, so a return on the open position cannot be
+				// computed. Zero says "unknown"; it is not a -100% loss.
+				l.ReturnPct = 0
+			} else {
+				l.ReturnPct = round(l.PnLUSD/l.BoughtUSD*100, 2)
+			}
 		}
 		if l.firstAt > 0 && l.lastAt > l.firstAt {
 			l.HoldMinutes = round(float64(l.lastAt-l.firstAt)/60000, 1)
 		}
-		a.CashFlowPnLUSD += l.SoldUSD + l.SettledUSD - l.BoughtUSD - l.FeesUSD
+		a.CashFlowPnLUSD += l.CashFlowPnLUSD
 		a.OpenValueUSD += l.OpenValue
 		a.FeesUSD += l.FeesUSD + l.ModelledFeesUSD
 		a.RecordedFeesUSD += l.FeesUSD
 		a.ModelledFeesUSD += l.ModelledFeesUSD
-		for _, p := range []*float64{&l.BoughtUSD, &l.SoldUSD, &l.SettledUSD, &l.FeesUSD, &l.OpenValue, &l.PnLUSD, &l.ModelledFeesUSD, &l.PnLNetUSD, &l.EntryPrice, &l.ExitPrice} {
+		for _, p := range []*float64{&l.BoughtUSD, &l.SoldUSD, &l.SettledUSD, &l.FeesUSD, &l.OpenValue, &l.CashFlowPnLUSD, &l.OpenCostUSD, &l.OpenPnLUSD, &l.PnLUSD, &l.ModelledFeesUSD, &l.PnLNetUSD, &l.EntryPrice, &l.ExitPrice} {
 			*p = round(*p, 6)
 		}
 		l.Shares = round(l.Shares, 6)
@@ -488,17 +569,7 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market) *Analysis {
 	// realized loss.
 	var openCost float64
 	for i := range a.Legs {
-		l := &a.Legs[i]
-		held := openShares(l)
-		if held <= 0 {
-			continue
-		}
-		// Cost basis, not notional: a perp's BoughtUSD is the margin tied up.
-		if l.Shares > 0 {
-			openCost += l.BoughtUSD * (held / l.Shares)
-		} else {
-			openCost += l.BoughtUSD
-		}
+		openCost += a.Legs[i].OpenCostUSD
 	}
 	if d.RealizedPnlUSD != nil {
 		a.SettledPnLUSD = round(*d.RealizedPnlUSD, 6)
@@ -699,13 +770,47 @@ func findings(a *Analysis, pending, failed []miramarket.RunTrade, autosold []str
 			out = append(out, fmt.Sprintf("%s: bought at %.3f, exited at %.3f (%+.1f pts).", l.Label, l.EntryPrice, l.ExitPrice, (l.ExitPrice-l.EntryPrice)*100))
 		}
 	}
+	var unpriced []string
+	for i := range a.Legs {
+		l := &a.Legs[i]
+		if l.MarkSource == MarkSourceNone && openShares(l) > 0 {
+			unpriced = append(unpriced, fmt.Sprintf("%s (%.4g shares, %s cost)", l.Label, openShares(l), usd(l.OpenCostUSD)))
+		}
+	}
+	if len(unpriced) > 0 {
+		out = append(out, fmt.Sprintf("No mark is available for %s (mark_source none), so the open position's value is unknown rather than zero: no -100%% return is reported. Cash flow keeps the cost, and settled PnL excludes it.", strings.Join(unpriced, ", ")))
+	}
 	if a.RealizedPnLUSD != nil && math.Abs(*a.RealizedPnLUSD-a.CashFlowPnLUSD) > 0.01+0.01*math.Abs(*a.RealizedPnLUSD) {
-		out = append(out, fmt.Sprintf("Miramarket reports realized PnL %s, but fills and settlements add up to %s. Some cash flow (e.g. a pending trade) isn't in the trade list.", signed(*a.RealizedPnLUSD), signed(a.CashFlowPnLUSD)))
+		missing := "the fills do not price it"
+		var causes []string
+		if len(pending) > 0 {
+			causes = append(causes, fmt.Sprintf("%d pending trade(s) not confirmed", len(pending)))
+		}
+		if len(unpriced) > 0 {
+			causes = append(causes, fmt.Sprintf("%d open leg(s) with no mark", len(unpriced)))
+		}
+		if n := unknownShareLegs(a); n > 0 {
+			causes = append(causes, fmt.Sprintf("%d leg(s) whose buy recorded no share count", n))
+		}
+		if len(causes) > 0 {
+			missing = strings.Join(causes, " and ")
+		}
+		out = append(out, fmt.Sprintf("Miramarket reports realized PnL %s, but fills and settlements add up to %s. The difference is %s.", signed(*a.RealizedPnLUSD), signed(a.CashFlowPnLUSD), missing))
 	}
 	if a.OpenValueUSD > 0 {
-		out = append(out, fmt.Sprintf("Still holding positions worth %s at the last mark.", usd(a.OpenValueUSD)))
+		out = append(out, fmt.Sprintf("Still holding positions worth %s at the latest mark (the run's own mark, or a current market price when the run had none).", usd(a.OpenValueUSD)))
 	}
 	return out
+}
+
+func unknownShareLegs(a *Analysis) int {
+	n := 0
+	for _, l := range a.Legs {
+		if l.unknownShares {
+			n++
+		}
+	}
+	return n
 }
 
 func signed(v float64) string {

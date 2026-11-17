@@ -289,7 +289,7 @@ Each thesis comes with a suggested strategy spec. `strategy_create … thesis_id
 }
 ```
 
-Polymarket thresholds are probabilities from 0 to 1, while stocks and perps use USD prices. A Polymarket threshold of `0` means *auto*, using Miramarket's floor rule: take profit at `(p+1)/2` and stop at `p/2`. MiraDesk never emits `ROI_PCT` or `PNL_USD` conditions, because Miramarket's runtime doesn't evaluate them.
+Polymarket thresholds are probabilities from 0 to 1, while stocks and perps use USD prices. A Polymarket threshold of `0` means *auto*, using Miramarket's floor rule: take profit at `(p+1)/2` and stop at `p/2`. `ROI_PCT` is now read by the runtime, but only when it is chained under the BUY it measures: it is a **signed percent** (`+20` = 20% gain, `-15` = 15% stop) priced from that BUY's fill plus entry fee. It is the compact way to express "take profit / stop" — one condition instead of a threshold per level — and a strategy with no BUY above it is rejected. `PNL_USD` is still never read, so MiraDesk does not emit it. By default MiraDesk emits absolute thresholds.
 
 - **`strategy_backtest`** replays the graph with Miramarket's execution semantics: sibling races, a BUY forwards $0, HOLD re-slices the position, a trigger that is already true fires at once, Polymarket's $1 / 5-share minimums, the $10 perp minimum, leverage, hourly funding and liquidation. It reports metrics, equity vs buy-and-hold and a trade log. By default it charges the fees and slippage measured on your live fills.
 - **`strategy_sweep`** varies a threshold to test how robust the strategy is.

@@ -119,10 +119,13 @@ func TestValidateCatchesFootguns(t *testing.T) {
 		t.Fatal("expected errors")
 	}
 	joined := strings.Join(r.Errors, "\n")
-	for _, want := range []string{"ROI_PCT", "allocation_pct"} {
+	for _, want := range []string{"allocation_pct"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing error about %s in:\n%s", want, joined)
 		}
+	}
+	if strings.Contains(joined, "ROI_PCT") {
+		t.Errorf("ROI_PCT under a BUY must validate now:\n%s", joined)
 	}
 	if !strings.Contains(strings.Join(r.Warnings, "\n"), "Gamma numeric id") {
 		t.Errorf("expected warning about non-numeric Polymarket market_id: %v", r.Warnings)
@@ -214,5 +217,47 @@ func TestEstimateCapitalFundsChainedBuy(t *testing.T) {
 	}
 	if got["b1"] != 50 || got["b2"] != 50 {
 		t.Fatalf("capital = %v; a BUY below a BUY is funded by selling the position", got)
+	}
+}
+
+func TestValidateAllowsROIPCTUnderBuy(t *testing.T) {
+	raw := `{"version":"1.1.0","strategy_id":"roi","initial_principal_usd":10,"root_node_id":"buy",
+	 "nodes":[
+	  {"node_id":"buy","type":"ACTION","level":0,"action":{"action_type":"BUY_MARKET_OUTCOME","allocation_pct":100,
+	    "target":{"venue":"POLYMARKET","market":{"market_id":"1","outcome_token":"YES","token_id":"1"}}}},
+	  {"node_id":"tp","type":"CONDITION","level":1,"condition":{"watch":{"venue":"POLYMARKET","market_id":"1","outcome_token":"YES","token_id":"1"},"signal":"ROI_PCT","trigger":"CROSS_ABOVE","threshold":20}},
+	  {"node_id":"sell","type":"ACTION","level":1,"action":{"action_type":"SELL_MARKET_OUTCOME","allocation_pct":100,
+	    "target":{"venue":"POLYMARKET","market":{"market_id":"1","outcome_token":"YES","token_id":"1"}}}}],
+	 "edges":[{"edge_id":"e1","from_node_id":"buy","to_node_id":"tp"}],
+	 "decision_groups":[{"group_id":"g","condition_node_id":"tp","action_node_ids":["sell"],"level":1,"mode":"SINGLE"}]}`
+	s, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Validate(s)
+	if !r.Valid {
+		t.Fatalf("ROI_PCT +20 under its BUY should validate: %v", r.Errors)
+	}
+}
+
+func TestValidateRejectsROIPCTWithoutBuy(t *testing.T) {
+	raw := `{"version":"1.1.0","strategy_id":"roi","initial_principal_usd":10,"root_node_id":"tp",
+	 "nodes":[
+	  {"node_id":"tp","type":"CONDITION","level":0,"condition":{"watch":{"venue":"POLYMARKET","market_id":"1","outcome_token":"YES","token_id":"1"},"signal":"ROI_PCT","trigger":"CROSS_ABOVE","threshold":20}},
+	  {"node_id":"sell","type":"ACTION","level":0,"action":{"action_type":"SELL_MARKET_OUTCOME","allocation_pct":100,
+	    "target":{"venue":"POLYMARKET","market":{"market_id":"1","outcome_token":"YES","token_id":"1"}}}}],
+	 "edges":[],
+	 "decision_groups":[{"group_id":"g","condition_node_id":"tp","action_node_ids":["sell"],"level":0,"mode":"SINGLE"}]}`
+	s, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Validate(s)
+	if r.Valid {
+		t.Fatal("ROI_PCT with no BUY above it must be rejected")
+	}
+	joined := strings.Join(r.Errors, "\n")
+	if !strings.Contains(joined, "ROI_PCT") || !strings.Contains(joined, "no BUY above it") {
+		t.Fatalf("error must name the missing BUY parent:\n%s", joined)
 	}
 }

@@ -150,6 +150,23 @@ func Validate(s *Strategy) Report {
 		}
 	}
 
+	// ROI_PCT is priced from the fill of the BUY it is chained under. A graph
+	// with no BUY above it has nothing to measure, so reject it rather than
+	// accepting a condition the runtime would arm against an absent position.
+	parents := map[string][]string{}
+	for _, ed := range s.Edges {
+		parents[ed.ToNodeID] = append(parents[ed.ToNodeID], ed.FromNodeID)
+	}
+	for i := range s.Nodes {
+		n := &s.Nodes[i]
+		if n.Type != "CONDITION" || n.Condition == nil || !usesROI(n.Condition) {
+			continue
+		}
+		if !hasBUYAbove(n.NodeID, nodes, parents) {
+			e("Condition %s uses ROI_PCT but has no BUY above it: ROI_PCT is priced from the fill (cost + entry fee) of the BUY it is chained under. Move it under the BUY/position it measures, or use an absolute IMPLIED_PROBABILITY/PRICE_USD threshold.", n.NodeID)
+		}
+	}
+
 	groupCount := map[string]int{}
 	for i := range s.DecisionGroups {
 		g := &s.DecisionGroups[i]
@@ -207,9 +224,9 @@ func conjKey(c *Condition) string {
 func validateConjunct(id string, c *Condition, label string, e, w func(string, ...any)) {
 	isTime := c.Signal == SigTime || c.Signal == SigResolution
 	switch c.Signal {
-	case SigProbability, SigPriceUSD, SigTime, SigResolution:
-	case SigROI, SigPNL:
-		e("Condition %s %s uses %s: Miramarket stores it but the runtime compares the raw threshold as cents, so it fires at the wrong level. Use an absolute IMPLIED_PROBABILITY (0-1) or PRICE_USD threshold instead.", id, label, c.Signal)
+	case SigProbability, SigPriceUSD, SigTime, SigResolution, SigROI:
+	case SigPNL:
+		e("Condition %s %s uses %s: Miramarket stores it but the runtime never reads it. Use ROI_PCT (signed percent under the BUY it measures), an absolute IMPLIED_PROBABILITY (0-1) or PRICE_USD threshold instead.", id, label, c.Signal)
 	default:
 		e("Condition %s %s has unknown signal %q.", id, label, c.Signal)
 	}
@@ -245,8 +262,8 @@ func validateConjunct(id string, c *Condition, label string, e, w func(string, .
 	}
 	v := c.Watch.Venue
 	isStock, isPerp := v == VenueBaseStocks, v == VenueHyperliquid
-	if (isStock || isPerp) && !isTime && c.Signal != SigPriceUSD {
-		e("Condition %s %s watches %s with %s; stocks and perps only support PRICE_USD.", id, label, v, c.Signal)
+	if (isStock || isPerp) && !isTime && c.Signal != SigPriceUSD && c.Signal != SigROI {
+		e("Condition %s %s watches %s with %s; stocks and perps only support PRICE_USD (or ROI_PCT on a position).", id, label, v, c.Signal)
 	} else if !(isStock || isPerp) && c.Signal == SigPriceUSD {
 		e("Condition %s %s uses PRICE_USD on %s; PRICE_USD is only for BASE_STOCKS and HYPERLIQUID.", id, label, v)
 	}
@@ -255,6 +272,15 @@ func validateConjunct(id string, c *Condition, label string, e, w func(string, .
 	}
 	if c.Signal == SigProbability && (c.Threshold <= 0 || c.Threshold >= 1) {
 		e("Condition %s %s IMPLIED_PROBABILITY threshold must be strictly between 0 and 1 (got %g).", id, label, c.Threshold)
+	}
+	if c.Signal == SigROI {
+		// A signed percent: +20 takes 20% profit, -15 is a 15% stop. Zero is
+		// not an exit; it would fire immediately in either direction.
+		if c.Threshold == 0 {
+			w("Condition %s %s ROI_PCT threshold is 0%%; it fires as soon as the position is marked, so it is not a usable take-profit or stop.", id, label)
+		} else if c.Trigger == "CROSS_ABOVE" && c.Threshold < 0 || c.Trigger == "CROSS_BELOW" && c.Threshold > 0 {
+			w("Condition %s %s ROI_PCT is signed: a positive threshold is a take-profit (CROSS_ABOVE) and a negative one a stop (CROSS_BELOW); this trigger/threshold combination crosses the wrong way.", id, label)
+		}
 	}
 	if isStock && c.Watch.TokenID != "" {
 		if _, ok := stockByAddress(c.Watch.TokenID); !ok {
@@ -617,4 +643,41 @@ func isDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// usesROI reports whether a condition (or one of its AND clauses) is ROI_PCT.
+func usesROI(c *Condition) bool {
+	if c.Signal == SigROI {
+		return true
+	}
+	for i := range c.Conjuncts {
+		if c.Conjuncts[i].Signal == SigROI {
+			return true
+		}
+	}
+	return false
+}
+
+// hasBUYAbove walks the incoming edges from a condition and reports whether
+// any action ancestor is a BUY. That BUY's fill is what prices ROI_PCT.
+func hasBUYAbove(id string, nodes map[string]*Node, parents map[string][]string) bool {
+	seen := map[string]bool{}
+	stack := append([]string(nil), parents[id]...)
+	for len(stack) > 0 {
+		p := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		n := nodes[p]
+		if n == nil {
+			continue
+		}
+		if n.Action != nil && n.Action.ActionType == ActBuy {
+			return true
+		}
+		stack = append(stack, parents[p]...)
+	}
+	return false
 }

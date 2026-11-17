@@ -27,7 +27,9 @@ func thesisTools() []*Tool {
 				"days":           "integer|Evidence lookback in days (default 14)",
 				"rounds":         "integer|Samples per model and view (default 1 → 4 samples; 2 for important calls)",
 				"bankroll_usd":   "number|Bankroll for quarter-Kelly sizing (default: your Miramarket cash when connected, else MMR_BANKROLL_USD, 250)",
-				"min_edge":       "number|Minimum edge per $1 share after fees to take a side (default 0.03)",
+				"min_edge":       "number|Legacy cents-only override, in USD per share: when set it replaces both gates below",
+				"min_edge_cents": "number|Absolute edge floor per share in USD (default 0.01); both gates must pass",
+				"min_edge_roi":   "number|Return on committed capital, (p - ask - fees)/ask, as a fraction (default 0.08 = 8%)",
 				"new":            "boolean|Start a new thesis even if one is open on this market",
 			}),
 			Handler: thesisForecast, Timeout: 4 * time.Minute, MaxChars: 18000,
@@ -86,14 +88,16 @@ func (a *Agent) thesisPipeline(c *Call) *thesis.Pipeline {
 
 func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 	a, err := decode[struct {
-		Market   string  `json:"market"`
-		Claim    string  `json:"claim"`
-		Days     int     `json:"days"`
-		Rounds   int     `json:"rounds"`
-		Bankroll float64 `json:"bankroll_usd"`
-		MinEdge  float64 `json:"min_edge"`
-		New      bool    `json:"new"`
-		OppID    string  `json:"opportunity_id"`
+		Market       string  `json:"market"`
+		Claim        string  `json:"claim"`
+		Days         int     `json:"days"`
+		Rounds       int     `json:"rounds"`
+		Bankroll     float64 `json:"bankroll_usd"`
+		MinEdge      float64 `json:"min_edge"`
+		MinEdgeCents float64 `json:"min_edge_cents"`
+		MinEdgeROI   float64 `json:"min_edge_roi"`
+		New          bool    `json:"new"`
+		OppID        string  `json:"opportunity_id"`
 	}](args)
 	if err != nil {
 		return nil, err
@@ -153,7 +157,8 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 			}
 		}
 	}
-	o := thesis.Options{Claim: a.Claim, Days: a.Days, Rounds: a.Rounds, FeeRate: fee, MinEdge: a.MinEdge, Bankroll: bankroll,
+	o := thesis.Options{Claim: a.Claim, Days: a.Days, Rounds: a.Rounds, FeeRate: fee, MinEdge: a.MinEdge,
+		MinEdgeCents: a.MinEdgeCents, MinEdgeROI: a.MinEdgeROI, Bankroll: bankroll,
 		Lessons: d.Theses.Lessons(c.Ctx, m.EventID, 5), Resolved: d.Theses.ResolvedCount(c.Ctx)}
 	if o.Claim == "" && prev != nil && prev.Claim != prev.Question {
 		o.Claim = prev.Claim
@@ -193,6 +198,7 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 		"p_extremized": t.PExt, "samples_iqr": t.IQR, "p_market": t.PMarket, "blend_weight_on_model": t.BlendWeight, "p_blend": t.PBlend,
 		"ask_yes": t.AskYes, "ask_no": t.AskNo, "fee": feeNote, "fee_per_side": t.FeeSide, "fee_source": t.FeeSource,
 		"side": t.Side, "edge_yes": t.EdgeYes, "edge_no": t.EdgeNo, "edge": t.Edge,
+		"edge_cents": t.EdgeCents, "edge_roi": t.EdgeROI, "min_edge_cents": t.MinEdgeCents, "min_edge_roi": t.MinEdgeROI,
 		"sizing":                   thesis.Recommend(t, bankroll),
 		"return_to_resolution_pct": t.ReturnPct, "annualized_pct": t.AnnualizedPct, "days_left": t.DaysLeft,
 		"quarter_kelly_fraction": t.Kelly, "size_usd": t.SizeUSD, "flags": t.Flags, "risks": t.Risks, "kill_criteria": t.KillCriteria,
@@ -261,6 +267,7 @@ func emitThesis(c *Call, t *thesis.Thesis) {
 	}
 	rows = append(rows, []map[string]any{
 		{"item": "Side · edge after fees", "value": fmt.Sprintf("%s · %+.3f per share (YES %+.3f, NO %+.3f)", t.Side, t.Edge, t.EdgeYes, t.EdgeNo)},
+		{"item": "Edge bars", "value": fmt.Sprintf("%+.2f c vs %.2f c floor · ROI %+.1f%% vs %.0f%%", t.EdgeCents, t.MinEdgeCents*100, t.EdgeROI*100, t.MinEdgeROI*100)},
 		{"item": "Return to resolution", "value": fmt.Sprintf("%.1f%% over %.0f days", t.ReturnPct, t.DaysLeft)},
 		{"item": "Quarter Kelly", "value": fmt.Sprintf("%.1f%% of bankroll%s", t.Kelly*100, map[bool]string{true: fmt.Sprintf(" = $%.2f", t.SizeUSD)}[t.SizeUSD > 0])},
 	}...)
