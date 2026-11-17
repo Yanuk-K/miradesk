@@ -26,6 +26,7 @@ import (
 	"github.com/Yanuk-K/miradesk/internal/miramarket"
 	"github.com/Yanuk-K/miradesk/internal/opps"
 	"github.com/Yanuk-K/miradesk/internal/protocol"
+	"github.com/Yanuk-K/miradesk/internal/relations"
 	"github.com/Yanuk-K/miradesk/internal/research"
 	"github.com/Yanuk-K/miradesk/internal/runs"
 	"github.com/Yanuk-K/miradesk/internal/sec"
@@ -74,6 +75,7 @@ type Deps struct {
 	Jev           *typesafe.Client // optional TypeSafe System One client
 	FRED          *fred.Client
 	SEC           *sec.Client
+	Relations     *relations.Service // lead/lag measurements + data/relations.json
 	PublicURL     string
 	// BankrollUSD is the desk's own book for position sizing when the caller
 	// gives none and no live Miramarket cash is available (config default 250).

@@ -1,0 +1,180 @@
+package relations
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Yanuk-K/miradesk/internal/venues/hyperliquid"
+	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
+)
+
+// Fetcher is the thin bridge between the venue clients and the pure maths.
+// It only reads history; it never caches, stores or proxies prices.
+type Fetcher struct {
+	PM *polymarket.Client
+	HL *hyperliquid.Client
+}
+
+// Series is the two aligned-by-time feeds handed to Measure.
+type Series struct {
+	Signal           []Point
+	Instrument       []Point
+	InstrumentVenue  string
+	InstrumentSymbol string
+}
+
+// Fetch is the small, stable entry point: hourly history for both feeds.
+// Callers that want daily bars use FetchBucket; the maths can bucket hourly
+// data itself, but a year of hourly bars exceeds Hyperliquid's response cap.
+func (f *Fetcher) Fetch(ctx context.Context, signalTokenID, venue, symbol string, from, to time.Time) (*Series, error) {
+	return f.FetchBucket(ctx, signalTokenID, venue, symbol, from, to, "1h")
+}
+
+// FetchBucket fetches one raw interval per venue (1h or 1d) in [from, to].
+func (f *Fetcher) FetchBucket(ctx context.Context, signalTokenID, venue, symbol string, from, to time.Time, bucket string) (*Series, error) {
+	if f == nil || f.PM == nil || f.HL == nil {
+		return nil, fmt.Errorf("relations: venue clients are not configured")
+	}
+	bucket, err := NormalizeBucket(bucket)
+	if err != nil {
+		return nil, err
+	}
+	if signalTokenID == "" {
+		return nil, fmt.Errorf("relations: signal token id is required")
+	}
+	if strings.TrimSpace(symbol) == "" {
+		return nil, fmt.Errorf("relations: instrument symbol is required")
+	}
+	if to.IsZero() {
+		to = time.Now()
+	}
+	if from.IsZero() {
+		if bucket == "1d" {
+			from = to.AddDate(-1, 0, 0)
+		} else {
+			from = to.AddDate(0, 0, -30)
+		}
+	}
+	from, to = from.UTC(), to.UTC()
+	if !from.Before(to) {
+		return nil, fmt.Errorf("relations: from (%s) must be before to (%s)", from.Format(time.RFC3339), to.Format(time.RFC3339))
+	}
+
+	interval, fidelity := "1h", 60
+	if bucket == "1d" {
+		interval, fidelity = "1d", 1440
+	}
+
+	sig, err := f.fetchSignal(ctx, signalTokenID, from, to, fidelity)
+	if err != nil {
+		return nil, err
+	}
+	ins, coin, err := f.fetchInstrument(ctx, venue, symbol, from, to, interval)
+	if err != nil {
+		return nil, err
+	}
+	if len(sig) == 0 {
+		return nil, fmt.Errorf("relations: Polymarket returned no probability history for token %s in %s..%s", signalTokenID,
+			from.Format(time.RFC3339), to.Format(time.RFC3339))
+	}
+	if len(ins) == 0 {
+		return nil, fmt.Errorf("relations: %s returned no candles for %s in %s..%s", venue, coin,
+			from.Format(time.RFC3339), to.Format(time.RFC3339))
+	}
+	return &Series{Signal: sig, Instrument: ins, InstrumentVenue: strings.ToLower(venue), InstrumentSymbol: coin}, nil
+}
+
+func (f *Fetcher) fetchSignal(ctx context.Context, tokenID string, from, to time.Time, fidelity int) ([]Point, error) {
+	// HistoryRange takes unix seconds and already pages the CLOB's 14-day cap.
+	raw, err := f.PM.HistoryRange(ctx, tokenID, from.Unix(), to.Unix(), fidelity)
+	if err != nil {
+		return nil, fmt.Errorf("polymarket history: %w", err)
+	}
+	out := make([]Point, 0, len(raw))
+	for _, p := range raw {
+		ms := InMillis(p.T, Seconds)
+		if ms < from.UnixMilli() || ms > to.UnixMilli() || p.P < 0 || p.P > 1 {
+			continue
+		}
+		out = append(out, Point{T: ms, P: p.P})
+	}
+	sortPoints(out)
+	return out, nil
+}
+
+func (f *Fetcher) fetchInstrument(ctx context.Context, venue, symbol string, from, to time.Time, interval string) ([]Point, string, error) {
+	switch strings.ToLower(strings.TrimSpace(venue)) {
+	case "hyperliquid":
+		coin, _, err := f.HL.NormalizeCoin(ctx, symbol)
+		if err != nil {
+			return nil, symbol, err
+		}
+		raw, err := f.hlCandles(ctx, coin, interval, from, to)
+		if err != nil {
+			return nil, coin, fmt.Errorf("hyperliquid candles: %w", err)
+		}
+		out := make([]Point, 0, len(raw))
+		for _, c := range raw {
+			ms := InMillis(c.T, Milliseconds)
+			if ms < from.UnixMilli() || ms > to.UnixMilli() || c.Close <= 0 {
+				continue
+			}
+			out = append(out, Point{T: ms, P: c.Close})
+		}
+		sortPoints(out)
+		return out, coin, nil
+	case "base_stocks", "basestocks":
+		// Deliberately not a stub: the desk has token history, but no live
+		// execution fee schedule to price cost_of_expression against. A lead
+		// with an invented fee would be worse than saying it is unsupported.
+		return nil, symbol, fmt.Errorf("relations: base_stocks has no live execution fee schedule; measure hyperliquid instruments instead")
+	default:
+		return nil, symbol, fmt.Errorf("relations: unsupported instrument venue %q (want hyperliquid)", venue)
+	}
+}
+
+// hlCandles pages Hyperliquid's 5000-bar response cap for long hourly ranges.
+func (f *Fetcher) hlCandles(ctx context.Context, coin, interval string, from, to time.Time) ([]hyperliquid.Candle, error) {
+	dur, err := intervalDuration(interval)
+	if err != nil {
+		return nil, err
+	}
+	step := 4000 * dur
+	var out []hyperliquid.Candle
+	seen := map[int64]bool{}
+	for start := from; start.Before(to); start = start.Add(step) {
+		end := start.Add(step)
+		if end.After(to) {
+			end = to
+		}
+		cs, err := f.HL.Candles(ctx, coin, interval, start, end)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cs {
+			if !seen[c.T] {
+				seen[c.T] = true
+				out = append(out, c)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].T < out[j].T })
+	return out, nil
+}
+
+func intervalDuration(interval string) (time.Duration, error) {
+	switch interval {
+	case "1h":
+		return time.Hour, nil
+	case "1d":
+		return 24 * time.Hour, nil
+	}
+	return 0, fmt.Errorf("relations: invalid interval %q", interval)
+}
+
+func sortPoints(ps []Point) {
+	sort.SliceStable(ps, func(i, j int) bool { return ps[i].T < ps[j].T })
+}

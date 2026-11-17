@@ -25,10 +25,10 @@ import (
 // of notional), charged on top of Polymarket's own taker fee.
 const BuilderFeeRate = 0.001
 
-// TakerFee is Polymarket's own taker fee per $1 spent at price p:
-// rate × (p(1−p))^exponent per share, divided by the price. It is largest
-// mid-book and vanishes near 0 and 1; zero on fee-free markets.
-func (m Market) TakerFee(p float64) float64 {
+// TakerFeePerShare is Polymarket's own taker fee per share at price p:
+// rate × (p(1−p))^exponent. It is largest mid-book and vanishes near 0 and 1;
+// zero on fee-free markets.
+func (m Market) TakerFeePerShare(p float64) float64 {
 	if m.FeeRate <= 0 || p <= 0 || p >= 1 {
 		return 0
 	}
@@ -36,7 +36,16 @@ func (m Market) TakerFee(p float64) float64 {
 	if exp <= 0 {
 		exp = 1
 	}
-	return m.FeeRate * math.Pow(p*(1-p), exp) / p
+	return m.FeeRate * math.Pow(p*(1-p), exp)
+}
+
+// TakerFee is Polymarket's own taker fee per $1 spent at price p, i.e. the
+// per-share fee divided by the price.
+func (m Market) TakerFee(p float64) float64 {
+	if p <= 0 {
+		return 0
+	}
+	return m.TakerFeePerShare(p) / p
 }
 
 // ParseTime reads the timestamp spellings Gamma and the data API use:

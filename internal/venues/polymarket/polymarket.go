@@ -96,10 +96,13 @@ type gammaMarket struct {
 	Liveness    venues.Num     `json:"customLiveness"`
 	ClosedTime  string         `json:"closedTime"`
 	UMAEndDate  string         `json:"umaEndDate"`
-	FeesEnabled bool           `json:"feesEnabled"`
+	FeesEnabled *bool          `json:"feesEnabled"`
 	FeeSchedule *struct {
-		Rate     float64 `json:"rate"`
-		Exponent float64 `json:"exponent"`
+		Rate        float64 `json:"rate"`
+		Exponent    float64 `json:"exponent"`
+		TakerOnly   *bool   `json:"takerOnly"`
+		RebateRate  float64 `json:"rebateRate"`
+		MakerRebate float64 `json:"makerRebate"`
 	} `json:"feeSchedule"`
 }
 
@@ -150,6 +153,14 @@ type Market struct {
 	// Polymarket's taker fee: shares × FeeRate × (p(1−p))^FeeExponent.
 	FeeRate     float64 `json:"fee_rate,omitempty"`
 	FeeExponent float64 `json:"fee_exponent,omitempty"`
+	// FeeKnown separates "fee-free" from "we never fetched the schedule".
+	FeeKnown bool `json:"fee_known,omitempty"`
+	// Gamma's feeSchedule.takerOnly and its maker rebate (rebateRate or
+	// makerRebate). Both are absent when the market row did not say.
+	TakerOnly      bool    `json:"taker_only,omitempty"`
+	TakerOnlyKnown bool    `json:"-"`
+	MakerRebate    float64 `json:"maker_rebate,omitempty"`
+	RebateKnown    bool    `json:"-"`
 }
 
 func normalize(m gammaMarket, ev *gammaEvent) Market {
@@ -171,12 +182,32 @@ func normalize(m gammaMarket, ev *gammaEvent) Market {
 			break
 		}
 	}
-	if m.FeesEnabled && m.FeeSchedule != nil && m.FeeSchedule.Rate > 0 {
-		out.FeeRate, out.FeeExponent = m.FeeSchedule.Rate, m.FeeSchedule.Exponent
-		if out.FeeExponent <= 0 {
-			out.FeeExponent = 1
+	switch {
+	case m.FeesEnabled != nil && !*m.FeesEnabled:
+		// Explicit false is the firm fee-free answer.
+		out.FeeKnown = true
+	case m.FeeSchedule != nil:
+		// A schedule with rate 0 is also a real fee-free answer.
+		out.FeeKnown = true
+		if m.FeeSchedule.Rate > 0 {
+			out.FeeRate, out.FeeExponent = m.FeeSchedule.Rate, m.FeeSchedule.Exponent
+			if out.FeeExponent <= 0 {
+				out.FeeExponent = 1
+			}
+			if m.FeeSchedule.TakerOnly != nil {
+				out.TakerOnly, out.TakerOnlyKnown = *m.FeeSchedule.TakerOnly, true
+			}
+			rebate := m.FeeSchedule.RebateRate
+			if rebate <= 0 {
+				rebate = m.FeeSchedule.MakerRebate
+			}
+			if rebate > 0 {
+				out.MakerRebate, out.RebateKnown = rebate, true
+			}
 		}
 	}
+	// feesEnabled true with no feeSchedule stays FeeKnown=false: fees exist,
+	// but the schedule was not returned, so a 0 rate would be a lie.
 	for _, p := range m.OutcomePrices {
 		out.Prices = append(out.Prices, venues.ParseF(p))
 	}
@@ -560,7 +591,6 @@ const historyChunk = 14 * 24 * 3600
 
 func (c *Client) HistoryRange(ctx context.Context, tokenID string, start, end int64, fidelity int) ([]PricePoint, error) {
 	var out []PricePoint
-	last := int64(-1)
 	for from := start; from < end; from += historyChunk {
 		to := min(from+historyChunk, end)
 		var res struct {
@@ -570,14 +600,37 @@ func (c *Client) HistoryRange(ctx context.Context, tokenID string, start, end in
 		if err := c.h.JSON(ctx, httpx.Req{URL: ClobURL + "/prices-history", Query: q, TTL: 5 * time.Minute}, &res); err != nil {
 			return nil, err
 		}
-		for _, p := range res.History {
-			if p.T > last { // chunks share their edges
-				out = append(out, p)
-				last = p.T
+		// The CLOB sometimes appends the current price outside the
+		// requested [from,to] window. Dropping it here matters: keeping it
+		// would advance the old `last` watermark past every real point in
+		// the following chunks, leaving one point for a month.
+		out = append(out, historyWindow(res.History, from, to)...)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].T < out[j].T })
+	if len(out) > 1 {
+		n := 1
+		for i := 1; i < len(out); i++ {
+			if out[i].T == out[n-1].T {
+				continue
 			}
+			out[n] = out[i]
+			n++
 		}
+		out = out[:n]
 	}
 	return out, nil
+}
+
+// historyWindow keeps only points inside [from,to]. It is separate so the
+// out-of-range-current-point regression is testable without a network.
+func historyWindow(points []PricePoint, from, to int64) []PricePoint {
+	out := make([]PricePoint, 0, len(points))
+	for _, p := range points {
+		if p.T >= from && p.T <= to {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 type Level struct {

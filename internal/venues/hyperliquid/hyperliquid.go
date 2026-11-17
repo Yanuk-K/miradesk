@@ -110,7 +110,8 @@ func (c *Client) NormalizeCoin(ctx context.Context, in string) (string, *Perp, e
 }
 
 type Candle struct {
-	T      int64   `json:"t"`
+	T      int64   `json:"t"`                 // bucket open, unix ms
+	CloseT int64   `json:"close_t,omitempty"` // bucket close, unix ms
 	Open   float64 `json:"open"`
 	High   float64 `json:"high"`
 	Low    float64 `json:"low"`
@@ -127,6 +128,21 @@ var intervalDur = map[string]time.Duration{
 
 func ValidInterval(iv string) bool { _, ok := intervalDur[iv]; return ok }
 
+type rawCandle struct {
+	OpenTime  int64      `json:"t"`
+	CloseTime int64      `json:"T"`
+	O         venues.Num `json:"o"`
+	H         venues.Num `json:"h"`
+	L         venues.Num `json:"l"`
+	C         venues.Num `json:"c"`
+	V         venues.Num `json:"v"`
+	N         int        `json:"n"`
+}
+
+func (r rawCandle) candle() Candle {
+	return Candle{T: r.OpenTime, CloseT: r.CloseTime, Open: r.O.F(), High: r.H.F(), Low: r.L.F(), Close: r.C.F(), Volume: r.V.F(), Trades: r.N}
+}
+
 // Candles fetches OHLCV. Hyperliquid caps a snapshot at 5000 bars.
 func (c *Client) Candles(ctx context.Context, coin, interval string, start, end time.Time) ([]Candle, error) {
 	if !ValidInterval(interval) {
@@ -138,15 +154,7 @@ func (c *Client) Candles(ctx context.Context, coin, interval string, start, end 
 	if start.IsZero() {
 		start = end.Add(-300 * intervalDur[interval])
 	}
-	var raw []struct {
-		T int64      `json:"t"`
-		O venues.Num `json:"o"`
-		H venues.Num `json:"h"`
-		L venues.Num `json:"l"`
-		C venues.Num `json:"c"`
-		V venues.Num `json:"v"`
-		N int        `json:"n"`
-	}
+	var raw []rawCandle
 	ttl := min(intervalDur[interval]/4, 5*time.Minute)
 	body := map[string]any{"type": "candleSnapshot", "req": map[string]any{
 		"coin": coin, "interval": interval,
@@ -157,7 +165,7 @@ func (c *Client) Candles(ctx context.Context, coin, interval string, start, end 
 	}
 	out := make([]Candle, 0, len(raw))
 	for _, r := range raw {
-		out = append(out, Candle{T: r.T, Open: r.O.F(), High: r.H.F(), Low: r.L.F(), Close: r.C.F(), Volume: r.V.F(), Trades: r.N})
+		out = append(out, r.candle())
 	}
 	return out, nil
 }

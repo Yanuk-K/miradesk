@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -39,6 +40,7 @@ import (
 	"github.com/Yanuk-K/miradesk/internal/mcp"
 	"github.com/Yanuk-K/miradesk/internal/miramarket"
 	"github.com/Yanuk-K/miradesk/internal/opps"
+	"github.com/Yanuk-K/miradesk/internal/relations"
 	"github.com/Yanuk-K/miradesk/internal/research"
 	"github.com/Yanuk-K/miradesk/internal/runs"
 	"github.com/Yanuk-K/miradesk/internal/scanner"
@@ -73,6 +75,7 @@ type app struct {
 	links   *links.Labeler
 	fred    *fred.Client
 	sec     *sec.Client
+	rel     *relations.Service
 	agent   *agent.Agent
 }
 
@@ -85,6 +88,13 @@ func build(cfg config.Config) (*app, error) {
 	lc := llm.New(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMUserAgent, cfg.LLMTimeout)
 	jev := typesafe.New(cfg.TypesafeKey, cfg.TypesafeModel)
 	mk := &markets.Hub{PM: polymarket.New(h), HL: hyperliquid.New(h), BS: basestocks.New(h, cfg.MiramarketAPIURL), Jev: jev}
+	relRepo, relErr := relations.OpenRepo(cfg.DataDir)
+	if relErr != nil {
+		// A corrupt measurements file must not take down serve/ask/tools.
+		// Measurements still run; only this file's persistence is disabled.
+		slog.Warn("relations persistence unavailable", "err", relErr)
+	}
+	relSvc := &relations.Service{Fetch: &relations.Fetcher{PM: mk.PM, HL: mk.HL}, Repo: relRepo}
 	rh := research.NewHub(h)
 	rh.FinnhubKey, rh.CryptoPanicKey, rh.XBearer = cfg.FinnhubKey, cfg.CryptoPanicKey, cfg.XBearerToken
 	rh.RedditID, rh.RedditSecret = cfg.RedditClientID, cfg.RedditSecret
@@ -120,11 +130,11 @@ func build(cfg config.Config) (*app, error) {
 		}}
 	ag := agent.New(agent.Deps{LLM: lc, Model: cfg.LLMModel, FastModel: cfg.LLMFastModel, MaxSteps: cfg.AgentMaxSteps, MaxTokens: cfg.LLMMaxTokens,
 		Markets: mk, Research: rh, Scorer: scorer, Store: st, Miramarket: mm, Runs: book, Account: acct, Theses: theses, ThesisMonitor: monitor, Opps: oppRepo, OppScanner: oppScan, Calendar: cal, Kalshi: kc, Links: labeler, Jev: jev, PublicURL: cfg.PublicURL,
-		FRED: fc, SEC: sc, BankrollUSD: cfg.BankrollUSD,
+		FRED: fc, SEC: sc, BankrollUSD: cfg.BankrollUSD, Relations: relSvc,
 		Widgets: agent.WidgetInfos((&widgets.Server{}).Catalog(), func(e widgets.CatalogEntry) agent.WidgetInfo {
 			return agent.WidgetInfo{ID: e.ID, Name: e.Name, Desc: e.Description, W: e.W, H: e.H, Params: e.Params}
 		})})
-	return &app{cfg: cfg, store: st, llm: lc, markets: mk, res: rh, scorer: scorer, mm: mm, runs: book, acct: acct, theses: theses, monitor: monitor, opps: oppRepo, oppScan: oppScan, cal: cal, kalshi: kc, links: labeler, fred: fc, sec: sc, agent: ag}, nil
+	return &app{cfg: cfg, store: st, llm: lc, markets: mk, res: rh, scorer: scorer, mm: mm, runs: book, acct: acct, theses: theses, monitor: monitor, opps: oppRepo, oppScan: oppScan, cal: cal, kalshi: kc, links: labeler, fred: fc, sec: sc, rel: relSvc, agent: ag}, nil
 }
 
 func main() {
@@ -160,6 +170,8 @@ func main() {
 		err = (&mcp.Server{Agent: a.agent, Version: version}).ServeStdio(ctx, os.Stdin, os.Stdout)
 	case "scan":
 		(&scanner.Scanner{Store: a.store, Research: a.res, Scorer: a.scorer, Every: time.Hour}).ScanOnce(ctx)
+	case "relations":
+		err = a.relationsCmd(ctx, args)
 	case "tools":
 		for _, t := range a.agent.Tools() {
 			fmt.Printf("%-24s %s\n", t.Name, firstSentence(t.Description))
@@ -185,6 +197,9 @@ miradesk — the Miramarket research desk
   miradesk miramarket <cli args…>    run the Miramarket CLI with the agent's settings
                                      (e.g. login, auth status, account status, strategies list)
   miradesk scan                      score the sentiment watchlist once
+  miradesk relations measure --market <id> --token <clob-token-id> --venue hyperliquid --symbol BTC [--bucket 1h] [--days 30]
+                                     measure whether a Polymarket probability leads an instrument
+  miradesk relations list            print saved measurements from data/relations.json
   miradesk mcp                       MCP server on stdio (Claude Desktop/Code, Cursor, …);
                                      over HTTP it is served at /mcp by "miradesk serve"
   miradesk tools                     list agent tools
@@ -251,6 +266,97 @@ func (a *app) miramarketCmd(ctx context.Context, args []string) error {
 		os.Exit(exit.ExitCode()) // the CLI already printed its own error
 	}
 	return err
+}
+
+// relationsCmd measures one link or lists the persisted measurements. It is
+// the terminal twin of the agent's `relations` tool.
+func (a *app) relationsCmd(ctx context.Context, args []string) error {
+	if len(args) == 0 || args[0] == "list" {
+		return printJSON(a.rel.List())
+	}
+	if args[0] != "measure" {
+		return errors.New(`usage: miradesk relations measure --token <clob-token-id> --venue hyperliquid --symbol BTC [--market <id>] [--bucket 1h] [--days 30] [--from RFC3339] [--to RFC3339]`)
+	}
+	fs := flag.NewFlagSet("relations measure", flag.ExitOnError)
+	market := fs.String("market", "", "Polymarket market/event id (for the live fee schedule)")
+	token := fs.String("token", "", "Polymarket CLOB outcome token id")
+	venue := fs.String("venue", "hyperliquid", "instrument venue")
+	symbol := fs.String("symbol", "", "instrument symbol (BTC, xyz:NVDA)")
+	bucket := fs.String("bucket", "1h", "bucket: 1h or 1d")
+	days := fs.Float64("days", 0, "lookback days (default 30 for 1h, 365 for 1d)")
+	fromStr := fs.String("from", "", "start time (RFC3339 or YYYY-MM-DD)")
+	toStr := fs.String("to", "", "end time (RFC3339 or YYYY-MM-DD; default now)")
+	maxLagHours := fs.Float64("max-lag-hours", 0, "narrower lag cap in hours (still clamped to ±48 buckets)")
+	_ = fs.Parse(args[1:])
+	if strings.TrimSpace(*token) == "" || strings.TrimSpace(*symbol) == "" {
+		return errors.New("relations measure needs --token and --symbol")
+	}
+	b, err := relations.NormalizeBucket(*bucket)
+	if err != nil {
+		return err
+	}
+	to := time.Now().UTC()
+	if *toStr != "" {
+		if to, err = parseCLITime(*toStr); err != nil {
+			return fmt.Errorf("to: %w", err)
+		}
+	}
+	var from time.Time
+	if *fromStr != "" {
+		if from, err = parseCLITime(*fromStr); err != nil {
+			return fmt.Errorf("from: %w", err)
+		}
+	} else {
+		d := *days
+		if d <= 0 {
+			d = 30
+			if b == "1d" {
+				d = 365
+			}
+		}
+		from = to.Add(-time.Duration(d * 24 * float64(time.Hour)))
+	}
+	if !from.Before(to) {
+		return fmt.Errorf("from (%s) must be before to (%s)", from.Format(time.RFC3339), to.Format(time.RFC3339))
+	}
+	bucketHours := 1.0
+	if b == "1d" {
+		bucketHours = 24
+	}
+	maxLag := 0
+	if *maxLagHours > 0 {
+		maxLag = int(*maxLagHours / bucketHours)
+		if maxLag < 1 {
+			maxLag = 1
+		}
+	}
+	res, err := a.rel.Measure(ctx, relations.MeasureRequest{
+		SignalMarketID: *market, SignalTokenID: *token, Venue: *venue, Symbol: *symbol,
+		Bucket: b, From: from, To: to, MaxLagBuckets: maxLag,
+	})
+	if err != nil {
+		return err
+	}
+	if res.Relation.Note != "" {
+		fmt.Fprintln(os.Stderr, "note:", res.Relation.Note)
+	}
+	return printJSON(res)
+}
+
+func parseCLITime(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04", "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("parse %q as RFC3339 or YYYY-MM-DD", s)
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
 }
 
 func firstSentence(s string) string {
