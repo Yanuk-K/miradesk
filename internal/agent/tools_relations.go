@@ -18,7 +18,9 @@ func relationTools() []*Tool {
 		{
 			Name: "relations", Label: "Measuring prediction-market lead/lag",
 			Description: "Measure whether a Polymarket probability leads a tradeable instrument (action=measure), or list saved measurements (action=list). " +
-				"measure aligns the market's implied probability and the instrument's price on a 1h or 1d grid, scans lags only inside ±48 buckets, and returns the best lag in hours, its hit rate (sign agreement), a shifted-lag baseline, the binomial z and the sample size. " +
+				"measure aligns the market's implied probability and the instrument's price on a 1h, 4h or 1d grid (default auto: the bucket comes from the signal's median print gap), scans lags only inside ±48 buckets, and returns the chosen bucket and bucket_reason, the best lag in hours, its hit rate (sign agreement), a shifted-lag baseline, the binomial z and the sample size. " +
+				"Significance is scan-wide, not per lag: the instrument's bucket order is shuffled 1000 times, the same scan is re-run, and p_scan is the fraction of shuffles whose best |z| reaches the observed best; null_max_z_p95 is that null's 95th percentile. significant = p_scan <= 0.05. A low per-lag z is not significant by itself. " +
+				"When significant is false, the result is inconclusive — the best lag is within what shuffling produces — and must not be reported as a finding. " +
 				"With fewer than 48 usable changes the metrics are null and note says insufficient_history: report that, do not invent a link. " +
 				"Also returns cost_of_expression for both legs from live fee schedules: Polymarket's Gamma rate/p(1−p), takerOnly and maker rebate, and Hyperliquid's live taker fee; cheapest says where the view is cheapest to express. " +
 				"Get signal_token_id from polymarket_market (the YES outcome token). Supported instrument venue: hyperliquid (e.g. BTC, xyz:NVDA).",
@@ -28,8 +30,8 @@ func relationTools() []*Tool {
 				"signal_token_id":  "string|Polymarket CLOB outcome token id to measure (required for measure)",
 				"venue":            "string(hyperliquid,base_stocks)|Instrument venue (default hyperliquid; base_stocks is rejected, it has no live fee schedule)",
 				"symbol":           "string|Instrument symbol, e.g. BTC, ETH, xyz:NVDA",
-				"bucket":           "string(1h,1d)|Grid bucket (default 1h)",
-				"days":             "number|Lookback days (default 30 for 1h, 365 for 1d); ignored when from is set",
+				"bucket":           "string(auto,1h,4h,1d)|Grid bucket (default auto: median signal print gap, rounded up, with enough buckets for MinSamples)",
+				"days":             "number|Lookback days (default 30 for auto/1h/4h, 365 for explicit 1d); ignored when from is set",
 				"from":             "string|Start time (RFC3339 or YYYY-MM-DD); overrides days",
 				"to":               "string|End time (RFC3339 or YYYY-MM-DD); default now",
 				"max_lag_hours":    "number|Optional narrower lag cap in hours (still clamped to ±48 buckets)",
@@ -88,7 +90,7 @@ func measureRelation(c *Call, marketID, tokenID, venue, symbol, bucket string, d
 	if strings.TrimSpace(symbol) == "" {
 		return nil, fmt.Errorf("symbol is required, e.g. BTC or xyz:NVDA")
 	}
-	bucket, err := relations.NormalizeBucket(bucket)
+	bucket, auto, err := relations.ParseBucketRequest(bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +114,7 @@ func measureRelation(c *Call, marketID, tokenID, venue, symbol, bucket string, d
 	} else {
 		if days <= 0 {
 			days = 30
-			if bucket == "1d" {
+			if !auto && bucket == "1d" {
 				days = 365
 			}
 		}
@@ -121,20 +123,13 @@ func measureRelation(c *Call, marketID, tokenID, venue, symbol, bucket string, d
 	if !start.Before(end) {
 		return nil, fmt.Errorf("from must be before to")
 	}
-	bucketHours := 1.0
-	if bucket == "1d" {
-		bucketHours = 24
-	}
-	maxLagBuckets := 0
-	if maxLagHours > 0 {
-		maxLagBuckets = int(math.Round(maxLagHours / bucketHours))
-		if maxLagBuckets < 1 {
-			maxLagBuckets = 1
-		}
+	requested := bucket
+	if auto {
+		requested = relations.AutoBucket
 	}
 	res, err := c.A.d.Relations.Measure(c.Ctx, relations.MeasureRequest{
 		SignalMarketID: marketID, SignalTokenID: tokenID, Venue: venue, Symbol: symbol,
-		Bucket: bucket, From: start, To: end, MaxLagBuckets: maxLagBuckets,
+		Bucket: requested, From: start, To: end, MaxLagHours: maxLagHours,
 	})
 	if err != nil {
 		return nil, err
@@ -143,7 +138,10 @@ func measureRelation(c *Call, marketID, tokenID, venue, symbol, bucket string, d
 	if rel.Note != "" {
 		c.Warn("relations: " + rel.Note)
 	}
-	_ = c.Out.Table(c.Name("Relation: "+symbol+" ← "+marketID), "Best bounded lead/lag and its null", []map[string]any{relationRow(rel)})
+	if rel.Verdict() == "inconclusive" {
+		c.Warn("relations: inconclusive — the best lag is within what shuffling produces")
+	}
+	_ = c.Out.Table(c.Name("Relation: "+symbol+" ← "+marketID), "Best bounded lead/lag and its scan-wide null", []map[string]any{relationRow(rel)})
 	return map[string]any{
 		"relation":           rel,
 		"cost_of_expression": res.Cost,
@@ -167,8 +165,11 @@ func relationRow(rel relations.Relation) map[string]any {
 	return map[string]any{
 		"signal": rel.SignalMarketID, "token": short(rel.SignalTokenID, 14),
 		"instrument": rel.InstrumentVenue + ":" + rel.InstrumentSymbol, "bucket": rel.Bucket,
+		"bucket_reason": rel.BucketReason, "verdict": rel.Verdict(),
 		"lead_lag_hours": nz(rel.LeadLagHours), "hit_rate": nz(rel.HitRate), "baseline": nz(rel.Baseline), "z": nz(rel.Z),
-		"n": rel.SampleSize, "note": rel.Note,
+		"p_scan": nz(rel.PScan), "null_max_z_p95": nz(rel.NullMaxZP95), "significant": rel.Significant,
+		"null_permutations": rel.NullPermutations,
+		"n":                 rel.SampleSize, "note": rel.Note,
 	}
 }
 
@@ -181,16 +182,36 @@ func nz(f *float64) any {
 }
 
 func relationInterpretation(rel relations.Relation) string {
-	if rel.HitRate == nil || rel.LeadLagHours == nil || rel.Baseline == nil || rel.Z == nil {
+	switch rel.Verdict() {
+	case "not_measured":
 		if rel.Note != "" {
 			return "Not measured: " + rel.Note + ". Report insufficient history; do not claim a link."
 		}
 		return "Not measured: no usable paired changes."
+	case "unverified":
+		return "Measured before the scan-wide permutation test; treat as inconclusive and re-measure before reporting a link."
+	case "inconclusive":
+		p, p95 := 1.0, 0.0
+		if rel.PScan != nil {
+			p = *rel.PScan
+		}
+		if rel.NullMaxZP95 != nil {
+			p95 = *rel.NullMaxZP95
+		}
+		return fmt.Sprintf("Inconclusive — the best lag is within what shuffling produces (best z %.2f vs shuffled-max |z| p95 %.2f; p_scan %.3f over %d shuffles; n %d). Do not report a lead/lag link.",
+			*rel.Z, p95, p, rel.NullPermutations, rel.SampleSize)
 	}
 	dir := "leads"
 	if *rel.LeadLagHours < 0 {
 		dir = "lags"
 	}
-	return fmt.Sprintf("At the best bounded lag the signal %s the instrument by %.1f h; sign agreement %.1f%% vs a shifted-null baseline of %.1f%% (z %.2f, n %d). This is descriptive, not a trading edge: it is in-sample and says nothing about fees, execution or causation.",
-		dir, math.Abs(*rel.LeadLagHours), *rel.HitRate*100, *rel.Baseline*100, *rel.Z, rel.SampleSize)
+	p, p95 := 0.0, 0.0
+	if rel.PScan != nil {
+		p = *rel.PScan
+	}
+	if rel.NullMaxZP95 != nil {
+		p95 = *rel.NullMaxZP95
+	}
+	return fmt.Sprintf("At the best bounded lag the signal %s the instrument by %.1f h; sign agreement %.1f%% vs a shifted-null baseline of %.1f%% (z %.2f, n %d). Only %.1f%% of shuffled scans matched or beat the observed best (p_scan %.3f vs shuffled-max |z| p95 %.2f), so significant=true. This is descriptive, not a trading edge: it is in-sample and says nothing about fees, execution or causation.",
+		dir, math.Abs(*rel.LeadLagHours), *rel.HitRate*100, *rel.Baseline*100, *rel.Z, rel.SampleSize, p*100, p, p95)
 }

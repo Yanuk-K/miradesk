@@ -86,7 +86,7 @@ miradesk ask [-v] [-model m] [-deep] "…"  # run the agent in the terminal
 miradesk mcp                              # MCP server on stdio
 miradesk miramarket <args…>               # any miramarket-cli command, e.g. login, account status
 miradesk scan                             # score the sentiment watchlist once
-miradesk relations measure --market <id> --token … --venue hyperliquid --symbol BTC [--bucket 1h] [--days 30]
+miradesk relations measure --market <id> --token … --venue hyperliquid --symbol BTC [--bucket auto|1h|4h|1d] [--days 30]
 miradesk relations list                   # saved lead/lag metrics from data/relations.json
 miradesk tools                            # list the agent's tools
 ```
@@ -174,7 +174,7 @@ The agent has 51 tools. The 45 that don't need the browser are also served over 
 | Hyperliquid | `hyperliquid_perps` (main dex plus the HIP-3 dexes xyz, para, mkts and io), `hyperliquid_chart` (candles, SMA, RSI, ATR, realized vol), `hyperliquid_funding` (history and predicted funding vs Binance and Bybit), `hyperliquid_orderbook` |
 | Stocks | `stocks_overview` (Base token vs oracle vs HIP-3 perp vs listed equity, and whether the US session is open), `stock_chart` |
 | Cross-venue | `compare_assets` (aligned series, return correlations, lead/lag), `kalshi` (Kalshi prices as a second opinion) |
-| Measurement | `relations` (does a Polymarket probability lead an instrument? bounded lag, hit rate, shifted-null z, sample size, and live fee/cost-of-expression for both legs; hyperliquid only — base_stocks has history but no live execution fee schedule) |
+| Measurement | `relations` (does a Polymarket probability lead an instrument? auto bucket from the signal's median print gap, bounded lag, hit rate, shifted-null z, scan-wide permutation p_scan/significance, sample size, and live fee/cost-of-expression for both legs; hyperliquid only — base_stocks has history but no live execution fee schedule) |
 | Macro & filings | `fred_series`, `fred_search`, `sec_filings`, `sec_financials`, `sec_search` |
 | Research | `news_search`, `social_search`, `web_search`, `read_url`, `crypto_fear_greed`, `sentiment_analysis`, `sentiment_history`, `watchlist` |
 | Jev | `polymarket_judge` (P(YES) with the price withheld, then edge and a trade or pass decision in code), `market_drivers` (related markets, scenario table, hedge leg) |

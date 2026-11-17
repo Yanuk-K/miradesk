@@ -197,7 +197,7 @@ miradesk — the Miramarket research desk
   miradesk miramarket <cli args…>    run the Miramarket CLI with the agent's settings
                                      (e.g. login, auth status, account status, strategies list)
   miradesk scan                      score the sentiment watchlist once
-  miradesk relations measure --market <id> --token <clob-token-id> --venue hyperliquid --symbol BTC [--bucket 1h] [--days 30]
+  miradesk relations measure --market <id> --token <clob-token-id> --venue hyperliquid --symbol BTC [--bucket auto|1h|4h|1d] [--days 30]
                                      measure whether a Polymarket probability leads an instrument
   miradesk relations list            print saved measurements from data/relations.json
   miradesk mcp                       MCP server on stdio (Claude Desktop/Code, Cursor, …);
@@ -275,23 +275,25 @@ func (a *app) relationsCmd(ctx context.Context, args []string) error {
 		return printJSON(a.rel.List())
 	}
 	if args[0] != "measure" {
-		return errors.New(`usage: miradesk relations measure --token <clob-token-id> --venue hyperliquid --symbol BTC [--market <id>] [--bucket 1h] [--days 30] [--from RFC3339] [--to RFC3339]`)
+		return errors.New(`usage: miradesk relations measure --token <clob-token-id> --venue hyperliquid --symbol BTC [--market <id>] [--bucket auto|1h|4h|1d] [--days 30] [--from RFC3339] [--to RFC3339]`)
 	}
 	fs := flag.NewFlagSet("relations measure", flag.ExitOnError)
 	market := fs.String("market", "", "Polymarket market/event id (for the live fee schedule)")
 	token := fs.String("token", "", "Polymarket CLOB outcome token id")
 	venue := fs.String("venue", "hyperliquid", "instrument venue")
 	symbol := fs.String("symbol", "", "instrument symbol (BTC, xyz:NVDA)")
-	bucket := fs.String("bucket", "1h", "bucket: 1h or 1d")
-	days := fs.Float64("days", 0, "lookback days (default 30 for 1h, 365 for 1d)")
+	bucket := fs.String("bucket", "auto", "bucket: auto, 1h, 4h or 1d (auto uses the signal's median print gap)")
+	days := fs.Float64("days", 0, "lookback days (default 30 for auto/1h/4h, 365 for explicit 1d)")
 	fromStr := fs.String("from", "", "start time (RFC3339 or YYYY-MM-DD)")
 	toStr := fs.String("to", "", "end time (RFC3339 or YYYY-MM-DD; default now)")
 	maxLagHours := fs.Float64("max-lag-hours", 0, "narrower lag cap in hours (still clamped to ±48 buckets)")
+	permutations := fs.Int("permutations", 0, "shuffles for the scan-wide null (default 1000)")
+	seed := fs.Int64("seed", 0, "shuffle seed (default 0x5EED)")
 	_ = fs.Parse(args[1:])
 	if strings.TrimSpace(*token) == "" || strings.TrimSpace(*symbol) == "" {
 		return errors.New("relations measure needs --token and --symbol")
 	}
-	b, err := relations.NormalizeBucket(*bucket)
+	b, auto, err := relations.ParseBucketRequest(*bucket)
 	if err != nil {
 		return err
 	}
@@ -310,7 +312,7 @@ func (a *app) relationsCmd(ctx context.Context, args []string) error {
 		d := *days
 		if d <= 0 {
 			d = 30
-			if b == "1d" {
+			if !auto && b == "1d" {
 				d = 365
 			}
 		}
@@ -319,26 +321,27 @@ func (a *app) relationsCmd(ctx context.Context, args []string) error {
 	if !from.Before(to) {
 		return fmt.Errorf("from (%s) must be before to (%s)", from.Format(time.RFC3339), to.Format(time.RFC3339))
 	}
-	bucketHours := 1.0
-	if b == "1d" {
-		bucketHours = 24
-	}
-	maxLag := 0
-	if *maxLagHours > 0 {
-		maxLag = int(*maxLagHours / bucketHours)
-		if maxLag < 1 {
-			maxLag = 1
-		}
+	requested := b
+	if auto {
+		requested = relations.AutoBucket
 	}
 	res, err := a.rel.Measure(ctx, relations.MeasureRequest{
 		SignalMarketID: *market, SignalTokenID: *token, Venue: *venue, Symbol: *symbol,
-		Bucket: b, From: from, To: to, MaxLagBuckets: maxLag,
+		Bucket: requested, From: from, To: to, MaxLagHours: *maxLagHours,
+		Permutations: *permutations, Seed: *seed,
 	})
 	if err != nil {
 		return err
 	}
 	if res.Relation.Note != "" {
 		fmt.Fprintln(os.Stderr, "note:", res.Relation.Note)
+	}
+	fmt.Fprintf(os.Stderr, "bucket: %s (%s)\n", res.Relation.Bucket, res.Relation.BucketReason)
+	switch res.Relation.Verdict() {
+	case "inconclusive":
+		fmt.Fprintln(os.Stderr, "inconclusive — the best lag is within what shuffling produces")
+	case "unverified":
+		fmt.Fprintln(os.Stderr, "unverified — measured without the scan-wide permutation test; re-measure")
 	}
 	return printJSON(res)
 }

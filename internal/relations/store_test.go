@@ -72,12 +72,18 @@ func TestKeyIncludesEveryAxis(t *testing.T) {
 }
 
 func TestBucketParsing(t *testing.T) {
-	for in, want := range map[string]string{"": "1h", "1h": "1h", "hour": "1h", "1d": "1d", "day": "1d"} {
+	for in, want := range map[string]string{"": "1h", "1h": "1h", "hour": "1h", "4h": "4h", "4hour": "4h", "1d": "1d", "day": "1d"} {
 		if got, err := NormalizeBucket(in); err != nil || got != want {
 			t.Fatalf("NormalizeBucket(%q) = %q, %v", in, got, err)
 		}
 	}
-	if _, err := NormalizeBucket("4h"); err == nil {
-		t.Fatal("4h should be rejected")
+	if _, err := NormalizeBucket("2h"); err == nil {
+		t.Fatal("2h should be rejected")
+	}
+	for in, wantAuto := range map[string]bool{"": true, "auto": true, "AUTO": true, "1h": false} {
+		got, auto, err := ParseBucketRequest(in)
+		if err != nil || auto != wantAuto {
+			t.Fatalf("ParseBucketRequest(%q) = %q, %v, %v", in, got, auto, err)
+		}
 	}
 }

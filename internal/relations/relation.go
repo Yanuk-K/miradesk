@@ -7,6 +7,7 @@ package relations
 import (
 	"fmt"
 	"math"
+	"math/rand"
 	"sort"
 	"strings"
 	"time"
@@ -19,8 +20,21 @@ const (
 	// MaxLagBuckets bounds the lead/lag scan. A wider scan always finds a
 	// "significant" lag in noise; callers may narrow it but never widen it.
 	MaxLagBuckets = 48
-	// DefaultBucket is the grid the desk compares on.
+	// DefaultBucket is the grid explicit callers get when they do not ask
+	// for auto. The CLI and agent tool default to AutoBucket instead.
 	DefaultBucket = "1h"
+	// DefaultPermutations is how many instrument-order shuffles the
+	// scan-wide null uses. It is deliberately fixed so p_scan is
+	// reproducible across runs.
+	DefaultPermutations = 1000
+	// MinPermutations is the least usable shuffle count that may support a
+	// significant result. Below it the Monte Carlo resolution is too coarse
+	// to distinguish a real 0.05 tail from zero.
+	MinPermutations = 100
+	// DefaultNullSeed makes the permutation stream deterministic.
+	DefaultNullSeed int64 = 0x5EED
+	// SignificanceLevel is the p_scan cutoff for significant.
+	SignificanceLevel = 0.05
 )
 
 // Point is one price observation. T is unix milliseconds; P is a probability
@@ -39,26 +53,56 @@ type Relation struct {
 	InstrumentVenue  string   `json:"instrument_venue"`
 	InstrumentSymbol string   `json:"instrument_symbol"`
 	Bucket           string   `json:"bucket"`
+	BucketReason     string   `json:"bucket_reason,omitempty"`
 	LeadLagHours     *float64 `json:"lead_lag_hours"`
 	HitRate          *float64 `json:"hit_rate"`
 	Baseline         *float64 `json:"baseline_hit_rate"`
 	Z                *float64 `json:"z"`
-	SampleSize       int      `json:"sample_size"`
-	WindowFrom       int64    `json:"window_from"`
-	WindowTo         int64    `json:"window_to"`
-	MeasuredAt       int64    `json:"measured_at"`
-	Note             string   `json:"note,omitempty"`
+	// PScan is the fraction of instrument-order shuffles whose best scan
+	// value was at least the observed best. It is the multiplicity-aware
+	// number; the per-lag z is not a significance test.
+	PScan       *float64 `json:"p_scan"`
+	NullMaxZP95 *float64 `json:"null_max_z_p95"`
+	// Significant is PScan <= SignificanceLevel. False also covers
+	// unmeasured/legacy records; use Verdict to tell those apart.
+	Significant      bool   `json:"significant"`
+	NullPermutations int    `json:"null_permutations,omitempty"`
+	SampleSize       int    `json:"sample_size"`
+	WindowFrom       int64  `json:"window_from"`
+	WindowTo         int64  `json:"window_to"`
+	MeasuredAt       int64  `json:"measured_at"`
+	Note             string `json:"note,omitempty"`
 }
 
-// Options describes what to measure. Bucket is "1h" (default) or "1d";
-// MaxLagBuckets is clamped to MaxLagBuckets.
+// Verdict classifies a Relation for downstream text. Only "significant"
+// may be rendered as a measured lead/lag finding.
+func (r Relation) Verdict() string {
+	if r.HitRate == nil || r.LeadLagHours == nil || r.Baseline == nil || r.Z == nil {
+		return "not_measured"
+	}
+	if r.PScan == nil {
+		return "unverified"
+	}
+	if r.Significant {
+		return "significant"
+	}
+	return "inconclusive"
+}
+
+// Options describes what to measure. Bucket is "1h", "4h", "1d" or "auto"
+// (empty also means auto). MaxLagBuckets is clamped to MaxLagBuckets.
+// Permutations and Seed exist so tests can pin the null; the defaults are
+// DefaultPermutations and DefaultNullSeed.
 type Options struct {
 	SignalMarketID   string
 	SignalTokenID    string
 	InstrumentVenue  string
 	InstrumentSymbol string
 	Bucket           string
+	BucketReason     string
 	MaxLagBuckets    int
+	Permutations     int
+	Seed             int64
 	MeasuredAt       int64
 }
 
@@ -94,21 +138,26 @@ func BucketDuration(bucket string) (time.Duration, error) {
 	switch strings.ToLower(strings.TrimSpace(bucket)) {
 	case "", "1h", "h", "hour", "hourly", "60m":
 		return time.Hour, nil
+	case "4h", "4hr", "4hour", "4hours", "240m":
+		return 4 * time.Hour, nil
 	case "1d", "d", "day", "daily", "24h":
 		return 24 * time.Hour, nil
 	}
-	return 0, fmt.Errorf("invalid bucket %q (want 1h or 1d)", bucket)
+	return 0, fmt.Errorf("invalid bucket %q (want 1h, 4h or 1d)", bucket)
 }
 
-// NormalizeBucket returns the canonical bucket name.
+// NormalizeBucket returns the canonical bucket name. Auto is intentionally
+// not a bucket here: ParseBucketRequest resolves the request first.
 func NormalizeBucket(bucket string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(bucket)) {
 	case "", "1h", "h", "hour", "hourly", "60m":
 		return "1h", nil
+	case "4h", "4hr", "4hour", "4hours", "240m":
+		return "4h", nil
 	case "1d", "d", "day", "daily", "24h":
 		return "1d", nil
 	}
-	return "", fmt.Errorf("invalid bucket %q (want 1h or 1d)", bucket)
+	return "", fmt.Errorf("invalid bucket %q (want 1h, 4h or 1d)", bucket)
 }
 
 type lagStat struct {
@@ -116,14 +165,38 @@ type lagStat struct {
 	hits int
 }
 
+type scanStats struct {
+	stats   []lagStat // indexed by lag + maxLag
+	bestLag int
+	bestHit float64
+	bestN   int
+	maxN    int
+}
+
 // Measure aligns the two series on a common bucket grid, scans lags in
 // [-maxLag, +maxLag] buckets, and reports the best one. A positive
 // LeadLagHours means the signal moved first: signal change at bucket t is
 // compared with instrument change at t+lag.
+//
+// The best z is the maximum of many trials, so it is not its own p-value.
+// Measure shuffles the instrument's bucket order DefaultPermutations times
+// with a fixed seed, repeats the whole bounded scan on each shuffle, and
+// reports how often the shuffled best reaches the observed best (p_scan) and
+// the 95th percentile of the shuffled best |z|.
 func Measure(signal, instrument []Point, opts Options) (Relation, error) {
-	bucket, err := NormalizeBucket(opts.Bucket)
+	bucket, auto, err := ParseBucketRequest(opts.Bucket)
 	if err != nil {
 		return Relation{}, err
+	}
+	reason := strings.TrimSpace(opts.BucketReason)
+	if auto {
+		chosen, autoReason := ChooseBucketReason(signal, signalSpan(signal))
+		bucket = chosen
+		if reason == "" {
+			reason = autoReason
+		}
+	} else if reason == "" {
+		reason = "explicit " + bucket + " override"
 	}
 	dur, _ := BucketDuration(bucket)
 	durMS := dur.Milliseconds()
@@ -131,7 +204,7 @@ func Measure(signal, instrument []Point, opts Options) (Relation, error) {
 	rel := Relation{
 		SignalMarketID: opts.SignalMarketID, SignalTokenID: opts.SignalTokenID,
 		InstrumentVenue:  strings.ToLower(strings.TrimSpace(opts.InstrumentVenue)),
-		InstrumentSymbol: opts.InstrumentSymbol, Bucket: bucket,
+		InstrumentSymbol: opts.InstrumentSymbol, Bucket: bucket, BucketReason: reason,
 		MeasuredAt: opts.MeasuredAt,
 	}
 	if rel.MeasuredAt == 0 {
@@ -150,35 +223,142 @@ func Measure(signal, instrument []Point, opts Options) (Relation, error) {
 		maxLag = MaxLagBuckets
 	}
 
-	stats := make(map[int]lagStat, 2*maxLag+1)
-	bestLag, bestHit := 0, -1.0
-	bestN := 0
-	maxN := 0
-	for lag := -maxLag; lag <= maxLag; lag++ {
-		st := lagPairs(sg, ig, common, durMS, lag)
-		stats[lag] = st
-		if st.n > maxN {
-			maxN = st.n
-		}
-		if st.n < MinSamples {
-			continue
-		}
-		hit := float64(st.hits) / float64(st.n)
-		if better(lag, hit, bestLag, bestHit) {
-			bestLag, bestHit, bestN = lag, hit, st.n
-		}
-	}
-	if bestHit < 0 {
-		rel.SampleSize = maxN
-		rel.Note = fmt.Sprintf("insufficient_history (%d/%d)", maxN, MinSamples)
+	sigDelta, sigOrigin := deltaArray(sg, durMS)
+	insDelta, insOrigin := deltaArray(ig, durMS)
+	sigAligned, insAligned, origin := alignDeltas(sigDelta, sigOrigin, insDelta, insOrigin)
+	// Preserve the original pairing rule: a signal change is only
+	// considered where the instrument also has a bucket at the signal's
+	// timestamp. Dropping this would add pairs for gappy instruments and
+	// silently change n and the hit rate.
+	sigAligned = maskToCommon(sigAligned, common, durMS, origin)
+
+	sc := scanLags(sigAligned, insAligned, maxLag)
+	if sc.bestHit < 0 {
+		rel.SampleSize = sc.maxN
+		rel.Note = fmt.Sprintf("insufficient_history (%d/%d)", sc.maxN, MinSamples)
 		return rel, nil
 	}
 
 	// The null is the same statistic on shifted lags, not a hardcoded 0.5.
 	// Leave out the best lag and its neighbours so a real lead cannot lift
 	// its own baseline.
+	baseline, z := baselineZ(sc.stats, sc.bestLag, sc.bestHit, sc.bestN, maxLag)
+
+	leadHours := float64(sc.bestLag) * dur.Hours()
+	hitRate := sc.bestHit
+	rel.LeadLagHours, rel.HitRate, rel.Baseline, rel.Z = &leadHours, &hitRate, &baseline, &z
+	rel.SampleSize = sc.bestN
+	if absInt(sc.bestLag) == maxLag {
+		rel.Note = fmt.Sprintf("best_lag_at_scan_boundary (±%d buckets)", maxLag)
+	}
+
+	perms := opts.Permutations
+	if perms <= 0 {
+		perms = DefaultPermutations
+	}
+	if perms < MinPermutations {
+		perms = MinPermutations
+	}
+	if perms > 10_000 {
+		perms = 10_000
+	}
+	seed := opts.Seed
+	if seed == 0 {
+		seed = DefaultNullSeed
+	}
+	if keys, vals := sortedValues(ig); len(keys) >= 2 && len(sigAligned) > 0 {
+		if p, p95, used := permutationNull(sigAligned, insAligned, keys, vals, durMS, origin,
+			maxLag, math.Abs(z), perms, seed); used > 0 {
+			rel.PScan, rel.NullMaxZP95 = &p, &p95
+			rel.NullPermutations = used
+			rel.Significant = used >= MinPermutations && p <= SignificanceLevel
+		}
+	}
+	return rel, nil
+}
+
+// signalSpan is the span of the signal's own observations, used when Measure
+// is called directly with bucket="auto". The service passes the requested
+// window instead.
+func signalSpan(points []Point) time.Duration {
+	times := signalTimes(points)
+	if len(times) < 2 {
+		return 0
+	}
+	return time.Duration(times[len(times)-1]-times[0]) * time.Millisecond
+}
+
+// scanLags runs the bounded scan over aligned per-bucket sign changes.
+func scanLags(sig, ins []int8, maxLag int) scanStats {
+	out := scanStats{
+		stats:   make([]lagStat, 2*maxLag+1),
+		bestLag: 0,
+		bestHit: -1,
+	}
+	for lag := -maxLag; lag <= maxLag; lag++ {
+		st := countPairs(sig, ins, lag)
+		out.stats[lag+maxLag] = st
+		if st.n > out.maxN {
+			out.maxN = st.n
+		}
+		if st.n < MinSamples {
+			continue
+		}
+		hit := float64(st.hits) / float64(st.n)
+		if better(lag, hit, out.bestLag, out.bestHit) {
+			out.bestLag, out.bestHit, out.bestN = lag, hit, st.n
+		}
+	}
+	return out
+}
+
+// countPairs counts sign agreements for one lag. sig and ins are aligned on
+// the same bucket-index origin; sig[i] != 0 means the signal changed between
+// buckets i-1 and i, and likewise for ins.
+func countPairs(sig, ins []int8, lag int) lagStat {
+	var st lagStat
+	start, end := 0, len(sig)
+	if lag > 0 {
+		end -= lag
+	} else if lag < 0 {
+		start = -lag
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end > len(sig) {
+		end = len(sig)
+	}
+	for i := start; i < end; i++ {
+		ds := sig[i]
+		if ds == 0 {
+			continue
+		}
+		j := i + lag
+		if j < 0 || j >= len(ins) {
+			continue
+		}
+		di := ins[j]
+		if di == 0 {
+			continue
+		}
+		st.n++
+		if ds == di {
+			st.hits++
+		}
+	}
+	return st
+}
+
+// baselineZ is the shifted-lag baseline and binomial z for one chosen lag.
+func baselineZ(stats []lagStat, bestLag int, bestHit float64, bestN, maxLag int) (float64, float64) {
 	nullHits, nullN := 0, 0
-	for lag, st := range stats {
+	for lag := -maxLag; lag <= maxLag; lag++ {
+		idx := lag + maxLag
+		if idx < 0 || idx >= len(stats) {
+			continue
+		}
+		st := stats[idx]
 		if st.n < MinSamples || absInt(lag-bestLag) <= 2 {
 			continue
 		}
@@ -199,15 +379,161 @@ func Measure(signal, instrument []Point, opts Options) (Relation, error) {
 	if se := math.Sqrt(baseline * (1 - baseline) / float64(bestN)); se > 0 {
 		z = (bestHit - baseline) / se
 	}
+	return baseline, z
+}
 
-	leadHours := float64(bestLag) * dur.Hours()
-	hitRate := bestHit
-	rel.LeadLagHours, rel.HitRate, rel.Baseline, rel.Z = &leadHours, &hitRate, &baseline, &z
-	rel.SampleSize = bestN
-	if absInt(bestLag) == maxLag {
-		rel.Note = fmt.Sprintf("best_lag_at_scan_boundary (±%d buckets)", maxLag)
+// permutationNull shuffles the instrument's bucket order (its prices among
+// its sorted bucket keys), rebuilds its change array, and repeats the same
+// bounded scan. It returns p_scan = fraction of shuffles whose best |z| is at
+// least the observed |z|, the 95th percentile of that null best |z|, and the
+// number of usable shuffles.
+func permutationNull(sigAligned, insAligned []int8, keys []int64, vals []float64, durMS, origin int64,
+	maxLag int, observedAbsZ float64, perms int, seed int64) (pScan, p95 float64, used int) {
+	if perms <= 0 || len(keys) < 2 || len(sigAligned) == 0 {
+		return 0, 0, 0
 	}
-	return rel, nil
+	work := append([]float64(nil), vals...)
+	permIns := make([]int8, len(insAligned))
+	rng := rand.New(rand.NewSource(seed))
+	null := make([]float64, 0, perms)
+	for n := 0; n < perms; n++ {
+		rng.Shuffle(len(work), func(i, j int) { work[i], work[j] = work[j], work[i] })
+		fillDeltas(keys, work, durMS, origin, permIns)
+		sc := scanLags(sigAligned, permIns, maxLag)
+		if sc.bestHit < 0 {
+			continue
+		}
+		_, z := baselineZ(sc.stats, sc.bestLag, sc.bestHit, sc.bestN, maxLag)
+		null = append(null, math.Abs(z))
+	}
+	used = len(null)
+	if used == 0 {
+		return 0, 0, 0
+	}
+	exceed := 0
+	for _, z := range null {
+		if z >= observedAbsZ-1e-12 {
+			exceed++
+		}
+	}
+	pScan = float64(exceed) / float64(used)
+	sort.Float64s(null)
+	idx := int(math.Ceil(0.95*float64(used))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= used {
+		idx = used - 1
+	}
+	return pScan, null[idx], used
+}
+
+// deltaArray turns a bucket grid into per-bucket sign changes. A change
+// exists only when both adjacent buckets exist; it never bridges a gap. The
+// returned origin is the bucket index of the first array element.
+func deltaArray(g map[int64]float64, durMS int64) ([]int8, int64) {
+	keys, vals := sortedValues(g)
+	if len(keys) < 2 {
+		return nil, 0
+	}
+	minK := keys[0] / durMS
+	maxK := keys[len(keys)-1] / durMS
+	out := make([]int8, int(maxK-minK+1))
+	for i := 1; i < len(keys); i++ {
+		if keys[i]-keys[i-1] != durMS {
+			continue
+		}
+		k := keys[i]/durMS - minK
+		if k < 0 || k >= int64(len(out)) {
+			continue
+		}
+		out[k] = signOf(vals[i] - vals[i-1])
+	}
+	return out, minK
+}
+
+// fillDeltas rewrites out with the sign changes of vals at keys, using the
+// same global bucket-index origin as the observed instrument array.
+func fillDeltas(keys []int64, vals []float64, durMS, origin int64, out []int8) {
+	clear(out)
+	for i := 1; i < len(keys); i++ {
+		if keys[i]-keys[i-1] != durMS {
+			continue
+		}
+		k := keys[i]/durMS - origin
+		if k < 0 || k >= int64(len(out)) {
+			continue
+		}
+		out[k] = signOf(vals[i] - vals[i-1])
+	}
+}
+
+func signOf(d float64) int8 {
+	switch {
+	case d > 0:
+		return 1
+	case d < 0:
+		return -1
+	default:
+		return 0
+	}
+}
+
+// sortedValues returns a grid's bucket starts in order and their values.
+func sortedValues(g map[int64]float64) ([]int64, []float64) {
+	keys := make([]int64, 0, len(g))
+	for k := range g {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	vals := make([]float64, len(keys))
+	for i, k := range keys {
+		vals[i] = g[k]
+	}
+	return keys, vals
+}
+
+// alignDeltas places both change arrays on one bucket-index origin. The
+// instrument must extend past the signal window, because a shifted lag can
+// read buckets after the last shared timestamp.
+func alignDeltas(sig []int8, sigOrigin int64, ins []int8, insOrigin int64) ([]int8, []int8, int64) {
+	if len(sig) == 0 || len(ins) == 0 {
+		return nil, nil, 0
+	}
+	origin := sigOrigin
+	if insOrigin < origin {
+		origin = insOrigin
+	}
+	end := sigOrigin + int64(len(sig))
+	if insEnd := insOrigin + int64(len(ins)); insEnd > end {
+		end = insEnd
+	}
+	s := make([]int8, int(end-origin))
+	d := make([]int8, int(end-origin))
+	copy(s[sigOrigin-origin:], sig)
+	copy(d[insOrigin-origin:], ins)
+	return s, d, origin
+}
+
+// maskToCommon zeroes signal changes at buckets where the instrument has no
+// observation. The old map scan iterated only shared buckets; keeping that
+// rule makes the array scan a drop-in replacement rather than a quiet change
+// to n and the hit rate on instruments with gaps.
+func maskToCommon(sig []int8, common []int64, durMS, origin int64) []int8 {
+	if len(sig) == 0 || len(common) == 0 {
+		return sig
+	}
+	present := make(map[int64]struct{}, len(common))
+	for _, t := range common {
+		present[t/durMS] = struct{}{}
+	}
+	out := append([]int8(nil), sig...)
+	for i := range out {
+		if _, ok := present[origin+int64(i)]; !ok {
+			out[i] = 0
+		}
+	}
+	return out
 }
 
 // better prefers a higher hit rate, then a smaller absolute lag, then a
@@ -269,11 +595,8 @@ func commonKeys(a, b map[int64]float64) []int64 {
 	return out
 }
 
-// lagPairs counts sign agreements when the signal's change at t is compared
-// with the instrument's change at t+lag*dur. Both changes must exist at
-// exactly adjacent buckets; flat changes are skipped rather than counted as
-// a hit, which keeps an illiquid market's repeated prints from manufacturing
-// a high hit rate.
+// lagPairs is the original map-based pair counter. It is kept as a reference
+// implementation for the array-scan parity test; Measure uses countPairs.
 func lagPairs(sg, ig map[int64]float64, common []int64, durMS int64, lag int) lagStat {
 	var st lagStat
 	shift := int64(lag) * durMS

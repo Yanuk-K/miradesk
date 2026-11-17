@@ -59,6 +59,106 @@ func TestKnownLag(t *testing.T) {
 	if rel.Note != "" {
 		t.Fatalf("unexpected note %q", rel.Note)
 	}
+	if !rel.Significant || rel.PScan == nil || *rel.PScan > SignificanceLevel {
+		t.Fatalf("clean synthetic lead was not significant: p_scan=%v significant=%v", rel.PScan, rel.Significant)
+	}
+}
+
+func synthWalk(n int, seed int64, start, step float64) []Point {
+	rng := rand.New(rand.NewSource(seed))
+	startT := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	out := make([]Point, n)
+	p := start
+	for i := 0; i < n; i++ {
+		p += rng.NormFloat64() * step
+		out[i] = Point{T: startT + int64(i)*hourMS, P: p}
+	}
+	return out
+}
+
+func TestPermutationNullIsDeterministic(t *testing.T) {
+	sig := synthWalk(400, 11, 0.5, 0.004)
+	ins := synthWalk(400, 29, 100, 0.4)
+	opts := Options{InstrumentVenue: "hyperliquid", InstrumentSymbol: "BTC", Bucket: "1h", Permutations: 300}
+	a, err := Measure(sig, ins, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Measure(sig, ins, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.PScan == nil || b.PScan == nil || a.NullMaxZP95 == nil || b.NullMaxZP95 == nil {
+		t.Fatalf("null fields missing: %+v / %+v", a, b)
+	}
+	if *a.PScan != *b.PScan || *a.NullMaxZP95 != *b.NullMaxZP95 {
+		t.Fatalf("seeded null is not deterministic: p_scan %v vs %v, p95 %v vs %v",
+			*a.PScan, *b.PScan, *a.NullMaxZP95, *b.NullMaxZP95)
+	}
+	if a.NullPermutations != opts.Permutations || b.NullPermutations != opts.Permutations {
+		t.Fatalf("permutation counts = %d/%d, want %d", a.NullPermutations, b.NullPermutations, opts.Permutations)
+	}
+}
+
+func TestMeasureAutoUsesSignalDensity(t *testing.T) {
+	sig, ins := synthLead(240, 4, 7)
+	rel, err := Measure(sig, ins, Options{InstrumentVenue: "hyperliquid", InstrumentSymbol: "BTC", Bucket: "auto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.Bucket != "1h" {
+		t.Fatalf("auto bucket = %q, want 1h for hourly prints", rel.Bucket)
+	}
+	if !strings.Contains(rel.BucketReason, "median signal gap 1h → 1h") {
+		t.Fatalf("auto bucket_reason = %q", rel.BucketReason)
+	}
+
+	sparse := pointsEvery(66, 30*24*time.Hour/65)
+	dailyIns := pointsEvery(30, 24*time.Hour)
+	rel, err = Measure(sparse, dailyIns, Options{InstrumentVenue: "hyperliquid", InstrumentSymbol: "xyz:NVDA", Bucket: "auto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.Bucket != "1d" {
+		t.Fatalf("auto bucket = %q, want 1d for sparse prints", rel.Bucket)
+	}
+	if !strings.Contains(rel.BucketReason, "median signal gap") || !strings.Contains(rel.BucketReason, "→ 1d") {
+		t.Fatalf("auto bucket_reason = %q, want median-gap → 1d", rel.BucketReason)
+	}
+	if !strings.Contains(rel.Note, "insufficient_history") {
+		t.Fatalf("auto sparse Note = %q, want insufficient_history", rel.Note)
+	}
+}
+
+func TestPermutationCountHasAFloor(t *testing.T) {
+	sig, ins := synthLead(120, 4, 7)
+	rel, err := Measure(sig, ins, Options{InstrumentVenue: "hyperliquid", InstrumentSymbol: "BTC", Bucket: "1h", Permutations: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.NullPermutations != MinPermutations {
+		t.Fatalf("NullPermutations = %d, want the floor %d", rel.NullPermutations, MinPermutations)
+	}
+	if rel.PScan == nil {
+		t.Fatalf("p_scan missing: %+v", rel)
+	}
+}
+
+func TestCleanSyntheticLeadIsSignificant(t *testing.T) {
+	sig, ins := synthLead(240, 4, 7)
+	rel, err := Measure(sig, ins, Options{InstrumentVenue: "hyperliquid", InstrumentSymbol: "BTC", Bucket: "1h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.Verdict() != "significant" || !rel.Significant {
+		t.Fatalf("Verdict = %q, significant = %v, p_scan = %v", rel.Verdict(), rel.Significant, rel.PScan)
+	}
+	if rel.PScan == nil || *rel.PScan > SignificanceLevel {
+		t.Fatalf("p_scan = %v, want <= %v", rel.PScan, SignificanceLevel)
+	}
+	if rel.LeadLagHours == nil || *rel.LeadLagHours != 4 {
+		t.Fatalf("lead lag = %v, want 4", rel.LeadLagHours)
+	}
 }
 
 func TestReversePairDoesNotLookLikeALead(t *testing.T) {
@@ -106,6 +206,18 @@ func TestIndependentRandomWalksAreNotAStrongSignal(t *testing.T) {
 	if math.Abs(*rel.Z) > 4 {
 		t.Fatalf("independent walks produced |z| = %v (hit %v, baseline %v)", math.Abs(*rel.Z), *rel.HitRate, *rel.Baseline)
 	}
+	if rel.PScan == nil {
+		t.Fatalf("scan-wide null missing: %+v", rel)
+	}
+	if rel.Significant || *rel.PScan <= SignificanceLevel {
+		t.Fatalf("random walk returned significant=%v with p_scan=%v (z %v)", rel.Significant, *rel.PScan, *rel.Z)
+	}
+	if *rel.PScan < 0.10 {
+		t.Fatalf("random-walk p_scan = %v, want comfortably not tiny", *rel.PScan)
+	}
+	if rel.NullMaxZP95 == nil || *rel.NullMaxZP95 <= math.Abs(*rel.Z) {
+		t.Fatalf("null p95 = %v did not exceed observed |z| = %v", rel.NullMaxZP95, math.Abs(*rel.Z))
+	}
 }
 
 func TestThinHistoryReturnsNilMetrics(t *testing.T) {
@@ -125,6 +237,9 @@ func TestThinHistoryReturnsNilMetrics(t *testing.T) {
 	}
 	if rel.WindowFrom == 0 || rel.WindowTo <= rel.WindowFrom {
 		t.Fatalf("window = %d..%d", rel.WindowFrom, rel.WindowTo)
+	}
+	if rel.PScan != nil || rel.NullMaxZP95 != nil || rel.Significant || rel.Verdict() != "not_measured" {
+		t.Fatalf("thin history had significance fields: %+v", rel)
 	}
 }
 
@@ -189,5 +304,88 @@ func TestLagScanIsBounded(t *testing.T) {
 	}
 	if *rel.LeadLagHours < -MaxLagBuckets || *rel.LeadLagHours > MaxLagBuckets {
 		t.Fatalf("lag %v escaped the bound", *rel.LeadLagHours)
+	}
+}
+
+func TestArrayScanMatchesReferencePairsOnDenseGrid(t *testing.T) {
+	sig, ins := synthLead(200, 4, 7)
+	sg := grid(sig, hourMS)
+	ig := grid(ins, hourMS)
+	common := commonKeys(sg, ig)
+	sd, sO := deltaArray(sg, hourMS)
+	id, iO := deltaArray(ig, hourMS)
+	s, d, _ := alignDeltas(sd, sO, id, iO)
+	for lag := -12; lag <= 12; lag++ {
+		want := lagPairs(sg, ig, common, hourMS, lag)
+		got := countPairs(s, d, lag)
+		if got.n != want.n || got.hits != want.hits {
+			t.Fatalf("lag %d: array scan = %+v, reference = %+v", lag, got, want)
+		}
+	}
+}
+
+func TestArrayScanMatchesReferencePairsWithGaps(t *testing.T) {
+	baseSig, baseIns := synthLead(240, 4, 7)
+	var sig, ins []Point
+	for i, p := range baseSig {
+		if i%7 == 0 { // holes in the signal
+			continue
+		}
+		sig = append(sig, p)
+	}
+	for i, p := range baseIns {
+		if i%11 == 0 || (i >= 90 && i < 97) { // holes, including a block
+			continue
+		}
+		ins = append(ins, p)
+	}
+	sg := grid(sig, hourMS)
+	ig := grid(ins, hourMS)
+	common := commonKeys(sg, ig)
+	sd, sO := deltaArray(sg, hourMS)
+	id, iO := deltaArray(ig, hourMS)
+	s, d, origin := alignDeltas(sd, sO, id, iO)
+	s = maskToCommon(s, common, hourMS, origin)
+	for lag := -12; lag <= 12; lag++ {
+		want := lagPairs(sg, ig, common, hourMS, lag)
+		got := countPairs(s, d, lag)
+		if got.n != want.n || got.hits != want.hits {
+			t.Fatalf("lag %d: array scan = %+v, reference = %+v", lag, got, want)
+		}
+	}
+}
+
+func TestSparseLiveLikeSeriesIsNotAFlatteringZ(t *testing.T) {
+	// The original Huang-style failure: ~66 signal prints over a month,
+	// measured on an hourly grid, produced n=49 and a z of 2.5 by scanning
+	// 97 lags. Auto sends this to 1d, where 30 days cannot hold MinSamples.
+	sig := pointsEvery(66, 30*24*time.Hour/65)
+	bucket := ChooseBucket(sig, 30*24*time.Hour)
+	if bucket != "1d" {
+		t.Fatalf("bucket = %q, want 1d", bucket)
+	}
+	ins := pointsEvery(30, 24*time.Hour)
+	rel, err := Measure(sig, ins, Options{InstrumentVenue: "hyperliquid", InstrumentSymbol: "xyz:NVDA", Bucket: bucket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rel.Note, "insufficient_history") {
+		t.Fatalf("Note = %q, want insufficient_history at 30 daily buckets", rel.Note)
+	}
+	if rel.Verdict() != "not_measured" || rel.Significant || rel.PScan != nil {
+		t.Fatalf("sparse month was reported as a finding: %+v", rel)
+	}
+
+	// The old explicit 1h grid still must not become a flattering z.
+	hourly := pointsEvery(30*24, time.Hour)
+	rel, err = Measure(sig, hourly, Options{InstrumentVenue: "hyperliquid", InstrumentSymbol: "xyz:NVDA", Bucket: "1h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rel.Note, "insufficient_history") {
+		t.Fatalf("explicit 1h sparse Note = %q, want insufficient_history", rel.Note)
+	}
+	if rel.Significant || (rel.PScan != nil && *rel.PScan < SignificanceLevel) {
+		t.Fatalf("explicit 1h sparse series looked significant: %+v", rel)
 	}
 }

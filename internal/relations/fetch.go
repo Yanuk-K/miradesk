@@ -24,6 +24,8 @@ type Series struct {
 	Instrument       []Point
 	InstrumentVenue  string
 	InstrumentSymbol string
+	Bucket           string
+	BucketReason     string
 }
 
 // Fetch is the small, stable entry point: hourly history for both feeds.
@@ -33,7 +35,7 @@ func (f *Fetcher) Fetch(ctx context.Context, signalTokenID, venue, symbol string
 	return f.FetchBucket(ctx, signalTokenID, venue, symbol, from, to, "1h")
 }
 
-// FetchBucket fetches one raw interval per venue (1h or 1d) in [from, to].
+// FetchBucket fetches one raw interval per venue (1h, 4h or 1d) in [from, to].
 func (f *Fetcher) FetchBucket(ctx context.Context, signalTokenID, venue, symbol string, from, to time.Time, bucket string) (*Series, error) {
 	if f == nil || f.PM == nil || f.HL == nil {
 		return nil, fmt.Errorf("relations: venue clients are not configured")
@@ -63,11 +65,10 @@ func (f *Fetcher) FetchBucket(ctx context.Context, signalTokenID, venue, symbol 
 		return nil, fmt.Errorf("relations: from (%s) must be before to (%s)", from.Format(time.RFC3339), to.Format(time.RFC3339))
 	}
 
-	interval, fidelity := "1h", 60
-	if bucket == "1d" {
-		interval, fidelity = "1d", 1440
+	interval, fidelity, err := bucketInterval(bucket)
+	if err != nil {
+		return nil, err
 	}
-
 	sig, err := f.fetchSignal(ctx, signalTokenID, from, to, fidelity)
 	if err != nil {
 		return nil, err
@@ -84,7 +85,68 @@ func (f *Fetcher) FetchBucket(ctx context.Context, signalTokenID, venue, symbol 
 		return nil, fmt.Errorf("relations: %s returned no candles for %s in %s..%s", venue, coin,
 			from.Format(time.RFC3339), to.Format(time.RFC3339))
 	}
-	return &Series{Signal: sig, Instrument: ins, InstrumentVenue: strings.ToLower(venue), InstrumentSymbol: coin}, nil
+	return &Series{Signal: sig, Instrument: ins, InstrumentVenue: strings.ToLower(venue), InstrumentSymbol: coin,
+		Bucket: bucket, BucketReason: "explicit " + bucket + " override"}, nil
+}
+
+// FetchAuto resolves the signal first, chooses the bucket from its own print
+// density, and then fetches the instrument at the matching interval. The
+// hourly signal fetch is reused: grid keeps the last print per bucket, so a
+// daily measurement does not need a second Polymarket call.
+func (f *Fetcher) FetchAuto(ctx context.Context, signalTokenID, venue, symbol string, from, to time.Time) (*Series, error) {
+	if f == nil || f.PM == nil || f.HL == nil {
+		return nil, fmt.Errorf("relations: venue clients are not configured")
+	}
+	if signalTokenID == "" {
+		return nil, fmt.Errorf("relations: signal token id is required")
+	}
+	if strings.TrimSpace(symbol) == "" {
+		return nil, fmt.Errorf("relations: instrument symbol is required")
+	}
+	if to.IsZero() {
+		to = time.Now()
+	}
+	if from.IsZero() {
+		from = to.AddDate(0, 0, -30)
+	}
+	from, to = from.UTC(), to.UTC()
+	if !from.Before(to) {
+		return nil, fmt.Errorf("relations: from (%s) must be before to (%s)", from.Format(time.RFC3339), to.Format(time.RFC3339))
+	}
+
+	sig, err := f.fetchSignal(ctx, signalTokenID, from, to, 60)
+	if err != nil {
+		return nil, err
+	}
+	if len(sig) == 0 {
+		return nil, fmt.Errorf("relations: Polymarket returned no probability history for token %s in %s..%s", signalTokenID,
+			from.Format(time.RFC3339), to.Format(time.RFC3339))
+	}
+	chosen, why := ChooseBucketReason(sig, to.Sub(from))
+	ins, coin, err := f.fetchInstrument(ctx, venue, symbol, from, to, chosen)
+	if err != nil {
+		return nil, err
+	}
+	if len(ins) == 0 {
+		return nil, fmt.Errorf("relations: %s returned no candles for %s in %s..%s", venue, coin,
+			from.Format(time.RFC3339), to.Format(time.RFC3339))
+	}
+	return &Series{Signal: sig, Instrument: ins, InstrumentVenue: strings.ToLower(venue), InstrumentSymbol: coin,
+		Bucket: chosen, BucketReason: why}, nil
+}
+
+// bucketInterval maps a measurement bucket to the venue's raw interval and
+// Polymarket's fidelity in minutes.
+func bucketInterval(bucket string) (string, int, error) {
+	switch bucket {
+	case "1h":
+		return "1h", 60, nil
+	case "4h":
+		return "4h", 240, nil
+	case "1d":
+		return "1d", 1440, nil
+	}
+	return "", 0, fmt.Errorf("relations: invalid bucket %q", bucket)
 }
 
 func (f *Fetcher) fetchSignal(ctx context.Context, tokenID string, from, to time.Time, fidelity int) ([]Point, error) {
@@ -169,6 +231,8 @@ func intervalDuration(interval string) (time.Duration, error) {
 	switch interval {
 	case "1h":
 		return time.Hour, nil
+	case "4h":
+		return 4 * time.Hour, nil
 	case "1d":
 		return 24 * time.Hour, nil
 	}
