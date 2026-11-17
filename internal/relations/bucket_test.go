@@ -64,11 +64,51 @@ func TestChooseBucketThreePointsIsCoarsestAndInsufficient(t *testing.T) {
 	}
 }
 
-func TestChooseBucketCoarsensWhenWindowIsShort(t *testing.T) {
-	// Dense half-hourly prints, but only 30 hours of window: 1h cannot hold
-	// 48 buckets, and neither can 4h, so the honest answer is 1d.
+func TestChooseBucketDenseYoungPicks15m(t *testing.T) {
+	// Ten-minute prints over a three-day life: the finest supported bucket the
+	// median gap supports is 15m, and 288 buckets comfortably hold MinSamples.
+	pts := pointsEvery(3*24*6, 10*time.Minute)
+	got, reason := ChooseBucketReason(pts, 3*24*time.Hour)
+	if got != "15m" {
+		t.Fatalf("bucket = %q, want 15m (reason %q)", got, reason)
+	}
+	if !strings.Contains(reason, "median signal gap 10m → 15m") {
+		t.Fatalf("reason = %q, want the 10m-gap → 15m explanation", reason)
+	}
+}
+
+func TestChooseBucketSparseOldPicksDaily(t *testing.T) {
+	// A two-day print cadence over a year is the sparse old series the minute
+	// rungs must not pretend to resolve.
+	pts := pointsEvery(180, 48*time.Hour)
+	got, reason := ChooseBucketReason(pts, 365*24*time.Hour)
+	if got != "1d" {
+		t.Fatalf("bucket = %q, want 1d (reason %q)", got, reason)
+	}
+	if !strings.Contains(reason, "→ 1d") {
+		t.Fatalf("reason = %q, want → 1d", reason)
+	}
+}
+
+func TestChooseBucketMinuteRungFitsShortDenseWindow(t *testing.T) {
+	// Half-hourly prints over 30 hours used to be written off as 1d. With the
+	// minute rungs, 30m holds 60 buckets and is the honest grid.
 	pts := pointsEvery(60, 30*time.Minute)
 	got, reason := ChooseBucketReason(pts, 30*time.Hour)
+	if got != "30m" {
+		t.Fatalf("bucket = %q, want 30m (reason %q)", got, reason)
+	}
+	if !strings.Contains(reason, "median signal gap 30m → 30m") {
+		t.Fatalf("reason = %q, want → 30m", reason)
+	}
+}
+
+func TestChooseBucketCoarsensWhenWindowIsShort(t *testing.T) {
+	// Dense ten-second prints, but only two hours of window: no bucket from
+	// 5m to 1d can hold 48 of them, so the honest answer is the coarsest grid
+	// with insufficient_history.
+	pts := pointsEvery(2*360+1, 10*time.Second)
+	got, reason := ChooseBucketReason(pts, 2*time.Hour)
 	if got != "1d" {
 		t.Fatalf("bucket = %q, want 1d (reason %q)", got, reason)
 	}

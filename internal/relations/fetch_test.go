@@ -21,3 +21,30 @@ func TestUnsupportedVenueIsRejected(t *testing.T) {
 		t.Fatal("unsupported venue should fail")
 	}
 }
+
+func TestBucketAndIntervalMappingsCoverMinuteRungs(t *testing.T) {
+	for _, bucket := range []string{"5m", "15m", "30m", "1h", "4h", "1d"} {
+		interval, fidelity, err := bucketInterval(bucket)
+		if err != nil {
+			t.Fatalf("bucketInterval(%q): %v", bucket, err)
+		}
+		if interval != bucket || fidelity <= 0 {
+			t.Fatalf("bucketInterval(%q) = (%q, %d), want the matching interval and a positive fidelity", bucket, interval, fidelity)
+		}
+		want, err := BucketDuration(bucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := intervalDuration(interval)
+		if err != nil {
+			t.Fatalf("intervalDuration(%q): %v", interval, err)
+		}
+		if got != want {
+			t.Fatalf("intervalDuration(%q) = %s, want bucket duration %s", interval, got, want)
+		}
+		canonical, err := NormalizeBucket(bucket)
+		if err != nil || canonical != bucket {
+			t.Fatalf("NormalizeBucket(%q) = %q, %v", bucket, canonical, err)
+		}
+	}
+}

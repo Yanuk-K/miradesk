@@ -58,12 +58,17 @@ type gammaEvent struct {
 }
 
 type gammaMarket struct {
-	ID             string         `json:"id"`
-	Question       string         `json:"question"`
-	ConditionID    string         `json:"conditionId"`
-	Slug           string         `json:"slug"`
-	Description    string         `json:"description"`
-	EndDate        string         `json:"endDate"`
+	ID          string `json:"id"`
+	Question    string `json:"question"`
+	ConditionID string `json:"conditionId"`
+	Slug        string `json:"slug"`
+	Description string `json:"description"`
+	EndDate     string `json:"endDate"`
+	// CreatedAt is when Gamma created the market; StartDate is its scheduled
+	// start. Relations uses them to bound a measurement window at the market's
+	// own beginning instead of an arbitrary lookback.
+	CreatedAt      string         `json:"createdAt"`
+	StartDate      string         `json:"startDate"`
 	Outcomes       venues.StrList `json:"outcomes"`
 	OutcomePrices  venues.StrList `json:"outcomePrices"`
 	ClobTokenIDs   venues.StrList `json:"clobTokenIds"`
@@ -131,6 +136,8 @@ type Market struct {
 	Volume24h     float64   `json:"volume_24h"`
 	Liquidity     float64   `json:"liquidity"`
 	EndDate       string    `json:"end_date"`
+	CreatedAt     string    `json:"created_at,omitempty"`
+	StartDate     string    `json:"start_date,omitempty"`
 	Active        bool      `json:"active"`
 	Closed        bool      `json:"closed"`
 	NegRisk       bool      `json:"neg_risk"`
@@ -170,7 +177,8 @@ func normalize(m gammaMarket, ev *gammaEvent) Market {
 		BestBid: m.BestBid.F(), BestAsk: m.BestAsk.F(), Spread: m.Spread.F(), LastTrade: m.LastTrade.F(),
 		Change1h: m.OneHourChange.F(), Change1d: m.OneDayChange.F(), Change1w: m.OneWeekChange.F(),
 		Volume: m.Volume.F(), Volume24h: m.Volume24h.F(), Liquidity: m.Liquidity.F(),
-		EndDate: m.EndDate, Active: m.Active, Closed: m.Closed, NegRisk: m.NegRisk,
+		EndDate: m.EndDate, CreatedAt: m.CreatedAt, StartDate: m.StartDate,
+		Active: m.Active, Closed: m.Closed, NegRisk: m.NegRisk,
 		MinOrderSize: m.OrderMinSize.F(), TickSize: m.TickSize.F(), Description: m.Description,
 		Sports:    m.GameStart != "" || m.SportsType != "",
 		UMAStatus: m.UMAStatus, UMAHistory: m.UMAStatuses, UMABond: m.UMABond.F(), UMAReward: m.UMAReward.F(),

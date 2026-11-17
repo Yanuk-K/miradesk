@@ -19,9 +19,11 @@ type MeasureRequest struct {
 	SignalTokenID  string
 	Venue          string
 	Symbol         string
-	// Bucket is an explicit 1h/4h/1d, or ""/"auto" to choose from the
-	// signal's own print density after it has been fetched.
-	Bucket        string
+	// Bucket is an explicit 5m/15m/30m/1h/4h/1d, or ""/"auto" to choose from
+	// the signal's own print density after it has been fetched.
+	Bucket string
+	// From is optional. When zero the window starts at the market's creation,
+	// capped at MaxLookback (180 days). Age is never a filter.
 	From          time.Time
 	To            time.Time
 	MaxLagBuckets int
@@ -32,9 +34,31 @@ type MeasureRequest struct {
 
 // Result is the stored relation plus where a view is cheapest to express.
 type Result struct {
-	Relation  Relation          `json:"relation"`
-	Cost      *CostOfExpression `json:"cost_of_expression,omitempty"`
-	CostError string            `json:"cost_error,omitempty"`
+	Relation    Relation          `json:"relation"`
+	Market      *MarketMeta       `json:"market,omitempty"`
+	MarketError string            `json:"market_error,omitempty"`
+	Cost        *CostOfExpression `json:"cost_of_expression,omitempty"`
+	CostError   string            `json:"cost_error,omitempty"`
+}
+
+// MaxLookback bounds the default measurement window. A market's creation is
+// used when it is more recent than this cap; age is never a reason to exclude
+// a market, only a reason to stop fetching irrelevant years.
+const MaxLookback = 180 * 24 * time.Hour
+
+// defaultWindowFrom is the measurement window's start: the market's own
+// creation, capped at MaxLookback. A zero/future creation falls back to the
+// cap. There is deliberately no minimum age.
+func defaultWindowFrom(to, created time.Time) time.Time {
+	capped := to.Add(-MaxLookback)
+	if created.IsZero() {
+		return capped
+	}
+	c := created.UTC()
+	if c.After(capped) && c.Before(to) {
+		return c
+	}
+	return capped
 }
 
 // Measure fetches both series, measures the relation, persists the metrics
@@ -56,9 +80,21 @@ func (s *Service) Measure(ctx context.Context, req MeasureRequest) (*Result, err
 	if to.IsZero() {
 		to = time.Now()
 	}
+	// Resolve venue metadata even when the caller pinned the window: volume is
+	// part of the result either way. A lookup failure must not block a
+	// measurement that can still be fetched.
+	meta, metaErr := s.Fetch.MarketMeta(ctx, req.SignalMarketID, req.SignalTokenID)
+	var metaWarning string
+	if metaErr != nil {
+		metaWarning = metaErr.Error()
+	}
 	from := req.From
 	if from.IsZero() {
-		from = to.AddDate(0, 0, -defaultLookback(bucket, auto))
+		var created time.Time
+		if meta != nil {
+			created = meta.CreatedAt
+		}
+		from = defaultWindowFrom(to, created)
 	}
 	if !from.Before(to) {
 		return nil, fmt.Errorf("relations: from (%s) must be before to (%s)", from.Format(time.RFC3339), to.Format(time.RFC3339))
@@ -79,12 +115,17 @@ func (s *Service) Measure(ctx context.Context, req MeasureRequest) (*Result, err
 	if req.MaxLagHours > 0 {
 		maxLag = maxLagBucketsFor(req.MaxLagHours, bucket)
 	}
-	rel, err := Measure(series.Signal, series.Instrument, Options{
+	opts := Options{
 		SignalMarketID: req.SignalMarketID, SignalTokenID: req.SignalTokenID,
 		InstrumentVenue: venue, InstrumentSymbol: series.InstrumentSymbol,
 		Bucket: bucket, BucketReason: series.BucketReason, MaxLagBuckets: maxLag,
 		Permutations: req.Permutations, Seed: req.Seed,
-	})
+	}
+	if meta != nil {
+		v24, vtot := meta.Volume24h, meta.VolumeTotal
+		opts.Volume24h, opts.VolumeTotal = &v24, &vtot
+	}
+	rel, err := Measure(series.Signal, series.Instrument, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +146,7 @@ func (s *Service) Measure(ctx context.Context, req MeasureRequest) (*Result, err
 			return nil, err
 		}
 	}
-	res := &Result{Relation: rel}
+	res := &Result{Relation: rel, Market: meta, MarketError: metaWarning}
 	cost, err := s.Fetch.CostOfExpression(ctx, req.SignalMarketID, req.SignalTokenID, venue, series.InstrumentSymbol)
 	if err != nil {
 		res.CostError = err.Error()
@@ -133,15 +174,13 @@ func maxLagBucketsFor(hours float64, bucket string) int {
 	return n
 }
 
-// defaultLookback keeps the existing 30-day default for intraday work and
-// the one-year default for an explicit daily grid. Auto stays at 30 days so
-// the window is the caller's choice, not a hidden extension; the reason
-// reports honestly when that is too short for MinSamples.
-func defaultLookback(bucket string, auto bool) int {
-	if !auto && bucket == "1d" {
-		return 365
+// ScanCandidates lists candidate pairs by recent volume and movement instead
+// of asking the caller for market ids. No age filter is applied.
+func (s *Service) ScanCandidates(ctx context.Context, opts CandidateOptions) (*CandidateScan, error) {
+	if s == nil || s.Fetch == nil {
+		return nil, fmt.Errorf("relations: service is not configured")
 	}
-	return 30
+	return s.Fetch.ScanCandidates(ctx, opts)
 }
 
 // List returns persisted metrics, newest first.

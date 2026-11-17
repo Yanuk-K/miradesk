@@ -1,6 +1,9 @@
 package relations
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestMaxLagBucketsForFloorsAndNeverWidens(t *testing.T) {
 	cases := []struct {
@@ -22,5 +25,29 @@ func TestMaxLagBucketsForFloorsAndNeverWidens(t *testing.T) {
 	}
 	if got := maxLagBucketsFor(0, "1h"); got != 0 {
 		t.Fatalf("zero hours = %d, want 0 (use the caller's bucket cap)", got)
+	}
+}
+
+func TestDefaultWindowFromUsesCreationAndCapsAt180Days(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	capped := now.Add(-MaxLookback)
+
+	young := now.Add(-72 * time.Hour)
+	if got := defaultWindowFrom(now, young); !got.Equal(young) {
+		t.Fatalf("three-day-old window from = %s, want creation %s", got, young)
+	}
+
+	old := now.AddDate(-5, 0, 0)
+	if got := defaultWindowFrom(now, old); !got.Equal(capped) {
+		t.Fatalf("five-year-old window from = %s, want cap %s", got, capped)
+	}
+
+	if got := defaultWindowFrom(now, time.Time{}); !got.Equal(capped) {
+		t.Fatalf("unknown creation window from = %s, want cap %s", got, capped)
+	}
+
+	future := now.Add(24 * time.Hour)
+	if got := defaultWindowFrom(now, future); !got.Equal(capped) {
+		t.Fatalf("future creation window from = %s, want cap %s", got, capped)
 	}
 }

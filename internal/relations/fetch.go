@@ -18,6 +18,11 @@ type Fetcher struct {
 	HL *hyperliquid.Client
 }
 
+// autoFidelityMinutes is the raw signal resolution auto uses to decide the
+// grid. It matches the candidate scan's default, so an activity-ranked market
+// is measured on the same movement it was ranked on.
+const autoFidelityMinutes = 5
+
 // Series is the two aligned-by-time feeds handed to Measure.
 type Series struct {
 	Signal           []Point
@@ -28,6 +33,69 @@ type Series struct {
 	BucketReason     string
 }
 
+// MarketMeta is the venue metadata a measurement carries so its verdict can be
+// read against real activity: when the market began and how much it trades.
+// CreatedAt bounds the window; it is never used to exclude a market.
+type MarketMeta struct {
+	MarketID    string    `json:"market_id,omitempty"`
+	TokenID     string    `json:"signal_token_id,omitempty"`
+	Question    string    `json:"question,omitempty"`
+	EventID     string    `json:"event_id,omitempty"`
+	CreatedAt   time.Time `json:"created_at,omitempty"`
+	Volume24h   float64   `json:"volume_24h"`
+	VolumeTotal float64   `json:"volume_total"`
+}
+
+// MarketMeta resolves the signal market by token (preferred) or market id.
+// It is best effort: an id that Gamma cannot resolve is reported, not guessed.
+func (f *Fetcher) MarketMeta(ctx context.Context, marketID, tokenID string) (*MarketMeta, error) {
+	if f == nil || f.PM == nil {
+		return nil, fmt.Errorf("relations: venue clients are not configured")
+	}
+	var found []polymarket.Market
+	var tokenErr error
+	if strings.TrimSpace(tokenID) != "" {
+		ms, err := f.PM.MarketsByToken(ctx, []string{tokenID})
+		if err != nil {
+			tokenErr = err
+		} else {
+			found = ms
+		}
+	}
+	if len(found) == 0 && strings.TrimSpace(marketID) != "" {
+		ms, err := f.PM.MarketsByIDAny(ctx, []string{marketID})
+		if err != nil {
+			return nil, err
+		}
+		found = ms
+	}
+	if len(found) == 0 {
+		if tokenErr != nil {
+			return nil, tokenErr
+		}
+		return nil, fmt.Errorf("relations: Polymarket did not resolve market %q / token %q", marketID, tokenID)
+	}
+	m := found[0]
+	for _, x := range found {
+		for _, t := range x.TokenIDs {
+			if t == tokenID {
+				m = x
+				break
+			}
+		}
+	}
+	created := time.Time{}
+	if t, ok := polymarket.ParseTime(m.CreatedAt); ok {
+		created = t.UTC()
+	} else if t, ok := polymarket.ParseTime(m.StartDate); ok {
+		created = t.UTC()
+	}
+	return &MarketMeta{
+		MarketID: m.ID, TokenID: tokenID, Question: m.Question, EventID: m.EventID,
+		CreatedAt: created, Volume24h: m.Volume24h, VolumeTotal: m.Volume,
+	}, nil
+}
+
 // Fetch is the small, stable entry point: hourly history for both feeds.
 // Callers that want daily bars use FetchBucket; the maths can bucket hourly
 // data itself, but a year of hourly bars exceeds Hyperliquid's response cap.
@@ -35,7 +103,9 @@ func (f *Fetcher) Fetch(ctx context.Context, signalTokenID, venue, symbol string
 	return f.FetchBucket(ctx, signalTokenID, venue, symbol, from, to, "1h")
 }
 
-// FetchBucket fetches one raw interval per venue (1h, 4h or 1d) in [from, to].
+// FetchBucket fetches one raw interval per venue (5m, 15m, 30m, 1h, 4h or 1d)
+// in [from, to]. When from is zero it uses the maximum sane lookback rather
+// than a fixed 30 days; callers that know the market's creation pass it.
 func (f *Fetcher) FetchBucket(ctx context.Context, signalTokenID, venue, symbol string, from, to time.Time, bucket string) (*Series, error) {
 	if f == nil || f.PM == nil || f.HL == nil {
 		return nil, fmt.Errorf("relations: venue clients are not configured")
@@ -54,11 +124,7 @@ func (f *Fetcher) FetchBucket(ctx context.Context, signalTokenID, venue, symbol 
 		to = time.Now()
 	}
 	if from.IsZero() {
-		if bucket == "1d" {
-			from = to.AddDate(-1, 0, 0)
-		} else {
-			from = to.AddDate(0, 0, -30)
-		}
+		from = to.Add(-MaxLookback)
 	}
 	from, to = from.UTC(), to.UTC()
 	if !from.Before(to) {
@@ -90,9 +156,12 @@ func (f *Fetcher) FetchBucket(ctx context.Context, signalTokenID, venue, symbol 
 }
 
 // FetchAuto resolves the signal first, chooses the bucket from its own print
-// density, and then fetches the instrument at the matching interval. The
-// hourly signal fetch is reused: grid keeps the last print per bucket, so a
-// daily measurement does not need a second Polymarket call.
+// density, and then fetches the instrument at the matching interval. The signal
+// is pulled at 5-minute fidelity so the minute rungs are actually reachable:
+// an hourly fetch would force every fast young market onto 1h regardless of
+// what its prints support. Grid keeps the last print per bucket, so a coarser
+// choice costs nothing extra. When from is zero the maximum lookback is used;
+// Service normally passes the market's creation.
 func (f *Fetcher) FetchAuto(ctx context.Context, signalTokenID, venue, symbol string, from, to time.Time) (*Series, error) {
 	if f == nil || f.PM == nil || f.HL == nil {
 		return nil, fmt.Errorf("relations: venue clients are not configured")
@@ -107,14 +176,14 @@ func (f *Fetcher) FetchAuto(ctx context.Context, signalTokenID, venue, symbol st
 		to = time.Now()
 	}
 	if from.IsZero() {
-		from = to.AddDate(0, 0, -30)
+		from = to.Add(-MaxLookback)
 	}
 	from, to = from.UTC(), to.UTC()
 	if !from.Before(to) {
 		return nil, fmt.Errorf("relations: from (%s) must be before to (%s)", from.Format(time.RFC3339), to.Format(time.RFC3339))
 	}
 
-	sig, err := f.fetchSignal(ctx, signalTokenID, from, to, 60)
+	sig, err := f.fetchSignal(ctx, signalTokenID, from, to, autoFidelityMinutes)
 	if err != nil {
 		return nil, err
 	}
@@ -139,6 +208,12 @@ func (f *Fetcher) FetchAuto(ctx context.Context, signalTokenID, venue, symbol st
 // Polymarket's fidelity in minutes.
 func bucketInterval(bucket string) (string, int, error) {
 	switch bucket {
+	case "5m":
+		return "5m", 5, nil
+	case "15m":
+		return "15m", 15, nil
+	case "30m":
+		return "30m", 30, nil
 	case "1h":
 		return "1h", 60, nil
 	case "4h":
@@ -229,6 +304,12 @@ func (f *Fetcher) hlCandles(ctx context.Context, coin, interval string, from, to
 
 func intervalDuration(interval string) (time.Duration, error) {
 	switch interval {
+	case "5m":
+		return 5 * time.Minute, nil
+	case "15m":
+		return 15 * time.Minute, nil
+	case "30m":
+		return 30 * time.Minute, nil
 	case "1h":
 		return time.Hour, nil
 	case "4h":

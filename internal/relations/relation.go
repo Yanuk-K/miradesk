@@ -65,13 +65,22 @@ type Relation struct {
 	NullMaxZP95 *float64 `json:"null_max_z_p95"`
 	// Significant is PScan <= SignificanceLevel. False also covers
 	// unmeasured/legacy records; use Verdict to tell those apart.
-	Significant      bool   `json:"significant"`
-	NullPermutations int    `json:"null_permutations,omitempty"`
-	SampleSize       int    `json:"sample_size"`
-	WindowFrom       int64  `json:"window_from"`
-	WindowTo         int64  `json:"window_to"`
-	MeasuredAt       int64  `json:"measured_at"`
-	Note             string `json:"note,omitempty"`
+	Significant      bool `json:"significant"`
+	NullPermutations int  `json:"null_permutations,omitempty"`
+	SampleSize       int  `json:"sample_size"`
+	// Activity context: an inconclusive verdict on a market with 6 distinct
+	// prices is uninformative; on one with 900 it is evidence. These describe
+	// the movement the test actually saw, not the market's age. They are nil on
+	// records measured before the fields existed, never zero as a stand-in.
+	DistinctPrices  *int     `json:"distinct_prices,omitempty"`
+	DistinctChanges *int     `json:"distinct_price_changes,omitempty"`
+	Volume24h       *float64 `json:"volume_24h,omitempty"`
+	VolumeTotal     *float64 `json:"volume_total,omitempty"`
+	WindowFrom      int64    `json:"window_from"`
+	WindowTo        int64    `json:"window_to"`
+	WindowDays      float64  `json:"window_days,omitempty"`
+	MeasuredAt      int64    `json:"measured_at"`
+	Note            string   `json:"note,omitempty"`
 }
 
 // Verdict classifies a Relation for downstream text. Only "significant"
@@ -89,10 +98,12 @@ func (r Relation) Verdict() string {
 	return "inconclusive"
 }
 
-// Options describes what to measure. Bucket is "1h", "4h", "1d" or "auto"
-// (empty also means auto). MaxLagBuckets is clamped to MaxLagBuckets.
-// Permutations and Seed exist so tests can pin the null; the defaults are
-// DefaultPermutations and DefaultNullSeed.
+// Options describes what to measure. Bucket is "5m", "15m", "30m", "1h",
+// "4h", "1d" or "auto" (empty also means auto). MaxLagBuckets is clamped to
+// MaxLagBuckets. Permutations and Seed exist so tests can pin the null; the
+// defaults are DefaultPermutations and DefaultNullSeed. Volume24h and
+// VolumeTotal are optional market metadata carried onto the result so an
+// inconclusive verdict can be read against the venue's activity.
 type Options struct {
 	SignalMarketID   string
 	SignalTokenID    string
@@ -104,6 +115,8 @@ type Options struct {
 	Permutations     int
 	Seed             int64
 	MeasuredAt       int64
+	Volume24h        *float64
+	VolumeTotal      *float64
 }
 
 // Unit distinguishes the two feeds' timestamp spelling.
@@ -136,6 +149,12 @@ func ToMillis(t int64) int64 {
 // BucketDuration maps a bucket name to its span.
 func BucketDuration(bucket string) (time.Duration, error) {
 	switch strings.ToLower(strings.TrimSpace(bucket)) {
+	case "5m", "5min", "5mins", "5minute", "5minutes":
+		return 5 * time.Minute, nil
+	case "15m", "15min", "15mins", "15minute", "15minutes":
+		return 15 * time.Minute, nil
+	case "30m", "30min", "30mins", "30minute", "30minutes":
+		return 30 * time.Minute, nil
 	case "", "1h", "h", "hour", "hourly", "60m":
 		return time.Hour, nil
 	case "4h", "4hr", "4hour", "4hours", "240m":
@@ -143,13 +162,19 @@ func BucketDuration(bucket string) (time.Duration, error) {
 	case "1d", "d", "day", "daily", "24h":
 		return 24 * time.Hour, nil
 	}
-	return 0, fmt.Errorf("invalid bucket %q (want 1h, 4h or 1d)", bucket)
+	return 0, fmt.Errorf("invalid bucket %q (want 5m, 15m, 30m, 1h, 4h or 1d)", bucket)
 }
 
 // NormalizeBucket returns the canonical bucket name. Auto is intentionally
 // not a bucket here: ParseBucketRequest resolves the request first.
 func NormalizeBucket(bucket string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(bucket)) {
+	case "5m", "5min", "5mins", "5minute", "5minutes":
+		return "5m", nil
+	case "15m", "15min", "15mins", "15minute", "15minutes":
+		return "15m", nil
+	case "30m", "30min", "30mins", "30minute", "30minutes":
+		return "30m", nil
 	case "", "1h", "h", "hour", "hourly", "60m":
 		return "1h", nil
 	case "4h", "4hr", "4hour", "4hours", "240m":
@@ -157,7 +182,7 @@ func NormalizeBucket(bucket string) (string, error) {
 	case "1d", "d", "day", "daily", "24h":
 		return "1d", nil
 	}
-	return "", fmt.Errorf("invalid bucket %q (want 1h, 4h or 1d)", bucket)
+	return "", fmt.Errorf("invalid bucket %q (want 5m, 15m, 30m, 1h, 4h or 1d)", bucket)
 }
 
 type lagStat struct {
@@ -210,12 +235,23 @@ func Measure(signal, instrument []Point, opts Options) (Relation, error) {
 	if rel.MeasuredAt == 0 {
 		rel.MeasuredAt = time.Now().UnixMilli()
 	}
+	distinct, changes := signalMovementCounts(signal, durMS)
+	rel.DistinctPrices, rel.DistinctChanges = &distinct, &changes
+	if opts.Volume24h != nil {
+		v := *opts.Volume24h
+		rel.Volume24h = &v
+	}
+	if opts.VolumeTotal != nil {
+		v := *opts.VolumeTotal
+		rel.VolumeTotal = &v
+	}
 
 	sg := grid(signal, durMS)
 	ig := grid(instrument, durMS)
 	common := commonKeys(sg, ig)
 	if len(common) > 0 {
 		rel.WindowFrom, rel.WindowTo = common[0], common[len(common)-1]
+		rel.WindowDays = math.Round(float64(rel.WindowTo-rel.WindowFrom)/float64((24*time.Hour).Milliseconds())*100) / 100
 	}
 
 	maxLag := opts.MaxLagBuckets
@@ -288,15 +324,19 @@ func signalSpan(points []Point) time.Duration {
 	return time.Duration(times[len(times)-1]-times[0]) * time.Millisecond
 }
 
-// scanLags runs the bounded scan over aligned per-bucket sign changes.
+// scanLags runs the bounded scan over aligned per-bucket sign changes. The
+// signal's non-zero buckets are indexed once and reused for every lag and every
+// permutation: on a fine grid most buckets are zero, and rescanning them 97
+// times per shuffle would make the minute rungs unusable.
 func scanLags(sig, ins []int8, maxLag int) scanStats {
 	out := scanStats{
 		stats:   make([]lagStat, 2*maxLag+1),
 		bestLag: 0,
 		bestHit: -1,
 	}
+	active := activeDeltas(sig)
 	for lag := -maxLag; lag <= maxLag; lag++ {
-		st := countPairs(sig, ins, lag)
+		st := countPairsActive(active, ins, lag, len(sig))
 		out.stats[lag+maxLag] = st
 		if st.n > out.maxN {
 			out.maxN = st.n
@@ -312,12 +352,31 @@ func scanLags(sig, ins []int8, maxLag int) scanStats {
 	return out
 }
 
+type activeDelta struct {
+	i int
+	v int8
+}
+
+func activeDeltas(sig []int8) []activeDelta {
+	out := make([]activeDelta, 0, len(sig))
+	for i, v := range sig {
+		if v != 0 {
+			out = append(out, activeDelta{i: i, v: v})
+		}
+	}
+	return out
+}
+
 // countPairs counts sign agreements for one lag. sig and ins are aligned on
 // the same bucket-index origin; sig[i] != 0 means the signal changed between
 // buckets i-1 and i, and likewise for ins.
 func countPairs(sig, ins []int8, lag int) lagStat {
+	return countPairsActive(activeDeltas(sig), ins, lag, len(sig))
+}
+
+func countPairsActive(active []activeDelta, ins []int8, lag, n int) lagStat {
 	var st lagStat
-	start, end := 0, len(sig)
+	start, end := 0, n
 	if lag > 0 {
 		end -= lag
 	} else if lag < 0 {
@@ -326,16 +385,16 @@ func countPairs(sig, ins []int8, lag int) lagStat {
 	if start < 0 {
 		start = 0
 	}
-	if end > len(sig) {
-		end = len(sig)
+	if end > n {
+		end = n
 	}
-	for i := start; i < end; i++ {
-		ds := sig[i]
-		if ds == 0 {
+	insLen := len(ins)
+	for _, s := range active {
+		if s.i < start || s.i >= end {
 			continue
 		}
-		j := i + lag
-		if j < 0 || j >= len(ins) {
+		j := s.i + lag
+		if j < 0 || j >= insLen {
 			continue
 		}
 		di := ins[j]
@@ -343,7 +402,7 @@ func countPairs(sig, ins []int8, lag int) lagStat {
 			continue
 		}
 		st.n++
-		if ds == di {
+		if s.v == di {
 			st.hits++
 		}
 	}

@@ -13,8 +13,9 @@ import (
 const AutoBucket = "auto"
 
 // supportedBuckets is ordered fine to coarse. ChooseBucket only ever returns
-// one of these.
-var supportedBuckets = []string{"1h", "4h", "1d"}
+// one of these. The minute rungs exist so a young, fast market can reach
+// MinSamples at its own resolution instead of being written off as too short.
+var supportedBuckets = []string{"5m", "15m", "30m", "1h", "4h", "1d"}
 
 // ParseBucketRequest separates an explicit bucket from the auto sentinel.
 // An empty request means auto: that is what the CLI and the agent tool use.
@@ -29,10 +30,10 @@ func ParseBucketRequest(bucket string) (resolved string, auto bool, err error) {
 
 // ChooseBucket picks the finest supported bucket the signal can actually
 // support. The cost of one bucket is the median gap between consecutive
-// signal prints, rounded up to 1h, 4h or 1d. A bucket is only accepted when
-// the window holds at least MinSamples of them; if it does not, the next
-// coarser bucket is tried. If even 1d cannot reach MinSamples, 1d is returned
-// so the measurement can report insufficient_history honestly.
+// signal prints, rounded up to 5m, 15m, 30m, 1h, 4h or 1d. A bucket is only
+// accepted when the window holds at least MinSamples of them; if it does not,
+// the next coarser bucket is tried. If even 1d cannot reach MinSamples, 1d is
+// returned so the measurement can report insufficient_history honestly.
 //
 // The function is pure and does not look at the instrument.
 func ChooseBucket(signalPoints []Point, span time.Duration) string {

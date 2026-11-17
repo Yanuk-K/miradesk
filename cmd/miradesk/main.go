@@ -197,8 +197,11 @@ miradesk — the Miramarket research desk
   miradesk miramarket <cli args…>    run the Miramarket CLI with the agent's settings
                                      (e.g. login, auth status, account status, strategies list)
   miradesk scan                      score the sentiment watchlist once
-  miradesk relations measure --market <id> --token <clob-token-id> --venue hyperliquid --symbol BTC [--bucket auto|1h|4h|1d] [--days 30]
+  miradesk relations measure --market <id> --token <clob-token-id> --venue hyperliquid --symbol BTC [--bucket auto|5m|15m|30m|1h|4h|1d] [--days N]
                                      measure whether a Polymarket probability leads an instrument
+                                     (window defaults to the market's creation, capped at 180 days)
+  miradesk relations candidates [--category politics] [--min-volume-24h 20000] [--min-changes 20] [--window-days 30]
+                                     rank candidate pairs by 24h/lifetime volume and observed movement
   miradesk relations list            print saved measurements from data/relations.json
   miradesk mcp                       MCP server on stdio (Claude Desktop/Code, Cursor, …);
                                      over HTTP it is served at /mcp by "miradesk serve"
@@ -274,16 +277,21 @@ func (a *app) relationsCmd(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "list" {
 		return printJSON(a.rel.List())
 	}
+	if args[0] == "candidates" || args[0] == "scan" {
+		return a.relationsCandidatesCmd(ctx, args[1:])
+	}
 	if args[0] != "measure" {
-		return errors.New(`usage: miradesk relations measure --token <clob-token-id> --venue hyperliquid --symbol BTC [--market <id>] [--bucket auto|1h|4h|1d] [--days 30] [--from RFC3339] [--to RFC3339]`)
+		return errors.New(`usage: miradesk relations measure --token <clob-token-id> --venue hyperliquid --symbol BTC [--market <id>] [--bucket auto|5m|15m|30m|1h|4h|1d] [--days N] [--from RFC3339] [--to RFC3339]
+       miradesk relations candidates [--category <name>] [--min-volume-24h 20000] [--min-changes 20] [--window-days 30] [--limit 25]
+       miradesk relations list`)
 	}
 	fs := flag.NewFlagSet("relations measure", flag.ExitOnError)
-	market := fs.String("market", "", "Polymarket market/event id (for the live fee schedule)")
+	market := fs.String("market", "", "Polymarket market/event id (for the live fee schedule and volume)")
 	token := fs.String("token", "", "Polymarket CLOB outcome token id")
 	venue := fs.String("venue", "hyperliquid", "instrument venue")
 	symbol := fs.String("symbol", "", "instrument symbol (BTC, xyz:NVDA)")
-	bucket := fs.String("bucket", "auto", "bucket: auto, 1h, 4h or 1d (auto uses the signal's median print gap)")
-	days := fs.Float64("days", 0, "lookback days (default 30 for auto/1h/4h, 365 for explicit 1d)")
+	bucket := fs.String("bucket", "auto", "bucket: auto, 5m, 15m, 30m, 1h, 4h or 1d (auto uses the signal's median print gap)")
+	days := fs.Float64("days", 0, "explicit lookback days; when omitted the window starts at the market's creation, capped at 180 days")
 	fromStr := fs.String("from", "", "start time (RFC3339 or YYYY-MM-DD)")
 	toStr := fs.String("to", "", "end time (RFC3339 or YYYY-MM-DD; default now)")
 	maxLagHours := fs.Float64("max-lag-hours", 0, "narrower lag cap in hours (still clamped to ±48 buckets)")
@@ -308,17 +316,12 @@ func (a *app) relationsCmd(ctx context.Context, args []string) error {
 		if from, err = parseCLITime(*fromStr); err != nil {
 			return fmt.Errorf("from: %w", err)
 		}
-	} else {
-		d := *days
-		if d <= 0 {
-			d = 30
-			if !auto && b == "1d" {
-				d = 365
-			}
-		}
-		from = to.Add(-time.Duration(d * 24 * float64(time.Hour)))
+	} else if *days > 0 {
+		// Explicit --days wins. Otherwise leave from zero: the service starts
+		// at the market's creation, capped at 180 days. No age filter.
+		from = to.Add(-time.Duration(*days * 24 * float64(time.Hour)))
 	}
-	if !from.Before(to) {
+	if !from.IsZero() && !from.Before(to) {
 		return fmt.Errorf("from (%s) must be before to (%s)", from.Format(time.RFC3339), to.Format(time.RFC3339))
 	}
 	requested := b
@@ -337,6 +340,19 @@ func (a *app) relationsCmd(ctx context.Context, args []string) error {
 		fmt.Fprintln(os.Stderr, "note:", res.Relation.Note)
 	}
 	fmt.Fprintf(os.Stderr, "bucket: %s (%s)\n", res.Relation.Bucket, res.Relation.BucketReason)
+	activity := fmt.Sprintf("%.2fd window", res.Relation.WindowDays)
+	if res.Relation.DistinctPrices != nil && res.Relation.DistinctChanges != nil {
+		activity = fmt.Sprintf("%d distinct prices, %d changes, %s", *res.Relation.DistinctPrices, *res.Relation.DistinctChanges, activity)
+	} else {
+		activity = "movement not recorded, " + activity
+	}
+	if res.Relation.Volume24h != nil {
+		activity += fmt.Sprintf(", $%.0f 24h volume", *res.Relation.Volume24h)
+	}
+	if res.Relation.VolumeTotal != nil {
+		activity += fmt.Sprintf(", $%.0f lifetime volume", *res.Relation.VolumeTotal)
+	}
+	fmt.Fprintln(os.Stderr, "activity:", activity)
 	switch res.Relation.Verdict() {
 	case "inconclusive":
 		fmt.Fprintln(os.Stderr, "inconclusive — the best lag is within what shuffling produces")
@@ -344,6 +360,43 @@ func (a *app) relationsCmd(ctx context.Context, args []string) error {
 		fmt.Fprintln(os.Stderr, "unverified — measured without the scan-wide permutation test; re-measure")
 	}
 	return printJSON(res)
+}
+
+func (a *app) relationsCandidatesCmd(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("relations candidates", flag.ExitOnError)
+	category := fs.String("category", "", "optional Gamma category (politics, sports, crypto, finance, tech, …)")
+	minVolume := fs.Float64("min-volume-24h", relations.DefaultMinVolume24h, "minimum 24h volume in USD")
+	minChanges := fs.Int("min-changes", relations.DefaultMinDistinctChanges, "minimum distinct bucket-to-bucket price changes in the window")
+	windowDays := fs.Float64("window-days", 30, "recent observation window in days (not a market-age filter)")
+	fidelity := fs.Int("fidelity", relations.DefaultCandidateFidelityMinutes, "raw print resolution in minutes")
+	scanLimit := fs.Int("scan-limit", relations.DefaultCandidateScanLimit, "markets pulled from each venue ranking")
+	limit := fs.Int("limit", relations.DefaultCandidateLimit, "ranked candidates returned")
+	_ = fs.Parse(args)
+
+	scan, err := a.rel.ScanCandidates(ctx, relations.CandidateOptions{
+		Category:           *category,
+		MinVolume24h:       *minVolume,
+		MinDistinctChanges: *minChanges,
+		Window:             time.Duration(*windowDays * 24 * float64(time.Hour)),
+		FidelityMinutes:    *fidelity,
+		ScanLimit:          *scanLimit,
+		Limit:              *limit,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "ranked %d of %d scanned (%d below volume floor, %d below movement floor, %d without history)\n",
+		len(scan.Candidates), scan.Scanned, scan.VolumeRejected, scan.MovementRejected, scan.FetchRejected)
+	fmt.Fprintf(os.Stderr, "ranking: %s; window %.0fd, %dm prints\n", scan.Ranking, scan.WindowDays, scan.FidelityMinutes)
+	for _, w := range scan.Warnings {
+		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
+	for i, c := range scan.Candidates {
+		fmt.Fprintf(os.Stderr, "%2d. %-10s 24h $%-12.0f lifetime $%-14.0f distinct %-5d changes %-5d stdev %-7.4f max %-6.4f %-3s %s\n",
+			i+1, c.MarketID, c.Volume24h, c.VolumeTotal, c.DistinctPrices, c.DistinctChanges,
+			c.BucketReturnStdev, c.LargestBucketMove, c.Bucket, c.RankReason)
+	}
+	return printJSON(scan)
 }
 
 func parseCLITime(s string) (time.Time, error) {

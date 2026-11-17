@@ -389,3 +389,43 @@ func TestSparseLiveLikeSeriesIsNotAFlatteringZ(t *testing.T) {
 		t.Fatalf("explicit 1h sparse series looked significant: %+v", rel)
 	}
 }
+
+func TestMeasureReportsActivityAndChosenWindow(t *testing.T) {
+	sig, ins := synthLead(240, 4, 7)
+	v24, vtot := 123_456.0, 7_654_321.0
+	rel, err := Measure(sig, ins, Options{
+		InstrumentVenue: "hyperliquid", InstrumentSymbol: "BTC", Bucket: "1h",
+		Volume24h: &v24, VolumeTotal: &vtot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.DistinctPrices == nil || *rel.DistinctPrices <= 0 {
+		t.Fatalf("DistinctPrices = %v, want the random walk's price levels", rel.DistinctPrices)
+	}
+	if rel.DistinctChanges == nil || *rel.DistinctChanges <= 0 {
+		t.Fatalf("DistinctChanges = %v, want bucket-to-bucket movement", rel.DistinctChanges)
+	}
+	if rel.Volume24h == nil || *rel.Volume24h != v24 {
+		t.Fatalf("Volume24h = %v, want %v", rel.Volume24h, v24)
+	}
+	if rel.VolumeTotal == nil || *rel.VolumeTotal != vtot {
+		t.Fatalf("VolumeTotal = %v, want %v", rel.VolumeTotal, vtot)
+	}
+	if rel.WindowDays < 9.9 || rel.WindowDays > 10.0 {
+		t.Fatalf("WindowDays = %v, want about 239h/24h", rel.WindowDays)
+	}
+
+	// A pinned market is the exact case the activity fields must expose: lots
+	// of prints, one price level, zero changes.
+	pinned := pointsEvery(200, time.Hour)
+	pinnedRel, err := Measure(pinned, ins, Options{InstrumentVenue: "hyperliquid", InstrumentSymbol: "BTC", Bucket: "1h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pinnedRel.DistinctPrices == nil || pinnedRel.DistinctChanges == nil ||
+		*pinnedRel.DistinctPrices != 1 || *pinnedRel.DistinctChanges != 0 {
+		t.Fatalf("pinned activity = %v prices / %v changes, want 1 / 0",
+			pinnedRel.DistinctPrices, pinnedRel.DistinctChanges)
+	}
+}

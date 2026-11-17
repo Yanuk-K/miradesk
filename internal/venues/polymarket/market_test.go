@@ -35,3 +35,20 @@ func TestNormalizeFeeScheduleAndKnownFlag(t *testing.T) {
 		t.Fatalf("TakerFeePerShare(0.11) = %v", got)
 	}
 }
+
+func TestNormalizeCarriesMarketCreation(t *testing.T) {
+	m := normalize(gammaMarket{
+		ID:        "42",
+		CreatedAt: "2026-11-10T02:14:36.403312Z",
+		StartDate: "2026-11-11T22:57:17Z",
+	}, nil)
+	if m.CreatedAt != "2026-11-10T02:14:36.403312Z" {
+		t.Fatalf("CreatedAt = %q", m.CreatedAt)
+	}
+	if m.StartDate != "2026-11-11T22:57:17Z" {
+		t.Fatalf("StartDate = %q", m.StartDate)
+	}
+	if ts, ok := ParseTime(m.CreatedAt); !ok || ts.Year() != 2026 {
+		t.Fatalf("ParseTime(%q) = %s, %v", m.CreatedAt, ts, ok)
+	}
+}
