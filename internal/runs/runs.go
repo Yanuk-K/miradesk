@@ -795,7 +795,9 @@ func findings(a *Analysis, pending, failed []miramarket.RunTrade, autosold []str
 			openCost += a.Legs[i].OpenCostUSD
 		}
 		expected := a.CashFlowPnLUSD + openCost
-		if math.Abs(*a.RealizedPnLUSD-expected) > 0.01+0.01*math.Abs(*a.RealizedPnLUSD) {
+		// An open leg with no mark cannot be reconciled even when the arithmetic
+		// balances, because its value is unknown rather than zero.
+		if math.Abs(*a.RealizedPnLUSD-expected) > 0.01+0.01*math.Abs(*a.RealizedPnLUSD) || len(unpriced) > 0 {
 			missing := "the fills do not price it"
 			var causes []string
 			if len(pending) > 0 {
