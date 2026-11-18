@@ -6,6 +6,7 @@ package markets
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -152,6 +153,12 @@ func StockList() string {
 // LoadOptions controls history granularity for backtests.
 type LoadOptions struct {
 	Start, End time.Time
+	// AsOf is the causal cutoff. When zero it defaults to End. A window that
+	// ends after AsOf is rejected rather than silently truncated.
+	AsOf time.Time
+	// NeedTape asks for the venue's tick tape so a maker fill model can match
+	// queue consumption. Only Polymarket exposes a usable recent tape here.
+	NeedTape bool
 	// StockSource: "token" (on-chain pool OHLCV, short history) or
 	// "underlying" (Yahoo daily/hourly of the real equity, longer history).
 	StockSource string
@@ -159,6 +166,16 @@ type LoadOptions struct {
 
 // LoadBacktestData fetches every token a strategy watches or trades.
 func (h *Hub) LoadBacktestData(ctx context.Context, s *strategy.Strategy, o LoadOptions) (backtest.Data, []string, error) {
+	asOf := o.AsOf.UTC()
+	if asOf.IsZero() {
+		asOf = o.End.UTC()
+	}
+	if !o.End.IsZero() && o.End.After(asOf) {
+		return backtest.Data{}, nil, backtest.LookAheadError("window end", o.End, asOf)
+	}
+	if !o.Start.IsZero() && o.Start.After(asOf) {
+		return backtest.Data{}, nil, backtest.LookAheadError("window start", o.Start, asOf)
+	}
 	type ref struct{ venue, token, market string }
 	refs := map[string]ref{}
 	for _, n := range s.Nodes {
@@ -227,6 +244,64 @@ func (h *Hub) LoadBacktestData(ctx context.Context, s *strategy.Strategy, o Load
 						meta.ResolvedAt = meta.EndTime
 						if t, ok := polymarket.ParseTime(m.ResolvedAt); ok {
 							meta.ResolvedAt = t.Unix() // markets often resolve before (or after) their end date
+						}
+						// A resolution after AsOf was not known then. Do not
+						// hand the outcome to a point-in-time backtest.
+						if meta.ResolvedAt > asOf.Unix() {
+							meta.Resolved = false
+							meta.ResolvedAt = 0
+							meta.FinalPrice = map[string]float64{}
+							mu.Lock()
+							notes = append(notes, fmt.Sprintf("%s resolved after as_of %s; its outcome was not used.", shortLabel(m.Question), asOf.Format(time.RFC3339)))
+							mu.Unlock()
+						}
+					}
+					if o.NeedTape && se != nil && m.ConditionID != "" {
+						trades, terr := h.PM.Tape(ctx, polymarket.TapeFilter{ConditionID: m.ConditionID, Limit: 500})
+						if terr != nil {
+							mu.Lock()
+							notes = append(notes, fmt.Sprintf("Polymarket tape unavailable for %s (%v); maker entries cannot fill.", shortLabel(m.Question), terr))
+							mu.Unlock()
+						} else {
+							var skipped, complement int
+							for _, tr := range trades {
+								if tr.Asset != r.token {
+									complement++
+									continue
+								}
+								if tr.Price <= 0 || tr.Size <= 0 {
+									continue
+								}
+								if tr.Time*1000 > asOf.UnixMilli() {
+									skipped++
+									continue
+								}
+								side := backtest.Side("")
+								switch strings.ToUpper(tr.Side) {
+								case "SELL":
+									side = backtest.SideSell
+								case "BUY":
+									side = backtest.SideBuy
+								}
+								se.Prints = append(se.Prints, backtest.Print{T: tr.Time * 1000, Price: tr.Price, Size: tr.Size, Side: side})
+							}
+							sort.Slice(se.Prints, func(i, j int) bool { return se.Prints[i].T < se.Prints[j].T })
+							mu.Lock()
+							if len(se.Prints) > 0 {
+								notes = append(notes, fmt.Sprintf("Polymarket tape for %s: %d taker print(s) from %s to %s (the data API's latest 500; prints outside that window are absent, so maker fills there are understated).",
+									shortLabel(m.Question), len(se.Prints),
+									time.UnixMilli(se.Prints[0].T).UTC().Format("2006-01-02 15:04"),
+									time.UnixMilli(se.Prints[len(se.Prints)-1].T).UTC().Format("2006-01-02 15:04")))
+							} else {
+								notes = append(notes, fmt.Sprintf("Polymarket tape for %s has no prints inside the window; maker entries cannot fill.", shortLabel(m.Question)))
+							}
+							if skipped > 0 {
+								notes = append(notes, fmt.Sprintf("%d Polymarket print(s) after as_of were excluded.", skipped))
+							}
+							if complement > 0 {
+								notes = append(notes, fmt.Sprintf("%d Polymarket print(s) on the complement token were not converted, so maker fills may be understated.", complement))
+							}
+							mu.Unlock()
 						}
 					}
 				}
@@ -330,13 +405,50 @@ func (h *Hub) LoadBacktestData(ctx context.Context, s *strategy.Strategy, o Load
 			return d, notes, err
 		}
 	}
+	clipDataToWindow(d, o.End)
+	if err := backtest.ValidateDataAsOf(d, asOf); err != nil {
+		return d, notes, err
+	}
 	for tok, se := range d.Series {
 		if len(se.T) == 0 {
 			return d, notes, fmt.Errorf("no price history for %s in the window (market may be newer than the start date)", tok)
 		}
 		notes = append(notes, fmt.Sprintf("%s: %d bars from %s.", se.Label, len(se.T), se.Source))
+		if o.NeedTape && len(se.Prints) == 0 {
+			notes = append(notes, fmt.Sprintf("%s: no tick tape loaded for %s; maker entries cannot fill on this venue.", se.Label, se.Venue))
+		}
 	}
 	return d, notes, nil
+}
+
+// clipDataToWindow keeps the loader honest about [Start, End]: a venue can
+// return the bar containing End (or funding after it), and those points are
+// outside the requested replay window even when they are before AsOf.
+func clipDataToWindow(d backtest.Data, end time.Time) {
+	if end.IsZero() {
+		return
+	}
+	sec, ms := end.Unix(), end.UnixMilli()
+	for _, se := range d.Series {
+		if se == nil {
+			continue
+		}
+		if n := len(se.T); n > 0 {
+			se.T = se.T[:sort.Search(n, func(i int) bool { return se.T[i] > sec })]
+		}
+		if n := len(se.Prints); n > 0 {
+			se.Prints = se.Prints[:sort.Search(n, func(i int) bool { return se.Prints[i].T > ms })]
+		}
+	}
+	for tok, fps := range d.Funding {
+		kept := fps[:0]
+		for _, f := range fps {
+			if f.T <= sec {
+				kept = append(kept, f)
+			}
+		}
+		d.Funding[tok] = kept
+	}
 }
 
 func fillBars(se *backtest.Series, bars []basestocks.Bar, barSec int64) {

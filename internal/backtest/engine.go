@@ -20,6 +20,8 @@ import (
 
 // Series is a price path for one token. T is unix seconds ascending. High /
 // Low / Open are optional (nil for close-only data such as Polymarket).
+// Prints is an optional tick tape (unix milliseconds ascending); the maker
+// fill model needs it, and absent prints mean a resting order cannot fill.
 type Series struct {
 	Venue  string
 	Token  string
@@ -30,6 +32,7 @@ type Series struct {
 	High   []float64
 	Low    []float64
 	Open   []float64
+	Prints []Print
 }
 
 func (s *Series) idxAt(t int64) int {
@@ -75,8 +78,14 @@ type Data struct {
 
 type Params struct {
 	Start, End  time.Time
+	AsOf        time.Time          // causal cutoff; when zero the window end is used
 	FeeBps      map[string]float64 // venue -> taker fee bps
 	SlippageBps map[string]float64 // venue -> slippage bps
+	// FillModel selects execution realism. Nil or TakerFillModel keeps the
+	// historical touch fill; MakerFillModel rests BUY entries at the touch
+	// behind MakerQueueAhead shares and fills them from the tick tape.
+	FillModel       FillModel
+	MakerQueueAhead float64
 	// PolymarketFeeRate is Polymarket's platform taker rate. When > 0 the
 	// Polymarket leg is charged the real schedule — shares × rate × p(1−p),
 	// i.e. rate × (1 − p) of the spend — plus Miramarket's builder fee,
@@ -93,6 +102,7 @@ func DefaultParams() Params {
 		FeeBps:            map[string]float64{strategy.VenuePolymarket: 0, strategy.VenueHyperliquid: 4.5, strategy.VenueBaseStocks: 5},
 		SlippageBps:       map[string]float64{strategy.VenuePolymarket: 50, strategy.VenueHyperliquid: 5, strategy.VenueBaseStocks: 30},
 		PolymarketFeeRate: PolymarketFeeRate,
+		FillModel:         TakerFillModel{},
 	}
 }
 
@@ -106,19 +116,22 @@ const PolymarketFeeRate = 0.07
 const PolymarketBuilderFeeRate = 0.001
 
 type Trade struct {
-	Time     string  `json:"time"`
-	T        int64   `json:"t"`
-	Node     string  `json:"node"`
-	Action   string  `json:"action"`
-	Venue    string  `json:"venue"`
-	Market   string  `json:"market"`
-	Side     string  `json:"side"`
-	Price    float64 `json:"price"`
-	Qty      float64 `json:"qty"`
-	Notional float64 `json:"notional_usd"`
-	Fee      float64 `json:"fee_usd"`
-	PnL      float64 `json:"pnl_usd,omitempty"`
-	Reason   string  `json:"reason,omitempty"`
+	Time         string  `json:"time"`
+	T            int64   `json:"t"`
+	Node         string  `json:"node"`
+	Action       string  `json:"action"`
+	Venue        string  `json:"venue"`
+	Market       string  `json:"market"`
+	Side         string  `json:"side"`
+	Price        float64 `json:"price"`
+	Qty          float64 `json:"qty"`
+	RequestedQty float64 `json:"requested_qty,omitempty"`
+	RemainingQty float64 `json:"remaining_qty,omitempty"`
+	Partial      bool    `json:"partial,omitempty"`
+	Notional     float64 `json:"notional_usd"`
+	Fee          float64 `json:"fee_usd"`
+	PnL          float64 `json:"pnl_usd,omitempty"`
+	Reason       string  `json:"reason,omitempty"`
 }
 
 type Event struct {
@@ -157,9 +170,13 @@ type Metrics struct {
 	StartTime       string  `json:"start"`
 	EndTime         string  `json:"end"`
 	Bars            int     `json:"bars"`
+	AsOf            string  `json:"as_of"`
+	Fills           string  `json:"fills"`
 }
 
 type Result struct {
+	AsOf    string   `json:"as_of"`
+	Fills   string   `json:"fills"`
 	Metrics Metrics  `json:"metrics"`
 	Equity  []Point  `json:"equity"`
 	Trades  []Trade  `json:"trades"`
@@ -239,11 +256,45 @@ type sim struct {
 	wallet   float64            // realized cash returned
 	idle     float64            // uninvested cash parked in armed-but-unfired races
 	live     []*position
+	resting  []*restingOrder // maker entry orders still working
 	res      Result
 	fired    int
 	exposure int
 	seq      int
 	touch    map[string]float64 // token -> trigger fill price for the action being executed
+}
+
+// restingOrder is a maker BUY that has not necessarily filled yet. Its cash
+// stays in the wallet until a fill consumes it, so an unfilled order never
+// vanishes from equity. A partially filled order creates one position on the
+// first fill and adds to it on later prints; the remainder keeps resting.
+type restingOrder struct {
+	node       *strategy.Node
+	raceKey    string
+	venue      string
+	token      string
+	label      string
+	short      bool
+	lev        float64
+	price      float64
+	reqQty     float64
+	remQty     float64
+	queueAhead float64
+	filled     float64
+	createdAt  int64 // unix ms
+	printIdx   int   // next Print to consider
+	pos        *position
+	armed      bool
+	cancelled  bool
+}
+
+func (ro *restingOrder) order() Order {
+	side := SideBuy
+	if ro.short {
+		side = SideSell
+	}
+	return Order{Side: side, Price: ro.price, Qty: ro.reqQty, Filled: ro.filled,
+		QueueAhead: ro.queueAhead, CreatedAt: ro.createdAt}
 }
 
 func Run(s *strategy.Strategy, d Data, p Params) (*Result, error) {
@@ -254,6 +305,39 @@ func Run(s *strategy.Strategy, d Data, p Params) (*Result, error) {
 		}
 		if p.SlippageBps == nil {
 			p.SlippageBps = def.SlippageBps
+		}
+	}
+	if p.FillModel == nil {
+		p.FillModel = TakerFillModel{}
+	}
+	explicitAsOf := !p.AsOf.IsZero()
+	asOf := p.AsOf.UTC()
+	if !explicitAsOf {
+		asOf = p.End.UTC()
+	}
+	if !p.End.IsZero() && p.End.After(asOf) {
+		return nil, LookAheadError("window end", p.End, asOf)
+	}
+	if !p.Start.IsZero() && p.Start.After(asOf) {
+		return nil, LookAheadError("window start", p.Start, asOf)
+	}
+	if err := ValidateDataAsOf(d, asOf); err != nil {
+		return nil, err
+	}
+	if explicitAsOf {
+		// An explicit cutoff promises that resolution outcomes known after it
+		// cannot be used. Resolution data supplied by a loader is scrubbed;
+		// a caller that hands Data directly gets a loud failure instead.
+		ids := make([]string, 0, len(d.Meta))
+		for id := range d.Meta {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			m := d.Meta[id]
+			if m != nil && m.Resolved && m.ResolvedAt > asOf.Unix() {
+				return nil, LookAheadError("meta "+id+" resolved_at", time.Unix(m.ResolvedAt, 0), asOf)
+			}
 		}
 	}
 	sm := &sim{s: s, nodes: s.NodeMap(), d: d, p: p, cancel: map[string]bool{}, raceCash: map[string]float64{}}
@@ -325,6 +409,10 @@ func Run(s *strategy.Strategy, d Data, p Params) (*Result, error) {
 	tEnd := timeline[len(timeline)-1]
 	sm.settle(tEnd)
 	sm.finish(timeline, rets)
+	sm.res.AsOf = asOf.Format(time.RFC3339)
+	sm.res.Fills = p.FillModel.Summary()
+	sm.res.Metrics.AsOf = sm.res.AsOf
+	sm.res.Metrics.Fills = sm.res.Fills
 	return &sm.res, nil
 }
 
@@ -413,6 +501,9 @@ func (sm *sim) isTrue(a *armed, t int64, _ int, fillOut *float64) bool {
 }
 
 func (sm *sim) step(t int64, i int, _ []int64) {
+	// Maker entries fill from the tape before the bar's conditions are read:
+	// a print that consumes the queue is known by the time the bar closes.
+	sm.fillResting(t)
 	type hit struct {
 		a     *armed
 		touch float64
@@ -507,6 +598,103 @@ func (sm *sim) price(token string, t int64) (float64, bool) {
 	return se.PriceAt(t)
 }
 
+// fillResting advances every working maker entry to bar time t. Only prints
+// that have not been seen before are passed to the model, so queue consumption
+// is counted once and a partially filled order keeps its place in the queue.
+func (sm *sim) fillResting(t int64) {
+	if len(sm.resting) == 0 {
+		return
+	}
+	nowMs := t * 1000
+	for _, ro := range sm.resting {
+		if ro.cancelled || ro.remQty <= 1e-9 {
+			continue
+		}
+		se := sm.d.Series[ro.token]
+		if se == nil {
+			continue
+		}
+		start, end := ro.printIdx, ro.printIdx
+		for end < len(se.Prints) && se.Prints[end].T <= nowMs {
+			end++
+		}
+		if end == start {
+			continue
+		}
+		batch := se.Prints[start:end]
+		ro.printIdx = end
+		f := sm.p.FillModel.Match(ro.order(), batch)
+		ro.queueAhead = f.QueueAhead
+		if f.Qty <= 1e-12 {
+			continue
+		}
+		fillT := t
+		if f.At > 0 {
+			fillT = f.At / 1000
+		}
+		sm.applyMakerFill(ro, f, fillT)
+	}
+	kept := sm.resting[:0]
+	for _, ro := range sm.resting {
+		if !ro.cancelled && ro.remQty > 1e-9 {
+			kept = append(kept, ro)
+		}
+	}
+	sm.resting = kept
+}
+
+func (sm *sim) applyMakerFill(ro *restingOrder, f Fill, fillT int64) {
+	if ro.pos != nil && ro.pos.closed {
+		ro.cancelled = true
+		return
+	}
+	used := f.Qty * ro.price / ro.lev
+	sm.wallet -= used
+	if ro.pos == nil {
+		ro.pos = &position{venue: ro.venue, token: ro.token, label: ro.label, short: ro.short,
+			entry: ro.price, margin: used, qty: f.Qty, lev: ro.lev, opened: fillT}
+		sm.live = append(sm.live, ro.pos)
+	} else {
+		ro.pos.qty += f.Qty
+		ro.pos.margin += used
+	}
+	ro.filled += f.Qty
+	ro.remQty = math.Max(ro.remQty-f.Qty, 0)
+	partial := ro.remQty > 1e-9
+	outcome := ""
+	if ro.node.Action != nil && ro.node.Action.Target.Market != nil {
+		outcome = strings.ToUpper(ro.node.Action.Target.Market.OutcomeToken)
+	}
+	side := "BUY " + outcome
+	tr := Trade{Time: iso(fillT), T: fillT, Node: ro.node.NodeID, Action: strategy.ActBuy, Venue: ro.venue,
+		Market: ro.label, Side: side, Price: r6(ro.price), Qty: r6(f.Qty), RequestedQty: r6(ro.reqQty),
+		RemainingQty: r6(ro.remQty), Partial: partial, Notional: r2(f.Qty * ro.price), Fee: 0}
+	if partial {
+		tr.Reason = "partial"
+	}
+	sm.res.Trades = append(sm.res.Trades, tr)
+	sm.event(fillT, ro.node.NodeID, "%s %s @ %s: filled %s of %s (%s still resting)", side, ro.label,
+		trim(ro.price), trim(f.Qty), trim(ro.reqQty), trim(ro.remQty))
+	if !ro.armed {
+		ro.armed = true
+		for _, c := range sm.s.Next(ro.node.NodeID) {
+			sm.arm(c, ro.raceKey, fillT, 0, ro.pos)
+		}
+	}
+}
+
+// cancelRestingFor drops any unfilled remainder whose position has been
+// closed (exit or liquidation). The unfilled cash is already in the wallet.
+func (sm *sim) cancelRestingFor(p *position, t int64) {
+	for _, ro := range sm.resting {
+		if ro.pos == p && ro.remQty > 1e-9 && !ro.cancelled {
+			ro.cancelled = true
+			sm.event(t, ro.node.NodeID, "MAKER BUY remainder cancelled: %s @ %s (%s unfilled)",
+				ro.label, trim(ro.price), trim(ro.remQty))
+		}
+	}
+}
+
 func (sm *sim) execAction(n *strategy.Node, t int64, cash float64, up *position, frac float64) {
 	a := n.Action
 	// Each execution of an action starts its own race (an action reachable
@@ -535,6 +723,53 @@ func (sm *sim) execAction(n *strategy.Node, t int64, cash float64, up *position,
 			lev = float64(max(a.Target.Leverage, 1))
 		}
 		short := strings.EqualFold(m.OutcomeToken, "SHORT")
+		if sm.p.FillModel.Mode() == FillModeMaker {
+			// A maker entry joins the touch instead of crossing it. It pays no
+			// taker fee (and no rebate is credited, which is conservative) but
+			// only fills if the tape consumes the queue ahead of it.
+			fill := px
+			if venue == strategy.VenuePolymarket {
+				fill = math.Min(fill, 0.999)
+			}
+			qty := cash * lev / fill
+			switch venue {
+			case strategy.VenuePolymarket:
+				if cash < 1 || qty < 5 {
+					sm.event(t, n.NodeID, "BUY skipped below Polymarket minimum ($%.2f)", cash)
+					sm.res.Metrics.SkippedBuys++
+					sm.wallet += cash
+					return
+				}
+			case strategy.VenueHyperliquid:
+				if cash*lev < 10 {
+					sm.event(t, n.NodeID, "BUY skipped below Hyperliquid $10 notional ($%.2f)", cash*lev)
+					sm.res.Metrics.SkippedBuys++
+					sm.wallet += cash
+					return
+				}
+			default:
+				if cash <= 0 {
+					sm.res.Metrics.SkippedBuys++
+					return
+				}
+			}
+			ro := &restingOrder{node: n, raceKey: raceKey, venue: venue, token: m.TokenID,
+				label: sm.label(m.TokenID), short: short, lev: lev, price: fill,
+				reqQty: qty, remQty: qty, queueAhead: math.Max(sm.p.MakerQueueAhead, 0),
+				createdAt: t * 1000}
+			if se := sm.d.Series[m.TokenID]; se != nil {
+				for ro.printIdx < len(se.Prints) && se.Prints[ro.printIdx].T <= t*1000 {
+					ro.printIdx++
+				}
+			}
+			// The cash is not spent until a print fills the order; keeping it
+			// in the wallet is what makes an unfilled order show up as cash,
+			// not as a position and not as a hole in equity.
+			sm.wallet += cash
+			sm.resting = append(sm.resting, ro)
+			sm.event(t, n.NodeID, "MAKER BUY posted %s @ %s ($%.2f, queue ahead %s)", ro.label, trim(fill), cash, trim(ro.queueAhead))
+			return
+		}
 		slip := sm.p.SlippageBps[venue] / 1e4
 		fill := px * (1 + slip)
 		if short {
@@ -631,6 +866,16 @@ func (sm *sim) slice(p *position, frac float64) *position {
 		sm.dropLive(p)
 	}
 	sm.live = append(sm.live, ch)
+	if p.closed {
+		// A HOLD moved the whole position into the child. The unfilled part
+		// of a maker entry belongs to that held slice, not to the closed
+		// parent; only a real exit cancels the remainder.
+		for _, ro := range sm.resting {
+			if ro.pos == p {
+				ro.pos = ch
+			}
+		}
+	}
 	return ch
 }
 
@@ -678,6 +923,7 @@ func (sm *sim) close(p *position, t int64, node, why string) float64 {
 	net := math.Max(gross-fee, 0)
 	p.closed = true
 	sm.dropLive(p)
+	sm.cancelRestingFor(p, t)
 	sm.res.Metrics.FeesUSD += fee
 	pnl := net - p.margin
 	sm.res.Trades = append(sm.res.Trades, Trade{Time: iso(t), T: t, Node: node, Action: why, Venue: p.venue, Market: p.label, Side: "CLOSE", Price: r6(fill), Qty: r6(p.qty), Notional: r2(p.qty * fill), Fee: r4(fee), PnL: r2(pnl)})
@@ -770,6 +1016,7 @@ func (sm *sim) checkLiquidations(t int64) {
 func (sm *sim) liquidate(p *position, t int64, px float64) {
 	p.closed, p.liquid = true, true
 	sm.dropLive(p)
+	sm.cancelRestingFor(p, t)
 	sm.res.Metrics.Liquidations++
 	sm.res.Trades = append(sm.res.Trades, Trade{Time: iso(t), T: t, Node: "-", Action: "LIQUIDATION", Venue: p.venue, Market: p.label, Side: "LIQ", Price: r6(px), Qty: r6(p.qty), PnL: r2(-p.margin)})
 	sm.event(t, "-", "LIQUIDATED %s @ %s (margin $%.2f lost)", p.label, trim(px), p.margin)
@@ -809,6 +1056,7 @@ func (sm *sim) settle(t int64) {
 				if fp, ok := m.FinalPrice[p.token]; ok && m.Resolved && m.ResolvedAt > 0 && m.ResolvedAt <= t && !p.closed {
 					p.closed = true
 					sm.dropLive(p)
+					sm.cancelRestingFor(p, t)
 					val := p.qty * fp
 					sm.wallet += val
 					sm.res.Trades = append(sm.res.Trades, Trade{Time: iso(t), T: t, Node: "-", Action: "RESOLUTION", Venue: p.venue, Market: p.label, Side: "SETTLE", Price: fp, Qty: r6(p.qty), Notional: r2(val), PnL: r2(val - p.margin)})
@@ -890,12 +1138,28 @@ func (sm *sim) finish(timeline []int64, rets []float64) {
 		}
 	}
 	sm.res.Notes = append(sm.res.Notes,
-		"Fills use the bar close (or the trigger level when a bar's high/low touched it) plus slippage; real order books may fill worse.",
+		"Fills: "+sm.p.FillModel.Summary()+".",
 		fmt.Sprintf("Costs: fee bps %v, slippage bps %v.", sm.p.FeeBps, sm.p.SlippageBps),
 	)
+	if sm.p.FillModel.Mode() == FillModeMaker {
+		sm.res.Notes = append(sm.res.Notes,
+			fmt.Sprintf("Maker entries join the touch and rest behind %s shares of queue; exits remain taker. Maker fills pay no taker fee and no 25%% maker rebate is credited (conservative). A print must consume more than the queue ahead to fill, so a touch alone does not fill.", trim(sm.p.MakerQueueAhead)))
+		var orders int
+		var qty float64
+		for _, ro := range sm.resting {
+			if !ro.cancelled && ro.remQty > 1e-9 {
+				orders++
+				qty += ro.remQty
+			}
+		}
+		if orders > 0 {
+			sm.res.Notes = append(sm.res.Notes, fmt.Sprintf(
+				"%d maker order(s) left %s shares unfilled at the end; that cash stayed in the wallet rather than becoming a position.", orders, trim(qty)))
+		}
+	}
 	if sm.p.PolymarketFeeRate > 0 {
 		sm.res.Notes = append(sm.res.Notes, fmt.Sprintf(
-			"Polymarket is charged its real schedule: %.0f%% × p(1−p) per share (%.1f%% of the spend at p=0.50, %.1f%% at p=0.90) plus the %.1f%% builder fee — the FeeBps entry above does not apply to it.",
+			"Polymarket taker fills (including exits under the maker model) pay its real schedule: %.0f%% × p(1−p) per share (%.1f%% of the spend at p=0.50, %.1f%% at p=0.90) plus the %.1f%% builder fee — the FeeBps entry above does not apply to them.",
 			sm.p.PolymarketFeeRate*100, sm.p.PolymarketFeeRate*0.5*100, sm.p.PolymarketFeeRate*0.1*100, PolymarketBuilderFeeRate*100))
 	}
 	if sm.shift != 0 {

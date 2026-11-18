@@ -80,6 +80,7 @@ type Relation struct {
 	WindowTo        int64    `json:"window_to"`
 	WindowDays      float64  `json:"window_days,omitempty"`
 	MeasuredAt      int64    `json:"measured_at"`
+	AsOf            string   `json:"as_of"`
 	Note            string   `json:"note,omitempty"`
 }
 
@@ -115,8 +116,16 @@ type Options struct {
 	Permutations     int
 	Seed             int64
 	MeasuredAt       int64
+	AsOf             time.Time
 	Volume24h        *float64
 	VolumeTotal      *float64
+}
+
+// LookAheadError is the one spelling of a point-in-time violation. It names
+// the offending data and timestamp instead of quietly truncating the window.
+func LookAheadError(what string, when, asOf time.Time) error {
+	return fmt.Errorf("look_ahead: %s %s > as_of %s",
+		what, when.UTC().Format(time.RFC3339Nano), asOf.UTC().Format(time.RFC3339))
 }
 
 // Unit distinguishes the two feeds' timestamp spelling.
@@ -213,6 +222,19 @@ func Measure(signal, instrument []Point, opts Options) (Relation, error) {
 	if err != nil {
 		return Relation{}, err
 	}
+	if !opts.AsOf.IsZero() {
+		asOfMs := opts.AsOf.UTC().UnixMilli()
+		for _, p := range signal {
+			if t := ToMillis(p.T); t > asOfMs {
+				return Relation{}, LookAheadError("signal", time.UnixMilli(t), opts.AsOf)
+			}
+		}
+		for _, p := range instrument {
+			if t := ToMillis(p.T); t > asOfMs {
+				return Relation{}, LookAheadError("instrument", time.UnixMilli(t), opts.AsOf)
+			}
+		}
+	}
 	reason := strings.TrimSpace(opts.BucketReason)
 	if auto {
 		chosen, autoReason := ChooseBucketReason(signal, signalSpan(signal))
@@ -231,6 +253,9 @@ func Measure(signal, instrument []Point, opts Options) (Relation, error) {
 		InstrumentVenue:  strings.ToLower(strings.TrimSpace(opts.InstrumentVenue)),
 		InstrumentSymbol: opts.InstrumentSymbol, Bucket: bucket, BucketReason: reason,
 		MeasuredAt: opts.MeasuredAt,
+	}
+	if !opts.AsOf.IsZero() {
+		rel.AsOf = opts.AsOf.UTC().Format(time.RFC3339)
 	}
 	if rel.MeasuredAt == 0 {
 		rel.MeasuredAt = time.Now().UnixMilli()
@@ -252,6 +277,11 @@ func Measure(signal, instrument []Point, opts Options) (Relation, error) {
 	if len(common) > 0 {
 		rel.WindowFrom, rel.WindowTo = common[0], common[len(common)-1]
 		rel.WindowDays = math.Round(float64(rel.WindowTo-rel.WindowFrom)/float64((24*time.Hour).Milliseconds())*100) / 100
+		if rel.AsOf == "" {
+			// A direct Measure caller that did not pin a cutoff still gets a
+			// recorded one: the last observation it was allowed to see.
+			rel.AsOf = time.UnixMilli(rel.WindowTo).UTC().Format(time.RFC3339)
+		}
 	}
 
 	maxLag := opts.MaxLagBuckets
@@ -272,6 +302,7 @@ func Measure(signal, instrument []Point, opts Options) (Relation, error) {
 	if sc.bestHit < 0 {
 		rel.SampleSize = sc.maxN
 		rel.Note = fmt.Sprintf("insufficient_history (%d/%d)", sc.maxN, MinSamples)
+		ensureAsOf(&rel, signal, instrument)
 		return rel, nil
 	}
 
@@ -310,7 +341,29 @@ func Measure(signal, instrument []Point, opts Options) (Relation, error) {
 			rel.Significant = used >= MinPermutations && p <= SignificanceLevel
 		}
 	}
+	ensureAsOf(&rel, signal, instrument)
 	return rel, nil
+}
+
+// ensureAsOf makes every result self-describing, including an insufficient
+// history result that never had a window to derive the cutoff from.
+func ensureAsOf(rel *Relation, feeds ...[]Point) {
+	if rel.AsOf != "" {
+		return
+	}
+	var latest int64
+	for _, feed := range feeds {
+		for _, p := range feed {
+			if t := ToMillis(p.T); t > latest {
+				latest = t
+			}
+		}
+	}
+	if latest > 0 {
+		rel.AsOf = time.UnixMilli(latest).UTC().Format(time.RFC3339)
+		return
+	}
+	rel.AsOf = time.Now().UTC().Format(time.RFC3339)
 }
 
 // signalSpan is the span of the signal's own observations, used when Measure

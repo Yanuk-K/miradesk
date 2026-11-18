@@ -24,8 +24,11 @@ type MeasureRequest struct {
 	Bucket string
 	// From is optional. When zero the window starts at the market's creation,
 	// capped at MaxLookback (180 days). Age is never a filter.
-	From          time.Time
-	To            time.Time
+	From time.Time
+	To   time.Time
+	// AsOf is the causal cutoff. When zero it defaults to To (or now when To
+	// is also zero). A requested window ending after AsOf is rejected.
+	AsOf          time.Time
 	MaxLagBuckets int
 	MaxLagHours   float64 // converted after the bucket is resolved
 	Permutations  int
@@ -34,6 +37,7 @@ type MeasureRequest struct {
 
 // Result is the stored relation plus where a view is cheapest to express.
 type Result struct {
+	AsOf        string            `json:"as_of"`
 	Relation    Relation          `json:"relation"`
 	Market      *MarketMeta       `json:"market,omitempty"`
 	MarketError string            `json:"market_error,omitempty"`
@@ -76,9 +80,22 @@ func (s *Service) Measure(ctx context.Context, req MeasureRequest) (*Result, err
 		venue = "hyperliquid"
 	}
 
-	to := req.To
-	if to.IsZero() {
-		to = time.Now()
+	now := time.Now().UTC()
+	to := req.To.UTC()
+	asOf := req.AsOf.UTC()
+	switch {
+	case to.IsZero() && asOf.IsZero():
+		to, asOf = now, now
+	case to.IsZero():
+		to = asOf
+	case asOf.IsZero():
+		asOf = to
+	}
+	if to.After(asOf) {
+		return nil, LookAheadError("window_to", to, asOf)
+	}
+	if !req.From.IsZero() && req.From.UTC().After(asOf) {
+		return nil, LookAheadError("window_from", req.From, asOf)
 	}
 	// Resolve venue metadata even when the caller pinned the window: volume is
 	// part of the result either way. A lookup failure must not block a
@@ -87,6 +104,9 @@ func (s *Service) Measure(ctx context.Context, req MeasureRequest) (*Result, err
 	var metaWarning string
 	if metaErr != nil {
 		metaWarning = metaErr.Error()
+	}
+	if meta != nil && !meta.CreatedAt.IsZero() && meta.CreatedAt.After(asOf) {
+		return nil, LookAheadError("market created_at", meta.CreatedAt, asOf)
 	}
 	from := req.From
 	if from.IsZero() {
@@ -102,9 +122,9 @@ func (s *Service) Measure(ctx context.Context, req MeasureRequest) (*Result, err
 
 	var series *Series
 	if auto {
-		series, err = s.Fetch.FetchAuto(ctx, req.SignalTokenID, venue, req.Symbol, from, to)
+		series, err = s.Fetch.FetchAutoAsOf(ctx, req.SignalTokenID, venue, req.Symbol, from, to, asOf)
 	} else {
-		series, err = s.Fetch.FetchBucket(ctx, req.SignalTokenID, venue, req.Symbol, from, to, bucket)
+		series, err = s.Fetch.FetchBucketAsOf(ctx, req.SignalTokenID, venue, req.Symbol, from, to, bucket, asOf)
 	}
 	if err != nil {
 		return nil, err
@@ -119,7 +139,7 @@ func (s *Service) Measure(ctx context.Context, req MeasureRequest) (*Result, err
 		SignalMarketID: req.SignalMarketID, SignalTokenID: req.SignalTokenID,
 		InstrumentVenue: venue, InstrumentSymbol: series.InstrumentSymbol,
 		Bucket: bucket, BucketReason: series.BucketReason, MaxLagBuckets: maxLag,
-		Permutations: req.Permutations, Seed: req.Seed,
+		Permutations: req.Permutations, Seed: req.Seed, AsOf: asOf,
 	}
 	if meta != nil {
 		v24, vtot := meta.Volume24h, meta.VolumeTotal
@@ -141,12 +161,23 @@ func (s *Service) Measure(ctx context.Context, req MeasureRequest) (*Result, err
 			}
 		}
 	}
+	if asOf.Before(time.Now().Add(-10 * time.Minute)) {
+		note := "volume and cost_of_expression are live venue snapshots, not measured as of " + asOf.Format(time.RFC3339) + "."
+		if rel.Note != "" {
+			rel.Note += "; " + note
+		} else {
+			rel.Note = note
+		}
+	}
 	if s.Repo != nil {
 		if err := s.Repo.Put(rel); err != nil {
 			return nil, err
 		}
 	}
-	res := &Result{Relation: rel, Market: meta, MarketError: metaWarning}
+	if rel.AsOf == "" {
+		rel.AsOf = asOf.Format(time.RFC3339)
+	}
+	res := &Result{AsOf: rel.AsOf, Relation: rel, Market: meta, MarketError: metaWarning}
 	cost, err := s.Fetch.CostOfExpression(ctx, req.SignalMarketID, req.SignalTokenID, venue, series.InstrumentSymbol)
 	if err != nil {
 		res.CostError = err.Error()

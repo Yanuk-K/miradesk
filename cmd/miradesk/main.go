@@ -281,7 +281,7 @@ func (a *app) relationsCmd(ctx context.Context, args []string) error {
 		return a.relationsCandidatesCmd(ctx, args[1:])
 	}
 	if args[0] != "measure" {
-		return errors.New(`usage: miradesk relations measure --token <clob-token-id> --venue hyperliquid --symbol BTC [--market <id>] [--bucket auto|5m|15m|30m|1h|4h|1d] [--days N] [--from RFC3339] [--to RFC3339]
+		return errors.New(`usage: miradesk relations measure --token <clob-token-id> --venue hyperliquid --symbol BTC [--market <id>] [--bucket auto|5m|15m|30m|1h|4h|1d] [--days N] [--from RFC3339] [--to RFC3339] [--as-of RFC3339]
        miradesk relations candidates [--category <name>] [--min-volume-24h 20000] [--min-changes 20] [--window-days 30] [--limit 25]
        miradesk relations list`)
 	}
@@ -293,7 +293,8 @@ func (a *app) relationsCmd(ctx context.Context, args []string) error {
 	bucket := fs.String("bucket", "auto", "bucket: auto, 5m, 15m, 30m, 1h, 4h or 1d (auto uses the signal's median print gap)")
 	days := fs.Float64("days", 0, "explicit lookback days; when omitted the window starts at the market's creation, capped at 180 days")
 	fromStr := fs.String("from", "", "start time (RFC3339 or YYYY-MM-DD)")
-	toStr := fs.String("to", "", "end time (RFC3339 or YYYY-MM-DD; default now)")
+	toStr := fs.String("to", "", "end time (RFC3339 or YYYY-MM-DD; default as-of)")
+	asOfStr := fs.String("as-of", "", "causal cutoff (RFC3339 or YYYY-MM-DD; default now)")
 	maxLagHours := fs.Float64("max-lag-hours", 0, "narrower lag cap in hours (still clamped to ±48 buckets)")
 	permutations := fs.Int("permutations", 0, "shuffles for the scan-wide null (default 1000)")
 	seed := fs.Int64("seed", 0, "shuffle seed (default 0x5EED)")
@@ -305,11 +306,20 @@ func (a *app) relationsCmd(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	to := time.Now().UTC()
+	asOf := time.Now().UTC()
+	if *asOfStr != "" {
+		if asOf, err = parseCLITime(*asOfStr); err != nil {
+			return fmt.Errorf("as-of: %w", err)
+		}
+	}
+	to := asOf
 	if *toStr != "" {
 		if to, err = parseCLITime(*toStr); err != nil {
 			return fmt.Errorf("to: %w", err)
 		}
+	}
+	if to.After(asOf) {
+		return relations.LookAheadError("window end", to, asOf)
 	}
 	var from time.Time
 	if *fromStr != "" {
@@ -330,7 +340,7 @@ func (a *app) relationsCmd(ctx context.Context, args []string) error {
 	}
 	res, err := a.rel.Measure(ctx, relations.MeasureRequest{
 		SignalMarketID: *market, SignalTokenID: *token, Venue: *venue, Symbol: *symbol,
-		Bucket: requested, From: from, To: to, MaxLagHours: *maxLagHours,
+		Bucket: requested, From: from, To: to, AsOf: asOf, MaxLagHours: *maxLagHours,
 		Permutations: *permutations, Seed: *seed,
 	})
 	if err != nil {

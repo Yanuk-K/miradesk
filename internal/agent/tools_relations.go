@@ -34,7 +34,8 @@ func relationTools() []*Tool {
 				"bucket":               "string(auto,5m,15m,30m,1h,4h,1d)|Grid bucket (default auto: median signal print gap, rounded up, with enough buckets for MinSamples)",
 				"days":                 "number|Explicit lookback days; when omitted the window starts at the market's creation capped at 180 days; ignored when from is set",
 				"from":                 "string|Start time (RFC3339 or YYYY-MM-DD); overrides days",
-				"to":                   "string|End time (RFC3339 or YYYY-MM-DD); default now",
+				"to":                   "string|End time (RFC3339 or YYYY-MM-DD); default as_of",
+				"as_of":                "string|Causal cutoff (RFC3339 or YYYY-MM-DD); a window ending after it is rejected; default now",
 				"max_lag_hours":        "number|Optional narrower lag cap in hours (still clamped to ±48 buckets)",
 				"category":             "string|Optional Gamma category for candidates (politics, sports, crypto, finance, tech, …)",
 				"min_volume_24h":       "number|Candidates: minimum 24h volume in USD (default 20000)",
@@ -61,6 +62,7 @@ func relationsTool(c *Call, args json.RawMessage) (any, error) {
 		Days               float64 `json:"days"`
 		From               string  `json:"from"`
 		To                 string  `json:"to"`
+		AsOf               string  `json:"as_of"`
 		MaxLagHours        float64 `json:"max_lag_hours"`
 		Category           string  `json:"category"`
 		MinVolume24h       float64 `json:"min_volume_24h"`
@@ -80,7 +82,7 @@ func relationsTool(c *Call, args json.RawMessage) (any, error) {
 	case "", "list":
 		return listRelations(c)
 	case "measure":
-		return measureRelation(c, a.SignalMarketID, a.SignalTokenID, a.Venue, a.Symbol, a.Bucket, a.Days, a.From, a.To, a.MaxLagHours)
+		return measureRelation(c, a.SignalMarketID, a.SignalTokenID, a.Venue, a.Symbol, a.Bucket, a.Days, a.From, a.To, a.AsOf, a.MaxLagHours)
 	case "candidates", "scan":
 		return scanRelationCandidates(c, relations.CandidateOptions{
 			Category:           a.Category,
@@ -136,7 +138,7 @@ func scanRelationCandidates(c *Call, opts relations.CandidateOptions) (any, erro
 	}, nil
 }
 
-func measureRelation(c *Call, marketID, tokenID, venue, symbol, bucket string, days float64, from, to string, maxLagHours float64) (any, error) {
+func measureRelation(c *Call, marketID, tokenID, venue, symbol, bucket string, days float64, from, to, asOfStr string, maxLagHours float64) (any, error) {
 	if strings.TrimSpace(tokenID) == "" {
 		return nil, fmt.Errorf("signal_token_id is required: use polymarket_market to get the outcome token id")
 	}
@@ -151,12 +153,22 @@ func measureRelation(c *Call, marketID, tokenID, venue, symbol, bucket string, d
 		venue = "hyperliquid"
 	}
 	now := time.Now().UTC()
-	end := now
+	asOf := now
+	if strings.TrimSpace(asOfStr) != "" {
+		asOf, err = relationTime(asOfStr)
+		if err != nil {
+			return nil, fmt.Errorf("as_of: %w", err)
+		}
+	}
+	end := asOf
 	if strings.TrimSpace(to) != "" {
 		end, err = relationTime(to)
 		if err != nil {
 			return nil, fmt.Errorf("to: %w", err)
 		}
+	}
+	if end.After(asOf) {
+		return nil, relations.LookAheadError("window end", end, asOf)
 	}
 	start := time.Time{}
 	if strings.TrimSpace(from) != "" {
@@ -179,7 +191,7 @@ func measureRelation(c *Call, marketID, tokenID, venue, symbol, bucket string, d
 	}
 	res, err := c.A.d.Relations.Measure(c.Ctx, relations.MeasureRequest{
 		SignalMarketID: marketID, SignalTokenID: tokenID, Venue: venue, Symbol: symbol,
-		Bucket: requested, From: start, To: end, MaxLagHours: maxLagHours,
+		Bucket: requested, From: start, To: end, AsOf: asOf, MaxLagHours: maxLagHours,
 	})
 	if err != nil {
 		return nil, err
@@ -193,6 +205,7 @@ func measureRelation(c *Call, marketID, tokenID, venue, symbol, bucket string, d
 	}
 	_ = c.Out.Table(c.Name("Relation: "+symbol+" ← "+marketID), "Best bounded lead/lag and its scan-wide null", []map[string]any{relationRow(rel)})
 	return map[string]any{
+		"as_of":              res.AsOf,
 		"relation":           rel,
 		"cost_of_expression": res.Cost,
 		"cost_error":         res.CostError,
@@ -218,6 +231,7 @@ func relationRow(rel relations.Relation) map[string]any {
 		"bucket_reason": rel.BucketReason, "verdict": rel.Verdict(),
 		"lead_lag_hours": nz(rel.LeadLagHours), "hit_rate": nz(rel.HitRate), "baseline": nz(rel.Baseline), "z": nz(rel.Z),
 		"p_scan": nz(rel.PScan), "null_max_z_p95": nz(rel.NullMaxZP95), "significant": rel.Significant,
+		"as_of":             rel.AsOf,
 		"null_permutations": rel.NullPermutations,
 		"n":                 rel.SampleSize, "note": rel.Note,
 		"distinct_prices": nzInt(rel.DistinctPrices), "distinct_price_changes": nzInt(rel.DistinctChanges),

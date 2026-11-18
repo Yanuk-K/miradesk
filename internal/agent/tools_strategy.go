@@ -66,20 +66,26 @@ func strategyTools() []*Tool {
 		},
 		{
 			Name: "strategy_backtest", Label: "Backtesting strategy",
-			Description: "Replay a saved strategy over historical data with Miramarket execution semantics (sibling race, BUY forwards $0, HOLD re-slicing, perps leverage/funding/liquidation, Polymarket minimums). Shows metrics, equity curve vs buy & hold and a trade log; saves the run.",
+			Description: "Replay a saved strategy over historical data with Miramarket execution semantics (sibling race, BUY forwards $0, HOLD re-slicing, perps leverage/funding/liquidation, Polymarket minimums). Shows metrics, equity curve vs buy & hold and a trade log; saves the run. `fill_model=maker` rests BUY entries at the touch behind `queue_ahead` and fills them only when the tick tape consumes that queue, with feed 250ms / order 1500ms defaults; exits stay taker. Every result states its fill model and as_of.",
 			Schema: schema([]string{"strategy_id"}, map[string]string{"strategy_id": "string|Local strategy id (stg_…)", "days": "number|Lookback window in days (default 30)",
 				"start": "string|RFC3339 start (overrides days)", "end": "string|RFC3339 end (default now)",
-				"fee_bps":      `{"type":"object","description":"Per-venue taker fee bps override, keys POLYMARKET/HYPERLIQUID/BASE_STOCKS","additionalProperties":{"type":"number"}}`,
-				"slippage_bps": `{"type":"object","description":"Per-venue slippage bps override","additionalProperties":{"type":"number"}}`,
-				"stock_source": "string(token,underlying)|Price source for stocks (default token for ≤40d, else underlying)",
-				"calibrated":   "boolean|Use the fees and slippage measured on the account's live fills where available (default true; see strategy_runs action=calibration)"}),
+				"as_of":            "string|RFC3339 causal cutoff (default now; data or a window after it is rejected)",
+				"fill_model":       "string(taker,maker)|Execution model (default taker; maker rests BUY entries at the touch and pays no taker fee)",
+				"queue_ahead":      "number|Maker model: shares resting ahead of our order at the touch (default 0)",
+				"feed_latency_ms":  "number|Maker model: feed latency in ms (default 250)",
+				"order_latency_ms": "number|Maker model: order latency in ms (default 1500)",
+				"fee_bps":          `{"type":"object","description":"Per-venue taker fee bps override, keys POLYMARKET/HYPERLIQUID/BASE_STOCKS","additionalProperties":{"type":"number"}}`,
+				"slippage_bps":     `{"type":"object","description":"Per-venue slippage bps override","additionalProperties":{"type":"number"}}`,
+				"stock_source":     "string(token,underlying)|Price source for stocks (default token for ≤40d, else underlying)",
+				"calibrated":       "boolean|Use the fees and slippage measured on the account's live fills where available (default true; see strategy_runs action=calibration)"}),
 			Handler: strategyBacktest, Timeout: 120 * time.Second,
 		},
 		{
 			Name: "strategy_sweep", Label: "Sweeping strategy parameter",
 			Description: "Backtest a strategy repeatedly while varying one condition's threshold (e.g. stop-loss level, take-profit level or entry trigger). Data is loaded once. Returns a comparison table and chart to pick robust levels (prefer plateaus over single best values).",
 			Schema: schema([]string{"strategy_id", "node_id", "values"}, map[string]string{"strategy_id": "string|Local strategy id", "node_id": "string|CONDITION node id to vary (see strategy_get)",
-				"values": "number[]|Thresholds to test (2-25)", "days": "number|Lookback window (default 30)"}),
+				"values": "number[]|Thresholds to test (2-25)", "days": "number|Lookback window (default 30)",
+				"as_of": "string|RFC3339 causal cutoff (default now; data or a window after it is rejected)"}),
 			Handler: strategySweep, Timeout: 150 * time.Second,
 		},
 		{
@@ -295,24 +301,40 @@ func nodeIndex(s *strategy.Strategy) []map[string]any {
 }
 
 type btArgs struct {
-	Calibrated  *bool              `json:"calibrated"`
-	StrategyID  string             `json:"strategy_id"`
-	Days        float64            `json:"days"`
-	Start       string             `json:"start"`
-	End         string             `json:"end"`
-	FeeBps      map[string]float64 `json:"fee_bps"`
-	SlippageBps map[string]float64 `json:"slippage_bps"`
-	StockSource string             `json:"stock_source"`
+	Calibrated     *bool              `json:"calibrated"`
+	StrategyID     string             `json:"strategy_id"`
+	Days           float64            `json:"days"`
+	Start          string             `json:"start"`
+	End            string             `json:"end"`
+	AsOf           string             `json:"as_of"`
+	FillModel      string             `json:"fill_model"`
+	QueueAhead     float64            `json:"queue_ahead"`
+	FeedLatencyMs  int64              `json:"feed_latency_ms"`
+	OrderLatencyMs int64              `json:"order_latency_ms"`
+	FeeBps         map[string]float64 `json:"fee_bps"`
+	SlippageBps    map[string]float64 `json:"slippage_bps"`
+	StockSource    string             `json:"stock_source"`
 }
 
-func (a btArgs) window() (time.Time, time.Time, error) {
-	end := time.Now().UTC()
+// window resolves the replay window and the causal cutoff. AsOf defaults to
+// now (the decision is being made now), and a window that ends after it is
+// rejected here as well as in the loader and engine.
+func (a btArgs) window() (time.Time, time.Time, time.Time, error) {
+	asOf := time.Now().UTC()
+	if a.AsOf != "" {
+		t, err := time.Parse(time.RFC3339, a.AsOf)
+		if err != nil {
+			return time.Time{}, time.Time{}, time.Time{}, fmt.Errorf("as_of: %w", err)
+		}
+		asOf = t.UTC()
+	}
+	end := asOf
 	if a.End != "" {
 		t, err := time.Parse(time.RFC3339, a.End)
 		if err != nil {
-			return end, end, fmt.Errorf("end: %w", err)
+			return time.Time{}, time.Time{}, time.Time{}, fmt.Errorf("end: %w", err)
 		}
-		end = t
+		end = t.UTC()
 	}
 	days := a.Days
 	if days <= 0 {
@@ -322,19 +344,38 @@ func (a btArgs) window() (time.Time, time.Time, error) {
 	if a.Start != "" {
 		t, err := time.Parse(time.RFC3339, a.Start)
 		if err != nil {
-			return start, end, fmt.Errorf("start: %w", err)
+			return time.Time{}, time.Time{}, time.Time{}, fmt.Errorf("start: %w", err)
 		}
-		start = t
+		start = t.UTC()
 	}
 	if !end.After(start) {
-		return start, end, errors.New("end must be after start")
+		return start, end, asOf, errors.New("end must be after start")
 	}
-	return start, end, nil
+	if end.After(asOf) {
+		return start, end, asOf, backtest.LookAheadError("window end", end, asOf)
+	}
+	return start, end, asOf, nil
 }
 
-func (a btArgs) params(start, end time.Time) backtest.Params {
+func (a btArgs) params(start, end, asOf time.Time) (backtest.Params, error) {
 	p := backtest.DefaultParams()
-	p.Start, p.End, p.TimeOrigin = start, end, time.Now()
+	p.Start, p.End, p.AsOf, p.TimeOrigin = start, end, asOf, time.Now()
+	switch strings.ToLower(strings.TrimSpace(a.FillModel)) {
+	case "", "taker":
+		p.FillModel = backtest.TakerFillModel{}
+	case "maker":
+		feed, order := backtest.DefaultFeedLatency, backtest.DefaultOrderLatency
+		if a.FeedLatencyMs > 0 {
+			feed = time.Duration(a.FeedLatencyMs) * time.Millisecond
+		}
+		if a.OrderLatencyMs > 0 {
+			order = time.Duration(a.OrderLatencyMs) * time.Millisecond
+		}
+		p.FillModel = backtest.MakerFillModel{FeedLatency: feed, OrderLatency: order}
+		p.MakerQueueAhead = a.QueueAhead
+	default:
+		return p, fmt.Errorf("unknown fill_model %q (want taker or maker)", a.FillModel)
+	}
 	for k, v := range a.FeeBps {
 		vk := strategy.NormalizeVenue(k)
 		p.FeeBps[vk] = v
@@ -347,7 +388,7 @@ func (a btArgs) params(start, end time.Time) backtest.Params {
 	for k, v := range a.SlippageBps {
 		p.SlippageBps[strategy.NormalizeVenue(k)] = v
 	}
-	return p
+	return p, nil
 }
 
 func strategyBacktest(c *Call, args json.RawMessage) (any, error) {
@@ -359,23 +400,30 @@ func strategyBacktest(c *Call, args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	start, end, err := a.window()
+	start, end, asOf, err := a.window()
+	if err != nil {
+		return nil, err
+	}
+	p, err := a.params(start, end, asOf)
 	if err != nil {
 		return nil, err
 	}
 	c.Status("Loading price history")
-	data, notes, err := c.A.d.Markets.LoadBacktestData(c.Ctx, ss.s, markets.LoadOptions{Start: start, End: end, StockSource: a.StockSource})
+	data, notes, err := c.A.d.Markets.LoadBacktestData(c.Ctx, ss.s, markets.LoadOptions{Start: start, End: end, AsOf: asOf,
+		NeedTape: p.FillModel.Mode() == backtest.FillModeMaker, StockSource: a.StockSource})
 	if err != nil {
 		return nil, err
 	}
-	p := a.params(start, end)
 	notes = append(notes, calibrate(c, &p, a)...)
 	res, err := backtest.Run(ss.s, data, p)
 	if err != nil {
 		return nil, err
 	}
 	res.Notes = append(notes, res.Notes...)
-	id, err := c.A.d.Store.SaveBacktest(c.Ctx, ss.row.ID, map[string]any{"start": start, "end": end, "fee_bps": p.FeeBps, "slippage_bps": p.SlippageBps, "stock_source": a.StockSource}, res.Metrics, res)
+	id, err := c.A.d.Store.SaveBacktest(c.Ctx, ss.row.ID, map[string]any{"start": start, "end": end, "as_of": asOf,
+		"fill_model": p.FillModel.Mode(), "queue_ahead": p.MakerQueueAhead,
+		"feed_latency_ms": a.FeedLatencyMs, "order_latency_ms": a.OrderLatencyMs,
+		"fee_bps": p.FeeBps, "slippage_bps": p.SlippageBps, "stock_source": a.StockSource}, res.Metrics, res)
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +436,8 @@ func strategyBacktest(c *Call, args json.RawMessage) (any, error) {
 	if len(trades) > 30 {
 		trades = trades[:30]
 	}
-	return map[string]any{"backtest_id": id, "strategy_id": ss.row.ID, "metrics": res.Metrics, "events": events, "trades": trades, "notes": res.Notes,
+	return map[string]any{"backtest_id": id, "strategy_id": ss.row.ID, "as_of": res.AsOf, "fills": res.Fills,
+		"metrics": res.Metrics, "events": events, "trades": trades, "notes": res.Notes,
 		"shown_to_user": "metrics table, equity chart, trade log"}, nil
 }
 
@@ -402,6 +451,7 @@ func emitBacktest(c *Call, ss *savedStrategy, res *backtest.Result, data backtes
 		{"metric": "Time in market %", "value": m.ExposurePct}, {"metric": "Liquidations", "value": m.Liquidations},
 		{"metric": "Skipped buys (min size)", "value": m.SkippedBuys}, {"metric": "Open at end", "value": m.OpenAtEnd},
 		{"metric": "Window", "value": m.StartTime + " → " + m.EndTime},
+		{"metric": "As of", "value": res.AsOf}, {"metric": "Fills", "value": res.Fills},
 	}
 	_ = c.Out.Table(c.Name("Backtest: "+short(ss.row.Name, 40)), "Backtest metrics", metrics)
 	// Equity vs buy & hold of the first BUY market.
@@ -453,6 +503,7 @@ func strategySweep(c *Call, args json.RawMessage) (any, error) {
 		NodeID     string    `json:"node_id"`
 		Values     []float64 `json:"values"`
 		Days       float64   `json:"days"`
+		AsOf       string    `json:"as_of"`
 	}](args)
 	if err != nil {
 		return nil, err
@@ -468,17 +519,20 @@ func strategySweep(c *Call, args json.RawMessage) (any, error) {
 	if node == nil || node.Condition == nil {
 		return nil, fmt.Errorf("node %s is not a CONDITION in %s; see strategy_get for node ids", a.NodeID, a.StrategyID)
 	}
-	bt := btArgs{Days: a.Days}
-	start, end, err := bt.window()
+	bt := btArgs{Days: a.Days, AsOf: a.AsOf}
+	start, end, asOf, err := bt.window()
 	if err != nil {
 		return nil, err
 	}
-	data, _, err := c.A.d.Markets.LoadBacktestData(c.Ctx, ss.s, markets.LoadOptions{Start: start, End: end})
+	data, _, err := c.A.d.Markets.LoadBacktestData(c.Ctx, ss.s, markets.LoadOptions{Start: start, End: end, AsOf: asOf})
 	if err != nil {
 		return nil, err
 	}
 	orig := node.Condition.Threshold
-	p := bt.params(start, end)
+	p, err := bt.params(start, end, asOf)
+	if err != nil {
+		return nil, err
+	}
 	calNotes := calibrate(c, &p, bt)
 	var rows []map[string]any
 	for _, v := range a.Values {
@@ -569,6 +623,12 @@ func strategyGet(c *Call, args json.RawMessage) (any, error) {
 func calibrate(c *Call, p *backtest.Params, a btArgs) []string {
 	if c.A.d.Runs == nil || (a.Calibrated != nil && !*a.Calibrated) {
 		return nil
+	}
+	if a.AsOf != "" {
+		// The calibration is a snapshot of live fills up to now. Using it in a
+		// backtest with a pinned decision date would leak future cost data, so
+		// keep the default costs instead.
+		return []string{"Calibration skipped: live fill costs are current, not pinned to as_of " + p.AsOf.UTC().Format(time.RFC3339) + "; default costs used."}
 	}
 	cal, err := c.A.d.Runs.Calibration(c.Ctx, c.A.d.Markets, false)
 	if err != nil {

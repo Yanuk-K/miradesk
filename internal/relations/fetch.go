@@ -103,10 +103,20 @@ func (f *Fetcher) Fetch(ctx context.Context, signalTokenID, venue, symbol string
 	return f.FetchBucket(ctx, signalTokenID, venue, symbol, from, to, "1h")
 }
 
+// FetchBucketAsOf is FetchBucket with an explicit causal cutoff. A window
+// ending after asOf is rejected; the returned points are checked too.
+func (f *Fetcher) FetchBucketAsOf(ctx context.Context, signalTokenID, venue, symbol string, from, to time.Time, bucket string, asOf time.Time) (*Series, error) {
+	return f.fetchBucketAsOf(ctx, signalTokenID, venue, symbol, from, to, bucket, asOf)
+}
+
 // FetchBucket fetches one raw interval per venue (5m, 15m, 30m, 1h, 4h or 1d)
 // in [from, to]. When from is zero it uses the maximum sane lookback rather
 // than a fixed 30 days; callers that know the market's creation pass it.
 func (f *Fetcher) FetchBucket(ctx context.Context, signalTokenID, venue, symbol string, from, to time.Time, bucket string) (*Series, error) {
+	return f.fetchBucketAsOf(ctx, signalTokenID, venue, symbol, from, to, bucket, to)
+}
+
+func (f *Fetcher) fetchBucketAsOf(ctx context.Context, signalTokenID, venue, symbol string, from, to time.Time, bucket string, asOf time.Time) (*Series, error) {
 	if f == nil || f.PM == nil || f.HL == nil {
 		return nil, fmt.Errorf("relations: venue clients are not configured")
 	}
@@ -122,6 +132,12 @@ func (f *Fetcher) FetchBucket(ctx context.Context, signalTokenID, venue, symbol 
 	}
 	if to.IsZero() {
 		to = time.Now()
+	}
+	if asOf.IsZero() {
+		asOf = to
+	}
+	if to.After(asOf) {
+		return nil, LookAheadError("window_to", to, asOf)
 	}
 	if from.IsZero() {
 		from = to.Add(-MaxLookback)
@@ -151,6 +167,12 @@ func (f *Fetcher) FetchBucket(ctx context.Context, signalTokenID, venue, symbol 
 		return nil, fmt.Errorf("relations: %s returned no candles for %s in %s..%s", venue, coin,
 			from.Format(time.RFC3339), to.Format(time.RFC3339))
 	}
+	if err := validatePointsAsOf("signal", sig, asOf); err != nil {
+		return nil, err
+	}
+	if err := validatePointsAsOf("instrument", ins, asOf); err != nil {
+		return nil, err
+	}
 	return &Series{Signal: sig, Instrument: ins, InstrumentVenue: strings.ToLower(venue), InstrumentSymbol: coin,
 		Bucket: bucket, BucketReason: "explicit " + bucket + " override"}, nil
 }
@@ -163,6 +185,11 @@ func (f *Fetcher) FetchBucket(ctx context.Context, signalTokenID, venue, symbol 
 // choice costs nothing extra. When from is zero the maximum lookback is used;
 // Service normally passes the market's creation.
 func (f *Fetcher) FetchAuto(ctx context.Context, signalTokenID, venue, symbol string, from, to time.Time) (*Series, error) {
+	return f.FetchAutoAsOf(ctx, signalTokenID, venue, symbol, from, to, to)
+}
+
+// FetchAutoAsOf is FetchAuto with an explicit causal cutoff.
+func (f *Fetcher) FetchAutoAsOf(ctx context.Context, signalTokenID, venue, symbol string, from, to, asOf time.Time) (*Series, error) {
 	if f == nil || f.PM == nil || f.HL == nil {
 		return nil, fmt.Errorf("relations: venue clients are not configured")
 	}
@@ -174,6 +201,12 @@ func (f *Fetcher) FetchAuto(ctx context.Context, signalTokenID, venue, symbol st
 	}
 	if to.IsZero() {
 		to = time.Now()
+	}
+	if asOf.IsZero() {
+		asOf = to
+	}
+	if to.After(asOf) {
+		return nil, LookAheadError("window_to", to, asOf)
 	}
 	if from.IsZero() {
 		from = to.Add(-MaxLookback)
@@ -199,6 +232,12 @@ func (f *Fetcher) FetchAuto(ctx context.Context, signalTokenID, venue, symbol st
 	if len(ins) == 0 {
 		return nil, fmt.Errorf("relations: %s returned no candles for %s in %s..%s", venue, coin,
 			from.Format(time.RFC3339), to.Format(time.RFC3339))
+	}
+	if err := validatePointsAsOf("signal", sig, asOf); err != nil {
+		return nil, err
+	}
+	if err := validatePointsAsOf("instrument", ins, asOf); err != nil {
+		return nil, err
 	}
 	return &Series{Signal: sig, Instrument: ins, InstrumentVenue: strings.ToLower(venue), InstrumentSymbol: coin,
 		Bucket: chosen, BucketReason: why}, nil
@@ -322,4 +361,17 @@ func intervalDuration(interval string) (time.Duration, error) {
 
 func sortPoints(ps []Point) {
 	sort.SliceStable(ps, func(i, j int) bool { return ps[i].T < ps[j].T })
+}
+
+func validatePointsAsOf(what string, pts []Point, asOf time.Time) error {
+	if asOf.IsZero() {
+		return nil
+	}
+	ms := asOf.UTC().UnixMilli()
+	for _, p := range pts {
+		if t := ToMillis(p.T); t > ms {
+			return LookAheadError(what, time.UnixMilli(t), asOf)
+		}
+	}
+	return nil
 }
