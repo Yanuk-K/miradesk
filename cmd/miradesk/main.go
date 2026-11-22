@@ -172,6 +172,8 @@ func main() {
 		(&scanner.Scanner{Store: a.store, Research: a.res, Scorer: a.scorer, Every: time.Hour}).ScanOnce(ctx)
 	case "relations":
 		err = a.relationsCmd(ctx, args)
+	case "xvenue":
+		err = a.xvenueCmd(ctx, args)
 	case "tools":
 		for _, t := range a.agent.Tools() {
 			fmt.Printf("%-24s %s\n", t.Name, firstSentence(t.Description))
@@ -203,6 +205,11 @@ miradesk — the Miramarket research desk
   miradesk relations candidates [--category politics] [--min-volume-24h 20000] [--min-changes 20] [--window-days 30]
                                      rank candidate pairs by 24h/lifetime volume and observed movement
   miradesk relations list            print saved measurements from data/relations.json
+  miradesk xvenue scan [--market id] [--subject text] [--per-subject N]
+                      [--label-budget 30] [--fees live|flat:0.02] [--hold]
+                      [--tol 0.02] [--min-confidence 0.8] [--min-net-cents 0]
+                                     check the arithmetic the Kalshi relations impose and report
+                                     bound violations after fees (not arbitrage; Kalshi is read-only)
   miradesk mcp                       MCP server on stdio (Claude Desktop/Code, Cursor, …);
                                      over HTTP it is served at /mcp by "miradesk serve"
   miradesk tools                     list agent tools

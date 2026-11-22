@@ -146,6 +146,8 @@ type Thesis struct {
 	// FeeSide is the per-side cost used for pricing, as a fraction of notional;
 	// FeeSource says where it came from (market | observed).
 	FeeSide   float64 `json:"fee_per_side,omitempty"`
+	FeeYes    float64 `json:"fee_yes,omitempty"`
+	FeeNo     float64 `json:"fee_no,omitempty"`
 	FeeSource string  `json:"fee_source,omitempty"`
 	PExt      float64 `json:"p_extremized"` // log-odds × √3, kept for calibration
 	IQR       float64 `json:"samples_iqr"`
@@ -302,9 +304,22 @@ func Price(pBlend, askYes, askNo, fee, daysLeft, minEdge float64) Pricing {
 // PriceWithGate prices both sides and takes the better one only when it
 // clears every enabled gate. The ROI is measured on the capital committed:
 // (p − ask − fees) / ask, where fees are fee × ask per share.
+//
+// One fee for both sides is the crude form; PriceWithSidesFees is the accurate
+// one, because Polymarket's schedule charges rate×p(1−p) per share and that is
+// a very different fraction of the spend on a 0.13 ask than on a 0.88 ask.
 func PriceWithGate(pBlend, askYes, askNo, fee, daysLeft float64, g Gate) Pricing {
+	return PriceWithSidesFees(pBlend, askYes, askNo, fee, fee, daysLeft, g)
+}
+
+// PriceWithSidesFees prices each side with its own fee fraction. Charging the
+// dearer side's rate to both was overstating the cost of every NO trade: at
+// YES 0.335 the two sides cost 4.65% and 2.35% of the spend, so a NO entry was
+// priced at twice the fee it would actually pay, and the desk refused trades
+// that clear their real cost.
+func PriceWithSidesFees(pBlend, askYes, askNo, feeYes, feeNo, daysLeft float64, g Gate) Pricing {
 	var pr Pricing
-	costY, costN := askYes*(1+fee), askNo*(1+fee)
+	costY, costN := askYes*(1+feeYes), askNo*(1+feeNo)
 	pr.EdgeYes = pBlend - costY
 	pr.EdgeNo = (1 - pBlend) - costN
 	bestSide, bestEdge, bestAsk, bestCost, bestP := "", 0.0, 0.0, 0.0, 0.0

@@ -5,7 +5,7 @@
 You can use it in three ways:
 
 - **In the browser.** MiraDesk is a live trading-desk UI with 15 dashboard tabs, 60 widgets and an AI agent docked beside them.
-- **From an MCP client.** Its 46 tools work in Claude Code, Claude Desktop, Cursor and any other MCP client.
+- **From an MCP client.** Its 48 tools work in Claude Code, Claude Desktop, Cursor and any other MCP client.
 - **From the terminal**, with `miradesk ask "…"`.
 
 It is pure Go, with no Python, no cgo and no frontend build step. The HTTP layer pools connections, coalesces duplicate requests, caches with a TTL and paces each host, so most widgets load in under a second.
@@ -89,6 +89,8 @@ miradesk scan                             # score the sentiment watchlist once
 miradesk relations measure --market <id> --token … --venue hyperliquid --symbol BTC [--bucket auto|5m|15m|30m|1h|4h|1d] [--days N] [--as-of RFC3339]
 miradesk relations candidates [--min-volume-24h 20000] [--min-changes 20] [--window-days 30]
 miradesk relations list                   # saved lead/lag metrics from data/relations.json
+miradesk xvenue scan --market <id>        # check the Kalshi relations as arithmetic bounds
+                                          # (--fees live|flat:0.02, --hold, --label-budget 0 for cached labels)
 miradesk tools                            # list the agent's tools
 ```
 
@@ -164,7 +166,7 @@ The agent sits in a dock beside the dashboards. It streams Markdown and shows ea
 - **Chart focus.** If you zoom or box-select a chart in the chat, that range or those points are attached to your next message, so a question like "why did it drop here?" works.
 - Generated dashboards come with an **Open as dashboard** button.
 
-The agent has 51 tools. The 45 that don't need the browser are also served over MCP.
+The agent has 52 tools. The 46 that don't need the browser are also served over MCP.
 
 <details>
 <summary><b>All agent tools</b></summary>
@@ -174,7 +176,7 @@ The agent has 51 tools. The 45 that don't need the browser are also served over 
 | Polymarket | `polymarket_search`, `polymarket_top`, `polymarket_market` (rules, book depth, large trades, holders, fee schedule, UMA resolution state), `polymarket_history`, `polymarket_comments`, `polymarket_flow` |
 | Hyperliquid | `hyperliquid_perps` (main dex plus the HIP-3 dexes xyz, para, mkts and io), `hyperliquid_chart` (candles, SMA, RSI, ATR, realized vol), `hyperliquid_funding` (history and predicted funding vs Binance and Bybit), `hyperliquid_orderbook` |
 | Stocks | `stocks_overview` (Base token vs oracle vs HIP-3 perp vs listed equity, and whether the US session is open), `stock_chart` |
-| Cross-venue | `compare_assets` (aligned series, return correlations, lead/lag), `kalshi` (Kalshi prices as a second opinion) |
+| Cross-venue | `compare_assets` (aligned series, return correlations, lead/lag), `kalshi` (Kalshi prices as a second opinion), `xvenue` (turn the labelled relations into checkable bounds; reports `bound_violation`, fees and net edge after fees, never a locked trade) |
 | Measurement | `relations` (does a Polymarket probability lead an instrument? `candidates` ranks markets by 24h/lifetime volume and observed movement — distinct prices, bucket-return stdev, largest bucket move — with no age filter; `measure` uses auto buckets from 5m to 1d, the market's own creation window capped at 180 days, bounded lag, hit rate, shifted-null z, scan-wide permutation p_scan/significance, sample size, activity context, an explicit `as_of` cutoff (a window ending after it is rejected), and live fee/cost-of-expression for both legs; hyperliquid only — base_stocks has history but no live execution fee schedule) |
 | Macro & filings | `fred_series`, `fred_search`, `sec_filings`, `sec_financials`, `sec_search` |
 | Research | `news_search`, `social_search`, `web_search`, `read_url`, `crypto_fear_greed`, `sentiment_analysis`, `sentiment_history`, `watchlist` |
@@ -195,7 +197,7 @@ The agent's tools are exposed over the Model Context Protocol in two ways:
 - **Streamable HTTP** at `POST http://127.0.0.1:7070/mcp`, served by `miradesk serve`. It is stateless and replies with JSON. To guard against DNS rebinding, it refuses browser origins other than loopback and `MMR_CORS_ORIGINS`.
 - **stdio** with `miradesk mcp`. It finds `.env` and `data/` in the project folder (`bin/..`), so it works from any working directory. Set `MMR_ENV_FILE` to point it elsewhere.
 
-There are 46 tools: the 44 data, research, strategy and account tools, plus **`ask_miramarket_agent`**, which hands a whole question to the agent (this one needs `LLM_API_KEY`), and **`render_chart`**, which returns a chart that MCP Apps hosts render inline through a `ui://miradesk/chart.html` view. The safety boundary applies to MCP too: over MCP `miramarket_push` always creates drafts, because the Live switch exists only in the MiraDesk dock.
+There are 48 tools: the 46 data, research, strategy and account tools, plus **`ask_miramarket_agent`**, which hands a whole question to the agent (this one needs `LLM_API_KEY`), and **`render_chart`**, which returns a chart that MCP Apps hosts render inline through a `ui://miradesk/chart.html` view. The safety boundary applies to MCP too: over MCP `miramarket_push` always creates drafts, because the Live switch exists only in the MiraDesk dock.
 
 ```bash
 # Claude Code
@@ -251,6 +253,10 @@ The scanner runs in the background, every 15 minutes by default, and fills the *
 | `flow` | Lead | Unusual whale trades from the Flow scanner. |
 
 </details>
+
+### Cross-venue bound checker
+
+`xvenue scan` takes the relations the `kalshi` comparison already labels and checks the arithmetic they impose: `same` pairs must agree inside a tolerance, `a_implies_b`/`b_implies_a` must be ordered, `opposite` pairs must sum to 1, and a set of `exclusive` legs must sum to at most 1. Each violated row is a `bound_violation`: it shows both (or all) quotes, the mid violation in cents, the executable basket, each venue's taker fee at the quoted price with `takerOnly` and the reported maker rebate, the fee total, the cheapest venue, and the net edge after fees. A row that does not clear its fees stays visible as `not_tradeable` with the shortfall. Relations come from the same cached LLM labels as the `kalshi` tool, and the report counts cached versus fresh labels. Kalshi is read-only from Miramarket, and a bound is only as good as the rulebook reading, so these are checks rather than locked trades.
 
 ### Theses: from research to a strategy
 

@@ -188,25 +188,29 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	// spend on the YES side and rate×p on the NO side, plus the builder fee.
 	// Charge the dearer of the two so an unknown side is never under-priced.
 	// Most markets are fee-free (rate 0) and then this is the builder fee only.
-	fee := o.FeeRate
-	if fee <= 0 {
-		fee = polymarket.BuilderFeeRate
+	// Each side pays its OWN rate. The schedule is rate x (p(1-p))^exp per
+	// share, which as a fraction of the spend is very different on a 0.13 ask
+	// than on a 0.88 one; charging the dearer of the two to both sides billed
+	// every NO trade at up to twice the fee it would actually pay.
+	feeYes, feeNo := o.FeeRate, o.FeeRate
+	if o.FeeRate <= 0 {
+		feeYes, feeNo = polymarket.BuilderFeeRate, polymarket.BuilderFeeRate
 		if m.FeeRate > 0 && t.AskYes > 0 && t.AskNo > 0 {
 			exp := 1.0
 			if m.FeeExponent > 0 {
 				exp = m.FeeExponent
 			}
-			// rate x (p(1-p))^exponent per share, as a fraction of the spend.
-			yesSide := m.FeeRate * math.Pow(t.AskYes*(1-t.AskYes), exp) / t.AskYes
-			noSide := m.FeeRate * math.Pow(t.AskNo*(1-t.AskNo), exp) / t.AskNo
-			fee += math.Max(yesSide, noSide)
+			feeYes += m.FeeRate * math.Pow(t.AskYes*(1-t.AskYes), exp) / t.AskYes
+			feeNo += m.FeeRate * math.Pow(t.AskNo*(1-t.AskNo), exp) / t.AskNo
 		}
 	}
+	fee := math.Max(feeYes, feeNo)
+	t.FeeYes, t.FeeNo = round(feeYes, 5), round(feeNo, 5)
 	t.FeeSide, t.FeeSource = round(fee, 5), "market"
 	if o.FeeRate > 0 {
 		t.FeeSource = "observed"
 	}
-	pr := PriceWithGate(t.PBlend, t.AskYes, t.AskNo, fee, t.DaysLeft, gate)
+	pr := PriceWithSidesFees(t.PBlend, t.AskYes, t.AskNo, feeYes, feeNo, t.DaysLeft, gate)
 	t.Side, t.EdgeYes, t.EdgeNo, t.Edge = pr.Side, round(pr.EdgeYes, 4), round(pr.EdgeNo, 4), round(pr.Edge, 4)
 	t.EdgeCents, t.EdgeROI = round(pr.EdgeCents, 2), round(pr.EdgeROI, 4)
 	t.MinEdgeCents, t.MinEdgeROI = gate.MinEdgeCents, gate.MinEdgeROI

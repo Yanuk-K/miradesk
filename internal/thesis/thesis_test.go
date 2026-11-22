@@ -397,3 +397,28 @@ func TestLegacyMinEdgeIsCentsOnly(t *testing.T) {
 		t.Fatalf("new defaults: %+v", g)
 	}
 }
+
+// Charging the dearer side's fee to both sides billed every NO trade at up to
+// twice the cost it would actually pay: at YES 0.335 the schedule is 4.65% of
+// the spend on YES and 2.35% on NO.
+func TestEachSidePaysItsOwnFee(t *testing.T) {
+	// The ROI bar is left off: this test is about the fee arithmetic, and a 1.9c
+	// edge on a 0.665 ask is a 2.9% return, under the desk's 8% bar.
+	g := Gate{MinEdgeCents: 0.01}
+	const yesAsk, noAsk = 0.335, 0.665
+	feeYes, feeNo := 0.0465, 0.0235
+	// p just under 1-p*(1+feeNo) so NO is marginally profitable only when its
+	// own fee is used.
+	p := 0.30
+	own := PriceWithSidesFees(p, yesAsk, noAsk, feeYes, feeNo, 30, g)
+	crude := PriceWithGate(p, yesAsk, noAsk, feeYes, 30, g) // old behaviour: dearer fee on both
+	if own.EdgeNo <= crude.EdgeNo {
+		t.Fatalf("NO edge with its own fee (%.4f) must beat the crude max-fee edge (%.4f)", own.EdgeNo, crude.EdgeNo)
+	}
+	if own.EdgeNo <= 0 {
+		t.Fatalf("NO edge %.4f at p=%.2f should be positive with a 2.35%% fee", own.EdgeNo, p)
+	}
+	if own.Side != "NO" {
+		t.Fatalf("side = %s, want NO", own.Side)
+	}
+}

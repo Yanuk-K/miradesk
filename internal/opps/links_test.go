@@ -75,3 +75,15 @@ func TestLogicalArbImplication(t *testing.T) {
 		t.Fatal("exclusive pair priced above 1 should be a basket")
 	}
 }
+
+func TestMergeKalshiFreshKeepsEventFlags(t *testing.T) {
+	fresh := kalshi.Market{Ticker: "KX-1", YesBid: 0.4, YesAsk: 0.5}
+	crawl := kalshi.Market{Ticker: "KX-1", EventTicker: "EV", SeriesTicker: "SER", EventTitle: "Event", Category: "Politics", Exclusive: true}
+	got := mergeKalshiFresh(fresh, crawl)
+	if !got.Exclusive || got.EventTicker != "EV" || got.SeriesTicker != "SER" || got.EventTitle != "Event" || got.Category != "Politics" {
+		t.Fatalf("merged = %+v", got)
+	}
+	if got.YesBid != 0.4 || got.YesAsk != 0.5 {
+		t.Fatalf("fresh quotes lost: %+v", got)
+	}
+}

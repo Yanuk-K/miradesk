@@ -23,6 +23,10 @@ const (
 	minCrossEdge      = 0.03 // $ per $1 payout after Polymarket fees
 )
 
+// MinLinkConfidence is the floor a relation label must clear before the
+// scanners treat it as a real constraint.
+const MinLinkConfidence = minLinkConfidence
+
 // relation phrases for "why" text, from A's point of view.
 var relText = map[string]string{
 	links.Same: "asks the same question as", links.Opposite: "is the opposite of", links.AImpliesB: "implies",
@@ -393,13 +397,32 @@ type Match struct {
 	Lead   *Opportunity `json:"lead,omitempty"`
 }
 
+// mergeKalshiFresh keeps the crawl's event metadata on a market fetched for
+// fresh quotes: the single-market endpoint returns the market, not its event.
+func mergeKalshiFresh(fresh, crawl kalshi.Market) kalshi.Market {
+	fresh.SeriesTicker, fresh.EventTitle, fresh.Category = crawl.SeriesTicker, crawl.EventTitle, crawl.Category
+	fresh.Exclusive = crawl.Exclusive
+	if fresh.EventTicker == "" {
+		fresh.EventTicker = crawl.EventTicker
+	}
+	return fresh
+}
+
 // KalshiMatches compares one Polymarket market with Kalshi: similar
 // questions, their relation (labelling at most budget new pairs) and the
-// price gap.
+// price gap. It is KalshiMatchesStats without the label counts.
 func KalshiMatches(ctx context.Context, kc *kalshi.Client, lab *links.Labeler, pm *polymarket.Client, m *polymarket.Market, e *polymarket.Event, fee float64, budget int, now time.Time) ([]Match, error) {
+	out, _, err := KalshiMatchesStats(ctx, kc, lab, pm, m, e, fee, budget, now)
+	return out, err
+}
+
+// KalshiMatchesStats is KalshiMatches with the cached/fresh label split, so
+// a caller can show what a scan cost in model calls. Labelling failures are
+// counted in stats and do not discard the matches already priced.
+func KalshiMatchesStats(ctx context.Context, kc *kalshi.Client, lab *links.Labeler, pm *polymarket.Client, m *polymarket.Market, e *polymarket.Event, fee float64, budget int, now time.Time) ([]Match, links.Stats, error) {
 	ks, err := kc.Open(ctx, 3*time.Hour)
 	if err != nil {
-		return nil, err
+		return nil, links.Stats{}, err
 	}
 	if e == nil {
 		e = &polymarket.Event{ID: m.EventID, Title: m.EventTitle, URL: m.URL}
@@ -407,12 +430,15 @@ func KalshiMatches(ctx context.Context, kc *kalshi.Client, lab *links.Labeler, p
 	ix, byKey := kalshiIndex(ks, kc.IndexedAt())
 	pairs := kalshiFor(ix, byKey, m, e, 5, now)
 	var labels map[string]links.Label
+	stats := links.Stats{Pairs: len(pairs)}
 	if lab != nil && len(pairs) > 0 {
 		lp := make([]links.Pair, len(pairs))
 		for i, p := range pairs {
 			lp[i] = links.Pair{A: pmDoc(p.PM, p.Event), B: kDoc(p.K)}
 		}
-		labels, _ = lab.Label(ctx, lp, budget)
+		labels, stats, _ = lab.LabelStats(ctx, lp, budget)
+	} else if lab == nil {
+		stats.Pending = len(pairs)
 	}
 	pb, pa := m.BestBid, m.BestAsk
 	if len(m.TokenIDs) > 0 {
@@ -423,8 +449,7 @@ func KalshiMatches(ctx context.Context, kc *kalshi.Client, lab *links.Labeler, p
 	out := make([]Match, 0, len(pairs))
 	for _, p := range pairs {
 		if k, err := kc.Market(ctx, p.K.Ticker); err == nil {
-			k.SeriesTicker, k.EventTitle, k.Category = p.K.SeriesTicker, p.K.EventTitle, p.K.Category
-			p.K = *k
+			p.K = mergeKalshiFresh(*k, p.K)
 		}
 		mt := Match{Kalshi: p.K, Score: round(p.Score, 2), PMBid: pb, PMAsk: pa}
 		if lb, ok := labels["link:"+pmDoc(p.PM, p.Event).Key+"|"+kDoc(p.K).Key]; ok {
@@ -438,5 +463,5 @@ func KalshiMatches(ctx context.Context, kc *kalshi.Client, lab *links.Labeler, p
 		}
 		out = append(out, mt)
 	}
-	return out, nil
+	return out, stats, nil
 }

@@ -54,6 +54,7 @@ func allTools() []*Tool {
 	ts = append(ts, calendarTools()...)
 	ts = append(ts, preflightTools()...)
 	ts = append(ts, kalshiTools()...)
+	ts = append(ts, xvenueTools()...)
 	ts = append(ts, relationTools()...)
 	return ts
 }

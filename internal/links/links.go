@@ -198,6 +198,27 @@ type Label struct {
 
 type Pair struct{ A, B Doc }
 
+// Stats counts what a labelling pass did with its candidate pairs. The
+// totals add up: Pairs == Cached + Fresh + Pending + Failed.
+type Stats struct {
+	Pairs     int `json:"pairs"`
+	Cached    int `json:"cached"`    // already in the store
+	Fresh     int `json:"fresh"`     // labelled by the model in this pass
+	Attempted int `json:"attempted"` // pairs actually sent to the model (fresh + failed + omitted)
+	Pending   int `json:"pending"`   // over budget, no LLM, busy, or omitted by the model
+	Failed    int `json:"failed"`    // batches whose model call errored
+}
+
+// Add accumulates another pass's counts.
+func (s *Stats) Add(o Stats) {
+	s.Pairs += o.Pairs
+	s.Cached += o.Cached
+	s.Fresh += o.Fresh
+	s.Attempted += o.Attempted
+	s.Pending += o.Pending
+	s.Failed += o.Failed
+}
+
 func key(a, b string) string { return "link:" + a + "|" + b }
 
 type Labeler struct {
@@ -228,19 +249,35 @@ func (l *Labeler) Cached(ctx context.Context, a, b string) (Label, bool) {
 
 // Label returns labels for the pairs: cached ones as they are, and up to
 // budget new ones from the model. Pairs over budget are left out (labelled
-// on a later call).
+// on a later call). It is LabelStats without the counts.
 func (l *Labeler) Label(ctx context.Context, pairs []Pair, budget int) (map[string]Label, error) {
+	out, _, err := l.LabelStats(ctx, pairs, budget)
+	return out, err
+}
+
+// LabelStats is Label plus a count of where each label came from. Callers
+// that report how many model calls a scan cost (xvenue) use the counts; the
+// cached/fresh split is per pass, not per pair.
+func (l *Labeler) LabelStats(ctx context.Context, pairs []Pair, budget int) (map[string]Label, Stats, error) {
 	out := map[string]Label{}
+	stats := Stats{Pairs: len(pairs)}
 	var todo []Pair
 	for _, p := range pairs {
 		if lb, ok := l.Cached(ctx, p.A.Key, p.B.Key); ok {
 			out[key(p.A.Key, p.B.Key)] = lb
+			stats.Cached++
 		} else if len(todo) < budget {
 			todo = append(todo, p)
+		} else {
+			stats.Pending++
 		}
 	}
-	if len(todo) == 0 || l.LLM == nil || !l.LLM.Configured() {
-		return out, nil
+	if len(todo) == 0 {
+		return out, stats, nil
+	}
+	if l.LLM == nil || !l.LLM.Configured() {
+		stats.Pending += len(todo)
+		return out, stats, nil
 	}
 	// Two passes at a time (the scanner's two kinds); a caller that finds
 	// both slots taken gets the cached labels now rather than waiting
@@ -250,10 +287,13 @@ func (l *Labeler) Label(ctx context.Context, pairs []Pair, budget int) (map[stri
 	case l.busy <- struct{}{}:
 		defer func() { <-l.busy }()
 	case <-time.After(2 * time.Second):
-		return out, nil
+		stats.Pending += len(todo)
+		return out, stats, nil
 	case <-ctx.Done():
-		return out, nil
+		stats.Pending += len(todo)
+		return out, stats, nil
 	}
+	stats.Attempted = len(todo)
 	n, par := l.Batch, l.Parallel
 	if n <= 0 {
 		n = 8
@@ -264,6 +304,7 @@ func (l *Labeler) Label(ctx context.Context, pairs []Pair, budget int) (map[stri
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var firstErr error
+	failed := map[string]bool{}
 	sem := make(chan struct{}, par)
 	for i := 0; i < len(todo); i += n {
 		batch := todo[i:min(i+n, len(todo))]
@@ -276,6 +317,9 @@ func (l *Labeler) Label(ctx context.Context, pairs []Pair, budget int) (map[stri
 			defer mu.Unlock()
 			if err != nil {
 				slog.Warn("link labels", "pairs", len(batch), "err", err)
+				for _, p := range batch {
+					failed[key(p.A.Key, p.B.Key)] = true
+				}
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -290,7 +334,19 @@ func (l *Labeler) Label(ctx context.Context, pairs []Pair, budget int) (map[stri
 		}()
 	}
 	wg.Wait()
-	return out, firstErr
+	// Count after the batches: a pair is fresh only if it came back, so a
+	// failed batch and a model omission stay distinguishable.
+	for _, p := range todo {
+		k := key(p.A.Key, p.B.Key)
+		if _, ok := out[k]; ok {
+			stats.Fresh++
+		} else if failed[k] {
+			stats.Failed++
+		} else {
+			stats.Pending++
+		}
+	}
+	return out, stats, firstErr
 }
 
 const labelSystem = `You compare prediction-market questions and say how their resolutions are logically related. You output strict JSON only.`
