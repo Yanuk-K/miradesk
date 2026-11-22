@@ -293,6 +293,11 @@ type Gate struct {
 	// bar) for an explicit min_edge override. The new floor is strict, so a
 	// 1c edge does not qualify against a 1c dust floor.
 	LegacyCents bool
+	// MinAnnualizedPct is the OTHER way to clear the return bar, and it is the
+	// one that matters for short-dated markets: a 5.7% return over nine days is
+	// a ~200% annualized trade, and a flat 8% ROI bar refuses it for being
+	// short. Zero disables the alternative (0.08 = 8% is then the only path).
+	MinAnnualizedPct float64
 }
 
 // Price is the legacy cents-only gate, kept for callers and tests that want a
@@ -345,6 +350,14 @@ func PriceWithSidesFees(pBlend, askYes, askNo, feeYes, feeNo, daysLeft float64, 
 	pr.Side = "PASS"
 	centsOK := g.MinEdgeCents <= 0 || bestEdge > g.MinEdgeCents || g.LegacyCents && bestEdge >= g.MinEdgeCents
 	roiOK := g.MinEdgeROI <= 0 || bestEdge/bestAsk >= g.MinEdgeROI
+	// A short-dated trade can clear the same economic bar with a smaller
+	// headline return: judge it on the return it earns per unit of time.
+	if !roiOK && g.MinAnnualizedPct > 0 && daysLeft >= 0.5 {
+		ann := (math.Pow(1+bestEdge/bestCost, 365/daysLeft) - 1) * 100
+		if ann >= g.MinAnnualizedPct {
+			roiOK = true
+		}
+	}
 	switch {
 	case bestEdge < 0:
 		pr.GateNote = fmt.Sprintf("no side clears the fees: best is %s at %+.2f c (%+.1f%% on capital)", bestSide, pr.EdgeCents, pr.EdgeROI*100)

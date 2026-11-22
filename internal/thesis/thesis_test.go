@@ -422,3 +422,26 @@ func TestEachSidePaysItsOwnFee(t *testing.T) {
 		t.Fatalf("side = %s, want NO", own.Side)
 	}
 }
+
+// A short-dated trade can clear the economic bar with a smaller headline
+// return: 5.7% over 9 days is ~200% annualized, and a flat 8% ROI bar refuses
+// it for being short rather than for being bad.
+func TestShortDatedTradeClearsOnAnnualized(t *testing.T) {
+	// 1.3c edge on a 0.23 ask = 5.7% over 8.8 days -> ~1000% annualized.
+	p := 0.245
+	ask := 0.23
+	cost := 0.23 * (1 + 0.0087)
+	edge := p - cost
+	if edge <= 0 {
+		t.Fatalf("test setup: edge %.4f must be positive", edge)
+	}
+	strict := Gate{MinEdgeCents: 0.01, MinEdgeROI: 0.08}
+	if got := PriceWithSidesFees(p, ask, 1-ask, 0.0087, 0.0087, 8.8, strict); got.Side != "PASS" {
+		t.Fatalf("ROI-only gate should refuse a 5.7%% return, got %s", got.Side)
+	}
+	withAnn := strict
+	withAnn.MinAnnualizedPct = 150
+	if got := PriceWithSidesFees(p, ask, 1-ask, 0.0087, 0.0087, 8.8, withAnn); got.Side == "PASS" {
+		t.Fatalf("annualized gate should accept a ~%.0f%% annualized trade", (math.Pow(1+edge/cost, 365/8.8)-1)*100)
+	}
+}

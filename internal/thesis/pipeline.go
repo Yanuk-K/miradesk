@@ -63,10 +63,13 @@ type Options struct {
 	// MinEdgeROI is the required return on the capital actually committed,
 	// (p - ask - fees)/ask (default 0.08). Both gates must pass.
 	MinEdgeROI float64
-	Bankroll   float64
-	Weight     float64  // blend weight override (0 = by liquidity)
-	Lessons    []string // from earlier resolved theses on related markets
-	Resolved   int      // resolved theses so far (calibration flag)
+	// MinAnnualizedPct lets a short-dated trade clear the return bar on the
+	// return it earns per unit of time (default 150%).
+	MinAnnualizedPct float64
+	Bankroll         float64
+	Weight           float64  // blend weight override (0 = by liquidity)
+	Lessons          []string // from earlier resolved theses on related markets
+	Resolved         int      // resolved theses so far (calibration flag)
 }
 
 // edgeGate applies the defaults and the legacy override.
@@ -80,7 +83,10 @@ func (o *Options) edgeGate() Gate {
 	if o.MinEdgeROI <= 0 {
 		o.MinEdgeROI = 0.08
 	}
-	return Gate{MinEdgeCents: o.MinEdgeCents, MinEdgeROI: o.MinEdgeROI}
+	if o.MinAnnualizedPct <= 0 {
+		o.MinAnnualizedPct = 150
+	}
+	return Gate{MinEdgeCents: o.MinEdgeCents, MinEdgeROI: o.MinEdgeROI, MinAnnualizedPct: o.MinAnnualizedPct}
 }
 
 func (p *Pipeline) status(msg string) {
