@@ -33,6 +33,33 @@ const (
 	Fail = "fail"
 )
 
+// Where a leg's per-side fee rate came from. Polymarket legs are "market"
+// when the market's own schedule was read (a schedule of 0 is a real
+// fee-free answer, not a missing one), "assumed" when it could not be, and
+// "observed" when the rate came from the account's live fills. A Polymarket
+// leg with no usable price has no source, because its price-dependent
+// schedule cannot be applied. Perp and stock legs have no market schedule,
+// so they are "observed" or "default".
+const (
+	feeSourceAssumed  = "assumed"
+	feeSourceMarket   = "market"
+	feeSourceObserved = "observed"
+	feeSourceDefault  = "default"
+)
+
+const (
+	// polymarketAssumedFeeRate is what a Polymarket leg is billed when the
+	// market's fee schedule cannot be read. Rates observed on live markets
+	// run 0.01–0.04, so this sits inside that range. Billing the platform cap
+	// instead priced a guess as the worst case: an unreadable market made a
+	// legitimate trade read as unprofitable, and the report never said why.
+	polymarketAssumedFeeRate = 0.025
+	// polymarketFeeCap is a hard ceiling on the rate used for a leg (the
+	// platform cap, also backtest.PolymarketFeeRate): a schedule above it is
+	// clamped, never honoured.
+	polymarketFeeCap = 0.07
+)
+
 type Check struct {
 	Level  string `json:"level"` // fail | warn | info | ok
 	Code   string `json:"code"`
@@ -58,6 +85,7 @@ type Leg struct {
 	ExitSlipBps float64 `json:"exit_slippage_bps,omitempty"` // selling the position into today's bids
 	Shares      float64 `json:"shares,omitempty"`
 	FeeUSD      float64 `json:"est_round_trip_fees_usd"`
+	FeeSource   string  `json:"fee_source,omitempty"` // assumed | market | observed | default
 	Leverage    float64 `json:"leverage,omitempty"`
 	LiqDistPct  float64 `json:"liquidation_distance_pct,omitempty"`
 	FundingAPR  float64 `json:"funding_apr_pct,omitempty"`
@@ -128,25 +156,35 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 	// Fee per side by venue: observed on the account's live fills when
 	// available, else the backtest defaults. Polymarket is price-dependent
 	// (rate × p(1−p) per share, i.e. rate × (1 − p) of the spend), so its
-	// effective rate is computed per leg from the leg's own price below.
+	// effective rate is computed per leg from the leg's own price and the
+	// market's own schedule below.
 	def := backtest.DefaultParams()
 	feeRate := map[string]float64{}
+	feeFrom := map[string]string{}
 	for _, v := range []string{strategy.VenuePolymarket, strategy.VenueHyperliquid, strategy.VenueBaseStocks} {
 		r := def.FeeBps[v] / 1e4
-		src := "default"
+		src, observed := feeSourceDefault, 0
 		if in.Fees != nil {
 			if obs, n := in.Fees(ctx, venueKey(v)); n > 0 {
-				r, src = obs, fmt.Sprintf("observed on %d live legs", n)
+				r, src, observed = obs, feeSourceObserved, n
 			}
 		}
-		feeRate[v] = r
-		if v == strategy.VenuePolymarket && def.PolymarketFeeRate > 0 && src == "default" {
+		feeRate[v], feeFrom[v] = r, src
+		switch {
+		case v == strategy.VenuePolymarket && def.PolymarketFeeRate > 0 && src == feeSourceDefault:
+			// Polymarket's own schedule at the leg's price, plus Miramarket's
+			// builder fee — but from the market's rate, not the platform cap:
+			// most markets are fee-free and charging 7% to them blocks good
+			// trades. A schedule that could not be read is assumed at a rate
+			// inside the observed range, never above the cap.
 			rep.FeeRates = append(rep.FeeRates, fmt.Sprintf(
-				"%s %.0f%% × p(1−p) per share (%.1f%% of spend at p=0.50, %.1f%% at p=0.90) + %.1f%% builder, per leg",
-				venueKey(v), def.PolymarketFeeRate*100, def.PolymarketFeeRate*0.5*100, def.PolymarketFeeRate*0.1*100, backtest.PolymarketBuilderFeeRate*100))
-			continue
+				"%s fee_source=market: the market's own rate; fee_source=assumed: %.2f%% × p(1−p) per share when no schedule could be read (%.2f%% of spend at p=0.50, %.2f%% at p=0.90); either way capped at %.0f%%, plus %.2f%% builder, per leg",
+				venueKey(v), polymarketAssumedFeeRate*100, polymarketAssumedFeeRate*0.5*100, polymarketAssumedFeeRate*0.1*100, polymarketFeeCap*100, backtest.PolymarketBuilderFeeRate*100))
+		case observed > 0:
+			rep.FeeRates = append(rep.FeeRates, fmt.Sprintf("%s %.2f%% per side (fee_source=observed, %d live legs)", venueKey(v), r*100, observed))
+		default:
+			rep.FeeRates = append(rep.FeeRates, fmt.Sprintf("%s %.2f%% per side (fee_source=default)", venueKey(v), r*100))
 		}
-		rep.FeeRates = append(rep.FeeRates, fmt.Sprintf("%s %.2f%% per side (%s)", venueKey(v), r*100, src))
 	}
 
 	label := func(venue, market string) string {
@@ -293,6 +331,7 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 	}
 	byMarket := map[string]float64{}
 	entryCapital := 0.0
+	assumedFees := map[string]string{} // market id -> label, for markets billed the assumed rate
 	for _, n := range s.Nodes {
 		a := n.Action
 		if n.Type != "ACTION" || a == nil || a.ActionType != strategy.ActBuy || a.Target.Market == nil {
@@ -441,21 +480,6 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 			}
 			leg.SlippageBps = def.SlippageBps[strategy.VenueBaseStocks]
 		}
-		feeSide := fee
-		if a.Target.Venue == strategy.VenuePolymarket && def.PolymarketFeeRate > 0 && fee == 0 && leg.Mid > 0 && leg.Mid < 1 {
-			// Polymarket's own schedule at this price, plus Miramarket's builder
-			// fee — but from the market's rate, not the platform cap: most
-			// markets are fee-free and charging 7% to them blocks good trades.
-			rate, exp := def.PolymarketFeeRate, 1.0
-			if pm := lv.pmMarkets[m.MarketID]; pm != nil {
-				rate = pm.FeeRate
-				if pm.FeeExponent > 0 {
-					exp = pm.FeeExponent
-				}
-			}
-			// rate x (p(1-p))^exponent per share, as a fraction of the spend.
-			feeSide = rate*math.Pow(leg.Mid*(1-leg.Mid), exp)/leg.Mid + backtest.PolymarketBuilderFeeRate
-		}
 		// A leg with no exit is held to resolution: the payout is a redemption,
 		// not a taker fill, so it pays one fee side and no exit spread.
 		sides := 2.0
@@ -463,12 +487,33 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 			sides = 1
 			leg.ExitSlipBps = 0
 		}
-		leg.FeeUSD = round(leg.NotionalUSD*feeSide*sides, 4)
+		leg.FeeSource = feeFrom[a.Target.Venue]
+		switch {
+		case a.Target.Venue == strategy.VenuePolymarket && def.PolymarketFeeRate > 0 && fee == 0 && leg.Mid > 0 && leg.Mid < 1:
+			// The market's own schedule at this price, plus Miramarket's
+			// builder fee; the assumed rate applies only when the schedule
+			// could not be read, and the leg says so.
+			polymarketFee(&leg, lv.pmMarkets[m.MarketID], sides)
+			if leg.FeeSource == feeSourceAssumed {
+				assumedFees[m.MarketID] = leg.Label
+			}
+		case a.Target.Venue == strategy.VenuePolymarket && fee == 0:
+			// No price to apply Polymarket's price-dependent schedule to, so
+			// nothing was priced and the 0 fee is not a market answer.
+			leg.FeeSource = ""
+			leg.FeeUSD = 0
+		default:
+			leg.FeeUSD = round(leg.NotionalUSD*fee*sides, 4)
+		}
 		leg.Exits = describeExits(s, nodes, n.NodeID, m.TokenID, a.Target.Venue, short)
 		exitChecks(add, &leg, n.NodeID, a.Target.Venue)
 		rep.Legs = append(rep.Legs, leg)
 		slip := leg.NotionalUSD * (math.Max(leg.SlippageBps, 0) + math.Max(leg.ExitSlipBps, 0)) / 1e4
 		rep.CostUSD += leg.FeeUSD + slip
+	}
+
+	if len(assumedFees) > 0 {
+		rep.Checks = append(rep.Checks, feeAssumedCheck(assumedFees))
 	}
 
 	// ---- portfolio-level ----
@@ -524,6 +569,53 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 		rep.Summary = "No issues found against today's books."
 	}
 	return rep
+}
+
+// ---- Polymarket fees ----
+
+// polymarketFee sets a Polymarket leg's fee source and estimated fee: rate ×
+// (p(1−p))^exponent per share at the leg's mid, as a fraction of the spend,
+// plus Miramarket's builder fee, charged on `sides` sides of the notional.
+// pm is the market whose schedule is used. A nil market, or one that does not
+// report a schedule (FeeKnown false), means the schedule could not be read:
+// the assumed rate applies and FeeSource says "assumed". A market that
+// reports fee-free (FeeKnown true, rate 0) is billed the builder fee only and
+// says "market". Any rate above the platform cap is clamped.
+//
+// The caller must have leg.Mid in (0, 1).
+func polymarketFee(leg *Leg, pm *polymarket.Market, sides float64) {
+	rate, exp, source := polymarketAssumedFeeRate, 1.0, feeSourceAssumed
+	if pm != nil && pm.FeeKnown {
+		rate, source = pm.FeeRate, feeSourceMarket
+		if pm.FeeExponent > 0 {
+			exp = pm.FeeExponent
+		}
+	}
+	if rate > polymarketFeeCap {
+		rate = polymarketFeeCap
+	}
+	if rate < 0 { // bad data must not lower the cost gate
+		rate = 0
+	}
+	perSide := rate*math.Pow(leg.Mid*(1-leg.Mid), exp)/leg.Mid + backtest.PolymarketBuilderFeeRate
+	leg.FeeSource, leg.FeeUSD = source, round(leg.NotionalUSD*perSide*sides, 4)
+}
+
+// feeAssumedCheck makes an assumed cost visible: a gate that bills a guess
+// must say so, and name the markets it could not read. markets is keyed by
+// market id so two legs on one market count once; the values are labels.
+func feeAssumedCheck(markets map[string]string) Check {
+	names, seen := make([]string, 0, len(markets)), map[string]bool{}
+	for _, label := range markets {
+		if !seen[label] {
+			seen[label] = true
+			names = append(names, label)
+		}
+	}
+	sort.Strings(names)
+	return Check{Level: Info, Code: "fee_assumed", Title: fmt.Sprintf("Fee assumed for %d market(s) with no readable schedule", len(markets)),
+		Detail: fmt.Sprintf("%s: Polymarket's fee schedule could not be read, so each leg is billed the assumed %.2f%% × p(1−p) per share (capped at %.0f%%) plus the %.1f%% builder fee. The real rate may be lower — many markets are fee-free — so the cost here may be overstated; check the schedule before rejecting the trade on cost.",
+			strings.Join(names, ", "), polymarketAssumedFeeRate*100, polymarketFeeCap*100, backtest.PolymarketBuilderFeeRate*100)}
 }
 
 // ---- book walking ----

@@ -172,6 +172,45 @@ func TestProbAndCrypto(t *testing.T) {
 	}
 }
 
+// TestCryptoSkipsDegenerateBooks is hardening, not a bug fix. tradable()
+// already drops the obvious resolved [1,0] book; this covers a market that is
+// resolving, resolved or empty by the time a scan reads it but still shows a
+// two-sided quote. The book alone is not evidence that the market trades.
+func TestCryptoSkipsDegenerateBooks(t *testing.T) {
+	const endDate = "2026-11-15T00:00:00Z"
+	spot := map[string]float64{"BTC": 80000}
+	vol := map[string]float64{"BTC": 0.4}
+	base := func() polymarket.Market {
+		return mkt("d1", "Will the price of Bitcoin be above $100,000 on November 15?", "100,000", 0.19, 0.21, endDate)
+	}
+	scan := func(m polymarket.Market) []Opportunity {
+		ev := polymarket.Event{ID: "d", Title: "Bitcoin above ___ on November 15?", Liquidity: 1e6, Markets: []polymarket.Market{m}}
+		return Crypto([]polymarket.Event{ev}, spot, vol, 0.02, now)
+	}
+	// Control: the untouched market does produce a NO opportunity, so each
+	// case below fails only because of the field it sets.
+	if os := scan(base()); len(os) != 1 {
+		t.Fatalf("control: want one opportunity, got %+v", os)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*polymarket.Market)
+	}{
+		{"zero liquidity", func(m *polymarket.Market) { m.Liquidity = 0 }},
+		{"zero liquidity and [1,0] prices", func(m *polymarket.Market) { m.Liquidity, m.Prices = 0, []float64{1, 0} }},
+		{"resolved [1,0] prices behind a live quote", func(m *polymarket.Market) { m.Prices = []float64{1, 0} }},
+		{"zero outcome price", func(m *polymarket.Market) { m.Prices = []float64{0, 1} }},
+		{"touch at the boundary", func(m *polymarket.Market) { m.BestBid, m.BestAsk, m.Prices = 0.994, 0.995, []float64{0.994, 0.006} }},
+	}
+	for _, c := range cases {
+		m := base()
+		c.mutate(&m)
+		if os := scan(m); len(os) != 0 {
+			t.Errorf("%s: want no opportunities, got %+v", c.name, os)
+		}
+	}
+}
+
 func TestDetProbAgreesWithCrypto(t *testing.T) {
 	spot, vol := 76430.0, 0.372
 	tnow := time.Date(2026, 11, 4, 0, 0, 0, 0, time.UTC)

@@ -59,14 +59,18 @@ func preflightMarkdown(rep *preflight.Report) string {
 		fmt.Fprintf(&b, "- %s **%s**%s — %s\n", icon[c.Level], c.Title, node, c.Detail)
 	}
 	if len(rep.Legs) > 0 {
-		b.WriteString("\n### Legs against today's book\n| Leg | Side | Capital $ | Mid | Avg fill | Slip bps | Exit slip bps | Spread bps | Fees $ | Exits |\n|---|---|---|---|---|---|---|---|---|---|\n")
+		b.WriteString("\n### Legs against today's book\n| Leg | Side | Capital $ | Mid | Avg fill | Slip bps | Exit slip bps | Spread bps | Fees $ (source) | Exits |\n|---|---|---|---|---|---|---|---|---|---|\n")
 		for _, l := range rep.Legs {
 			extra := ""
 			if l.Leverage > 1 {
 				extra = fmt.Sprintf(" · %.0fx, liq %.1f%% away", l.Leverage, l.LiqDistPct)
 			}
-			fmt.Fprintf(&b, "| %s%s | %s | %.2f | %.4g | %.4g | %.0f | %.0f | %.0f | %.3f | %s |\n", short(l.Label, 48), extra, l.Side, l.CapitalUSD, l.Mid,
-				l.AvgFill, l.SlippageBps, l.ExitSlipBps, l.SpreadBps, l.FeeUSD, l.Exits)
+			fee := fmt.Sprintf("%.3f", l.FeeUSD)
+			if l.FeeSource != "" {
+				fee += " " + l.FeeSource
+			}
+			fmt.Fprintf(&b, "| %s%s | %s | %.2f | %.4g | %.4g | %.0f | %.0f | %.0f | %s | %s |\n", short(l.Label, 48), extra, l.Side, l.CapitalUSD, l.Mid,
+				l.AvgFill, l.SlippageBps, l.ExitSlipBps, l.SpreadBps, fee, l.Exits)
 		}
 	}
 	if len(rep.FeeRates) > 0 {

@@ -145,3 +145,81 @@ func TestUMALegChecks(t *testing.T) {
 		t.Errorf("disputed: %+v", l)
 	}
 }
+
+func TestPolymarketFeeSourceAndBilling(t *testing.T) {
+	// At a 0.25 mid, p(1−p)/p = 0.75, so a side costs 0.75 × rate plus the
+	// 0.1% builder fee. Two sides on $100 of notional.
+	const notional, sides = 100.0, 2.0
+	bill := func(rate float64) float64 { return notional * sides * (rate*0.75 + 0.001) }
+
+	// No market row at all: the schedule could not be read, so the assumed
+	// 2.5% applies and the leg says so. It must not bill the 7% cap.
+	unreadable := &Leg{NotionalUSD: notional, Mid: 0.25}
+	polymarketFee(unreadable, nil, sides)
+	if unreadable.FeeSource != feeSourceAssumed {
+		t.Fatalf("unreadable market: fee source = %q, want %q", unreadable.FeeSource, feeSourceAssumed)
+	}
+	if want := bill(0.025); math.Abs(unreadable.FeeUSD-want) > 1e-6 {
+		t.Fatalf("unreadable market: fee = %.4f, want %.4f", unreadable.FeeUSD, want)
+	}
+
+	// A market row that exists but did not report its schedule is also
+	// unknown, not fee-free: a 0 rate would be a lie.
+	unknown := &Leg{NotionalUSD: notional, Mid: 0.25}
+	polymarketFee(unknown, &polymarket.Market{FeeRate: 0}, sides)
+	if unknown.FeeSource != feeSourceAssumed || math.Abs(unknown.FeeUSD-bill(0.025)) > 1e-6 {
+		t.Fatalf("market with no schedule: %+v, want assumed %.4f", unknown, bill(0.025))
+	}
+
+	// A readable schedule bills its own rate, exactly as before.
+	readable := &Leg{NotionalUSD: notional, Mid: 0.25}
+	polymarketFee(readable, &polymarket.Market{FeeKnown: true, FeeRate: 0.01, FeeExponent: 1}, sides)
+	if readable.FeeSource != feeSourceMarket {
+		t.Fatalf("readable market: fee source = %q, want %q", readable.FeeSource, feeSourceMarket)
+	}
+	if want := bill(0.01); math.Abs(readable.FeeUSD-want) > 1e-6 {
+		t.Fatalf("readable market: fee = %.4f, want %.4f", readable.FeeUSD, want)
+	}
+
+	// An explicit fee-free schedule is a real answer, not a missing one:
+	// only the builder fee is charged, and it still reads "market".
+	free := &Leg{NotionalUSD: notional, Mid: 0.25}
+	polymarketFee(free, &polymarket.Market{FeeKnown: true}, sides)
+	if free.FeeSource != feeSourceMarket || math.Abs(free.FeeUSD-bill(0)) > 1e-6 {
+		t.Fatalf("fee-free market: %+v, want market %.4f", free, bill(0))
+	}
+
+	// A schedule above the platform cap is clamped, not honoured.
+	capped := &Leg{NotionalUSD: notional, Mid: 0.25}
+	polymarketFee(capped, &polymarket.Market{FeeKnown: true, FeeRate: 0.10, FeeExponent: 1}, sides)
+	if capped.FeeSource != feeSourceMarket {
+		t.Fatalf("capped market: fee source = %q, want %q", capped.FeeSource, feeSourceMarket)
+	}
+	if want := bill(0.07); math.Abs(capped.FeeUSD-want) > 1e-6 {
+		t.Fatalf("capped market: fee = %.4f, want %.4f", capped.FeeUSD, want)
+	}
+	if capped.FeeUSD >= bill(0.10) {
+		t.Fatalf("a 10%% schedule was honoured (%.4f), not clamped", capped.FeeUSD)
+	}
+	// A negative rate is bad data, not a discount.
+	negative := &Leg{NotionalUSD: notional, Mid: 0.25}
+	polymarketFee(negative, &polymarket.Market{FeeKnown: true, FeeRate: -0.02, FeeExponent: 1}, sides)
+	if want := bill(0); math.Abs(negative.FeeUSD-want) > 1e-6 {
+		t.Fatalf("negative rate: fee = %.4f, want %.4f", negative.FeeUSD, want)
+	}
+}
+
+func TestAssumedFeeCheckNamesMarkets(t *testing.T) {
+	// Keyed by market id, so two legs on one market count once.
+	c := feeAssumedCheck(map[string]string{"m1": "Will A win?", "m2": "Will B win?"})
+	if c.Level != Info || c.Code != "fee_assumed" {
+		t.Fatalf("check = %+v", c)
+	}
+	if !strings.Contains(c.Title, "2 market") || !strings.Contains(c.Detail, "Will A win?") || !strings.Contains(c.Detail, "Will B win?") {
+		t.Fatalf("check does not name the markets: %+v", c)
+	}
+	dup := feeAssumedCheck(map[string]string{"m1": "Same market", "m2": "Same market"})
+	if !strings.Contains(dup.Title, "2 market") || strings.Count(dup.Detail, "Same market") != 1 {
+		t.Fatalf("duplicate labels should count once and print once: %+v", dup)
+	}
+}

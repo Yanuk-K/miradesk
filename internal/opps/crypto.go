@@ -119,6 +119,23 @@ func parseStrike(q string) (strike float64, sign string, ok bool) {
 	return v, strings.TrimSpace(q[best[2]:best[3]]), true
 }
 
+// degenerateBook reports a book that cannot be a live, two-sided market:
+// no liquidity, an outcome price pinned at 0 or 1, or a touch at the
+// boundary. This is hardening, not a fix for a live-market defect: a row can
+// resolve (or start resolving) after it was read, and the book alone is not
+// evidence that it still trades.
+func degenerateBook(m *polymarket.Market) bool {
+	if m.Liquidity <= 0 || m.BestBid >= 0.995 || m.BestAsk >= 0.995 {
+		return true
+	}
+	for _, p := range m.Prices {
+		if p <= 0 || p >= 0.995 {
+			return true
+		}
+	}
+	return false
+}
+
 // Crypto compares Polymarket crypto price markets with the model probability
 // from the perp mark and volatility. Touch markets ("hits", "reaches", "dips
 // to") are priced from ATR, because they settle on an intrabar wick;
@@ -145,7 +162,7 @@ func Crypto(events []polymarket.Event, spot, vol map[string]float64, fee float64
 		}
 		for j := range e.Markets {
 			m := &e.Markets[j]
-			if !tradable(m) {
+			if !tradable(m) || degenerateBook(m) {
 				continue
 			}
 			end, err := time.Parse(time.RFC3339, m.EndDate)
@@ -170,6 +187,9 @@ func Crypto(events []polymarket.Event, spot, vol map[string]float64, fee float64
 			side, edge, cost, idx := "YES", edgeY, yesCost, 0
 			if edgeN > edgeY {
 				side, edge, cost, idx = "NO", edgeN, noCost, 1
+			}
+			if cost <= 0 {
+				continue // a zero cost is a broken book, never a free edge
 			}
 			if edge < 0.05 || math.Abs(p-mid) < 0.07 {
 				continue
