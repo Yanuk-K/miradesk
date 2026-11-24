@@ -40,7 +40,11 @@ var Open = []string{StatusForecast, StatusDrafted, StatusLive, StatusInvalidated
 // when close-to-close realized vol was the input (a settlement market, or a
 // touch market with no ATR available).
 type VolInput struct {
-	P      float64 `json:"p_det"`
+	P float64 `json:"p_det"`
+	// Kind is the barrier shape the anchor priced: touch_up, touch_down,
+	// above or below. VolStop needs it to invert a probability back to the
+	// strike distance that produced it. Empty falls back to VolSource.
+	Kind   string  `json:"kind,omitempty"`
 	Vol    float64 `json:"realized_vol"`
 	Source string  `json:"vol_source"`
 	Note   string  `json:"vol_note,omitempty"`
@@ -141,8 +145,20 @@ type Thesis struct {
 	Vol       float64 `json:"realized_vol,omitempty"`
 	VolSource string  `json:"vol_source,omitempty"` // atr | close
 	VolNote   string  `json:"vol_note,omitempty"`
-	Anchor    string  `json:"anchor"`            // barrier | none
-	Clamped   bool    `json:"clamped,omitempty"` // the LLM median was outside the barrier range
+	// BarrierKind is the shape BarrierProb priced (touch_up, touch_down,
+	// above, below). VolStop uses it only to choose the inversion; an empty
+	// value is inferred from VolSource/VolNote for old theses.
+	BarrierKind string `json:"barrier_kind,omitempty"`
+	// PremiumVolDaily is the day-over-day standard deviation of this thesis's
+	// premium, in probability points. VolStop's non-barrier path needs it
+	// (directly or via PremiumSeries); without one it emits no stop.
+	PremiumVolDaily float64 `json:"premium_vol_daily,omitempty"`
+	// PremiumSeries is recent daily premium closes, oldest first. When at
+	// least three points are present, VolStop derives PremiumVolDaily from
+	// their day-over-day changes.
+	PremiumSeries []float64 `json:"premium_series,omitempty"`
+	Anchor        string    `json:"anchor"`            // barrier | none
+	Clamped       bool      `json:"clamped,omitempty"` // the LLM median was outside the barrier range
 	// FeeSide is the per-side cost used for pricing, as a fraction of notional;
 	// FeeSource says where it came from (market | observed).
 	FeeSide   float64 `json:"fee_per_side,omitempty"`
@@ -152,7 +168,8 @@ type Thesis struct {
 	PExt      float64 `json:"p_extremized"` // log-odds × √3, kept for calibration
 	IQR       float64 `json:"samples_iqr"`
 
-	PMarket     float64 `json:"p_market"` // YES mid at forecast time
+	PMarket     float64 `json:"p_market"`         // YES mid at forecast time
+	Spread      float64 `json:"spread,omitempty"` // YES bid-ask spread in probability points
 	AskYes      float64 `json:"ask_yes"`
 	AskNo       float64 `json:"ask_no"`
 	Liquidity   float64 `json:"liquidity_usd"`
@@ -399,6 +416,237 @@ func (t *Thesis) Conflict() (bool, string) {
 	return true, fmt.Sprintf("barrier model %.1f%% implies buy %s but the blend %.1f%% implies buy %s", t.PDet*100, det.Side, t.PBlend*100, t.Side)
 }
 
+// ---- volatility-scaled exits ----
+
+const (
+	// volStopK is how many normal moves the stop must sit beyond today's
+	// premium. A one-sigma move happens roughly a third of the time, so a
+	// 1-sigma stop is noise, not a thesis break; 1.8 sigma over the holding
+	// horizon survives an ordinary two-day move without waiting for a tail
+	// event. It is deliberately not a "worst case" multiple: the stop's job
+	// is to catch a thesis failure, and sizing plus the return gate already
+	// price the tail.
+	volStopK = 1.8
+	// volStopHorizonFrac is the holding horizon as a fraction of the time to
+	// expiry: the desk reviews a position over days, not months, but a stop
+	// measured over hours is still noise.
+	volStopHorizonFrac = 0.15
+	volStopHorizonMin  = 1.0 // days
+	volStopHorizonMax  = 2.0 // days
+	// volStopFloor is the absolute premium floor below which a stop donates
+	// the remaining premium to the spread: at 4c there is nothing left worth
+	// protecting.
+	volStopFloor = 0.04
+	// volStopMaxSpread and volStopMaxSpreadFrac describe the book where the
+	// spread itself is the noise band (the 6c book). A stop cannot be placed
+	// inside the friction and still be a stop.
+	volStopMaxSpread     = 0.05
+	volStopMaxSpreadFrac = 0.10
+)
+
+// VolStop returns the premium level at which a position in this thesis has
+// failed by more than a normal volatility move, or ok=false when no defensible
+// stop exists. It never manufactures a hand-picked level.
+//
+// Barrier thesis (Anchor == "barrier", PDet > 0). The deterministic model gives
+// a probability p for a threshold at log-distance x = ln(K/S):
+//
+//	touch:      p = 2 Φ(x/s)
+//	settlement: p = Φ(-x/s - s/2)
+//
+// with s = σ√T. Invert to the implied distance, push it k·σ√H further out
+// (H = clamp(0.15·DaysLeft, 1, 2) days), and convert back. For a touch market
+// the algebra collapses to
+//
+//	p_stop = 2 Φ(Φ⁻¹(p/2) − k√(H/T))
+//
+// and for a settlement market to
+//
+//	p_stop = Φ(Φ⁻¹(p) − k√(H/T)).
+//
+// The volatility cancels because the current distance is itself implied by p,
+// which is the point: the stop is k√(H/T) of the remaining horizon beyond
+// where the premium already is, not a level chosen by hand.
+//
+// Non-barrier thesis with a premium series: p_stop = p − k·σ_daily·√H, where
+// σ_daily is supplied in PremiumVolDaily or measured from PremiumSeries.
+//
+// The stop is anchored to the market premium (PMarket, falling back to PDet),
+// not to the blended fair value: a stop above the market would fire on entry,
+// and the fair value's job is the target, not the risk level.
+//
+// Three omissions suppress the stop entirely (StopLoss = nil, hold to
+// resolution): the stop would sit inside the exit friction
+// (p_stop < max(0.04, 2·spread)), the book's spread is itself the noise band
+// (spread ≥ 0.05 or spread/mid ≥ 0.10), or no volatility input exists.
+func VolStop(t *Thesis, spread float64) (threshold float64, ok bool) {
+	if t == nil {
+		return 0, false
+	}
+	side := t.Side
+	if side == "" {
+		side = "YES" // an unlabelled thesis is the YES leg
+	}
+	if side != "YES" && side != "NO" {
+		return 0, false
+	}
+	if spread < 0 || math.IsNaN(spread) || math.IsInf(spread, 0) {
+		spread = 0
+	}
+	stop, premium, ok := t.rawVolStop(side)
+	if !ok || math.IsNaN(stop) || math.IsInf(stop, 0) {
+		return 0, false
+	}
+	if stop <= 0 || stop >= premium {
+		return 0, false // not a stop, or already true at entry
+	}
+	// The book's spread is the noise band: a stop inside it only pays the
+	// spread twice.
+	if spread >= volStopMaxSpread || (premium > 0 && spread/premium >= volStopMaxSpreadFrac) {
+		return 0, false
+	}
+	if stop < t.exitFrictionFloor(spread) {
+		return 0, false
+	}
+	return round(stop, 3), true
+}
+
+// rawVolStop computes the level without the spread omission, so the red team
+// can judge a hand-picked level against the same noise band.
+func (t *Thesis) rawVolStop(side string) (stop, premium float64, ok bool) {
+	premium = t.premiumFor(side)
+	if !(premium > 0 && premium < 1) || !(t.DaysLeft > 0) {
+		return 0, 0, false
+	}
+	h := clamp(t.DaysLeft*volStopHorizonFrac, volStopHorizonMin, volStopHorizonMax)
+	if t.Anchor == "barrier" && t.PDet > 0 {
+		if !(t.Vol > 0) {
+			return 0, 0, false
+		}
+		return t.barrierStop(side, premium, h), premium, true
+	}
+	sigma := t.premiumSigma()
+	if !(sigma > 0) {
+		return 0, 0, false
+	}
+	return premium - volStopK*sigma*math.Sqrt(h), premium, true
+}
+
+// premiumFor is the chosen side's premium: YES is PMarket (or PDet when the
+// market quote is unusable), NO is its complement.
+func (t *Thesis) premiumFor(side string) float64 {
+	pYes := 0.0
+	switch {
+	case t.PMarket > 0 && t.PMarket < 1:
+		pYes = t.PMarket
+	case t.PDet > 0 && t.PDet < 1:
+		pYes = t.PDet
+	}
+	if pYes <= 0 {
+		return 0
+	}
+	if side == "NO" {
+		return 1 - pYes
+	}
+	return pYes
+}
+
+func (t *Thesis) barrierStop(side string, premium, h float64) float64 {
+	d := volStopK * math.Sqrt(h/t.DaysLeft)
+	if t.touchBarrier() {
+		if side == "NO" {
+			// NO pays if the touch does not happen; an adverse move is the
+			// touch probability rising by d in z.
+			return 1 - 2*normCDF(invNorm((1-premium)/2)+d)
+		}
+		return 2 * normCDF(invNorm(premium/2)-d)
+	}
+	// Settlement above/below reduce to the same mirror for the chosen side:
+	// an adverse move lowers the chosen contract's probability by d in z.
+	return normCDF(invNorm(premium) - d)
+}
+
+// touchBarrier reports whether the anchor priced an intrabar touch. The code
+// only stores the shape from newer anchors; older theses fall back to the
+// volatility source, and finally to touch, because that is the market the
+// desk was stopping out by hand.
+func (t *Thesis) touchBarrier() bool {
+	switch t.BarrierKind {
+	case "touch_up", "touch_down":
+		return true
+	case "above", "below":
+		return false
+	}
+	if t.VolSource == "atr" || strings.Contains(strings.ToLower(t.VolNote), "fell back") {
+		return true
+	}
+	if t.VolSource == "close" {
+		return false
+	}
+	return true
+}
+
+// premiumSigma is the day-over-day standard deviation of the premium, in
+// probability points: supplied directly, else measured from the series.
+func (t *Thesis) premiumSigma() float64 {
+	if len(t.PremiumSeries) >= 3 {
+		return dailyChangeStd(t.PremiumSeries)
+	}
+	return t.PremiumVolDaily
+}
+
+func dailyChangeStd(series []float64) float64 {
+	diffs := make([]float64, 0, len(series)-1)
+	for i := 1; i < len(series); i++ {
+		a, b := series[i-1], series[i]
+		if math.IsNaN(a) || math.IsNaN(b) || math.IsInf(a, 0) || math.IsInf(b, 0) {
+			continue
+		}
+		diffs = append(diffs, b-a)
+	}
+	if len(diffs) < 2 {
+		return 0
+	}
+	var sum float64
+	for _, d := range diffs {
+		sum += d
+	}
+	mean := sum / float64(len(diffs))
+	var varSum float64
+	for _, d := range diffs {
+		varSum += (d - mean) * (d - mean)
+	}
+	return math.Sqrt(varSum / float64(len(diffs)-1))
+}
+
+// impliedSpread is the YES spread when the thesis carries one, else the spread
+// recoverable from the two asks: AskNo is 1 − best bid, so
+// AskYes + AskNo − 1 = best ask − best bid.
+func (t *Thesis) impliedSpread() float64 {
+	if t.Spread > 0 {
+		return t.Spread
+	}
+	if t.AskYes > 0 && t.AskNo > 0 {
+		if s := round(t.AskYes+t.AskNo-1, 4); s > 0 {
+			return s
+		}
+	}
+	return 0
+}
+
+// exitFrictionFloor is the premium below which a stop only donates the rest of
+// the position to the spread: max(4c, two spreads).
+func (t *Thesis) exitFrictionFloor(spread float64) float64 {
+	return math.Max(volStopFloor, 2*spread)
+}
+
+func invNorm(p float64) float64 {
+	p = clamp(p, 1e-9, 1-1e-9)
+	return math.Sqrt2 * math.Erfinv(2*p-1)
+}
+
+func normCDF(z float64) float64 { return 0.5 * (1 + math.Erf(z/math.Sqrt2)) }
+
 // Size turns the Kelly fraction into dollars, capped at 2% of the book's
 // liquidity and checked against Polymarket's minimums ($1 and 5 shares).
 func Size(kelly, bankroll, liquidity, cost float64) (usd float64, note string) {
@@ -453,8 +701,13 @@ func Flags(t *Thesis, resolvedTheses int) []string {
 // ---- strategy linkage ----
 
 // SuggestSpec drafts a strategy for the thesis: buy the chosen side, take
-// profit when the market reaches the blended fair value, the floor-rule stop,
-// and exits for every price/date invalidation that names a resolved market.
+// profit when the market reaches the blended fair value, a volatility-scaled
+// stop when one is defensible, and exits for every price/date invalidation
+// that names a resolved market.
+//
+// There is at most one stop condition: a red-team stop on the same market is
+// merged into it (the further-out level wins), never emitted as a second
+// CROSS_BELOW node.
 func SuggestSpec(t *Thesis, principal float64) *strategy.Spec {
 	if t.Side != "YES" && t.Side != "NO" {
 		return nil
@@ -466,16 +719,40 @@ func SuggestSpec(t *Thesis, principal float64) *strategy.Spec {
 	if t.Side == "NO" {
 		fair = 1 - t.PBlend
 	}
-	leg := strategy.LegSpec{Venue: "polymarket", Market: t.MarketID, Outcome: t.OutcomeLabel(t.Side), AllocationPct: 100,
-		StopLoss: &strategy.ExitSpec{Threshold: 0}} // 0 = floor rule p/2
+	leg := strategy.LegSpec{Venue: "polymarket", Market: t.MarketID, Outcome: t.OutcomeLabel(t.Side), AllocationPct: 100}
+	if stop, ok := VolStop(t, t.impliedSpread()); ok {
+		leg.StopLoss = &strategy.ExitSpec{Threshold: stop}
+	}
 	if fair < 0.97 {
 		leg.TakeProfits = []strategy.ExitSpec{{Threshold: round(fair, 2)}}
 	}
 	var earliest string
+	var ownLevel float64
 	for _, inv := range t.Invalidations {
 		switch inv.Kind {
 		case "price":
 			if c, ok := invCond(inv); ok {
+				if lvl, own := t.ownStop(inv, t.Side); own {
+					// The same band that suppresses the auto stop also
+					// suppresses a hand-picked one: inside the noise, inside
+					// the exit friction, already true, or on a book whose
+					// spread is the band.
+					if t.stopDropReason(&inv, t.Side) != "" {
+						continue
+					}
+					if leg.StopLoss != nil {
+						// The auto stop fires before any surviving
+						// further-out level, so it already covers it.
+						continue
+					}
+					// With no auto stop, the nearest surviving red-team level
+					// is the one stop; a lower one would fire later and cover
+					// nothing extra.
+					if lvl > ownLevel {
+						ownLevel = lvl
+					}
+					continue
+				}
 				leg.ExitWhen = append(leg.ExitWhen, c)
 			}
 		case "date":
@@ -484,10 +761,140 @@ func SuggestSpec(t *Thesis, principal float64) *strategy.Spec {
 			}
 		}
 	}
+	if leg.StopLoss == nil && ownLevel > 0 {
+		leg.StopLoss = &strategy.ExitSpec{Threshold: round(ownLevel, 3)}
+	}
 	if earliest != "" {
 		leg.TimeExit = &strategy.CondSpec{Venue: "polymarket", Market: t.MarketID, Signal: "at_time", At: earliest + "T00:00:00Z"}
 	}
 	return &strategy.Spec{Name: "Thesis: " + short(t.Question, 60), PrincipalUSD: round(principal, 2), Legs: []strategy.LegSpec{leg}}
+}
+
+// legLevel rewrites a price invalidation into the traded side's premium and
+// reports whether it is a downside stop (CROSS_BELOW) there. The other side of
+// a binary market is the complement: YES above 0.80 is NO below 0.20.
+func (t *Thesis) legLevel(inv Invalidation, side string) (level float64, below, ok bool) {
+	if inv.Kind != "price" || !(inv.Threshold > 0 && inv.Threshold < 1) {
+		return 0, false, false
+	}
+	op := strings.ToLower(inv.Op)
+	if op != "above" && op != "below" {
+		return 0, false, false
+	}
+	legOut := t.OutcomeLabel(side)
+	invOut := inv.Outcome
+	if invOut == "" {
+		// resolveInvalidation defaults an unnamed side to the first outcome.
+		if len(t.Outcomes) == 2 {
+			invOut = t.Outcomes[0]
+		} else {
+			invOut = "Yes"
+		}
+	}
+	level = inv.Threshold
+	if !strings.EqualFold(invOut, legOut) {
+		if !t.complement(legOut, invOut) {
+			return 0, false, false
+		}
+		level = 1 - level
+		if op == "above" {
+			op = "below"
+		} else {
+			op = "above"
+		}
+	}
+	return level, op == "below", true
+}
+
+// complement reports whether two outcomes are the two sides of this binary
+// market, whatever their labels (Yes/No, Up/Down, …).
+func (t *Thesis) complement(a, b string) bool {
+	if strings.EqualFold(a, b) {
+		return false
+	}
+	if strings.EqualFold(a, "Yes") && strings.EqualFold(b, "No") ||
+		strings.EqualFold(a, "No") && strings.EqualFold(b, "Yes") {
+		return true
+	}
+	if len(t.Outcomes) == 2 {
+		ai, bi := -1, -1
+		for i, o := range t.Outcomes {
+			if strings.EqualFold(o, a) {
+				ai = i
+			}
+			if strings.EqualFold(o, b) {
+				bi = i
+			}
+		}
+		return ai >= 0 && bi >= 0 && ai != bi
+	}
+	return false
+}
+
+// ownStop reports a red-team stop on the thesis's own market, in the traded
+// side's units.
+func (t *Thesis) ownStop(inv Invalidation, side string) (float64, bool) {
+	if inv.MarketID == "" || !strings.EqualFold(inv.MarketID, t.MarketID) {
+		return 0, false
+	}
+	level, below, ok := t.legLevel(inv, side)
+	if !ok || !below {
+		return 0, false
+	}
+	return level, true
+}
+
+// stopDropReason explains why a red-team price invalidation is a stop on the
+// thesis's own market that must not compile (inside the volatility noise band,
+// already true at entry, or on a book whose spread is the band). It returns ""
+// when the level is a genuine, further-out failure and may compile.
+func (t *Thesis) stopDropReason(inv *Invalidation, side string) string {
+	if inv == nil || inv.MarketID == "" || !strings.EqualFold(inv.MarketID, t.MarketID) {
+		return ""
+	}
+	level, below, ok := t.legLevel(*inv, side)
+	if !ok || !below {
+		return ""
+	}
+	premium := t.premiumFor(side)
+	if !(premium > 0) {
+		return ""
+	}
+	// A stop at or above today's premium fires on entry.
+	if level >= premium {
+		return "the level is already true at entry"
+	}
+	spread := t.impliedSpread()
+	if spread >= volStopMaxSpread || spread/premium >= volStopMaxSpreadFrac {
+		return "the book's spread is itself the noise band"
+	}
+	if level < t.exitFrictionFloor(spread) {
+		return "inside the exit friction (below max(0.04, 2×spread))"
+	}
+	stop, _, ok := t.rawVolStop(side)
+	if !ok || math.IsNaN(stop) {
+		// Without a volatility input, fall back to the book's fixed noise
+		// band: a stop within max(2·spread, 5c) of mid is not a thesis break.
+		if premium-level <= math.Max(2*spread, 0.05) {
+			return "inside the spread noise band (within max(2×spread, 0.05) of mid)"
+		}
+		return ""
+	}
+	if stop <= 0 {
+		return "a normal volatility move wipes out the premium"
+	}
+	if level >= stop {
+		return fmt.Sprintf("inside the volatility noise band (vol stop %.3f)", stop)
+	}
+	return ""
+}
+
+// dropsNoiseStop reports whether a red-team price invalidation is a stop on
+// the thesis's own market that sits inside the volatility noise band, where it
+// would only sell the bottom. Such an invalidation must not compile into an
+// exit; it is dropped and the reason is recorded in the thesis flags.
+func (t *Thesis) dropsNoiseStop(inv *Invalidation, side string) bool {
+	return t.stopDropReason(inv, side) != ""
 }
 
 func invCond(inv Invalidation) (strategy.CondSpec, bool) {
@@ -519,6 +926,7 @@ func invCond(inv Invalidation) (strategy.CondSpec, bool) {
 // (prices); date invalidations need an absolute-time trigger no later than
 // a day after the date. News invalidations are watched, not compiled.
 func Coverage(t *Thesis, s *strategy.Strategy) (missing []Invalidation) {
+	nodeByID := s.NodeMap()
 	for i := range t.Invalidations {
 		inv := &t.Invalidations[i]
 		inv.CoveredBy = ""
@@ -536,15 +944,60 @@ func Coverage(t *Thesis, s *strategy.Strategy) (missing []Invalidation) {
 				if id == "" || !strings.EqualFold(c.Watch.MarketID, id) && !strings.EqualFold(strings.TrimPrefix(c.Watch.MarketID, "hl:"), id) {
 					continue
 				}
-				if inv.Outcome != "" && c.Watch.OutcomeToken != "" && !strings.EqualFold(c.Watch.OutcomeToken, inv.Outcome) {
-					continue // the other side of the market
+				level, op := inv.Threshold, inv.Op
+				invOut := inv.Outcome
+				if invOut == "" && c.Watch.Venue == strategy.VenuePolymarket && strings.EqualFold(id, t.MarketID) {
+					// resolveInvalidation defaults an unnamed side on the
+					// thesis's own Polymarket market to the first outcome;
+					// Coverage must read it the same way. A different market
+					// has its own outcomes, which this thesis does not hold.
+					if len(t.Outcomes) == 2 {
+						invOut = t.Outcomes[0]
+					} else {
+						invOut = "Yes"
+					}
 				}
-				want := map[string]string{"above": "CROSS_ABOVE", "below": "CROSS_BELOW"}[inv.Op]
+				if invOut != "" && c.Watch.OutcomeToken != "" && !strings.EqualFold(c.Watch.OutcomeToken, invOut) {
+					// The same binary level on the other side is its
+					// complement: YES above 0.80 is NO below 0.20.
+					if !t.complement(invOut, c.Watch.OutcomeToken) {
+						continue
+					}
+					level = 1 - level
+					switch op {
+					case "above":
+						op = "below"
+					case "below":
+						op = "above"
+					default:
+						continue
+					}
+				}
+				want := map[string]string{"above": "CROSS_ABOVE", "below": "CROSS_BELOW"}[op]
 				tol := 0.03
-				if inv.Threshold > 1 {
-					tol = inv.Threshold * 0.03
+				if level > 1 {
+					tol = level * 0.03
 				}
-				if c.Trigger == want && math.Abs(c.Threshold-inv.Threshold) <= tol {
+				covered := c.Trigger == want && math.Abs(c.Threshold-level) <= tol
+				// A stop that fires earlier covers a further-out
+				// invalidation on the same market: a lower CROSS_BELOW (or a
+				// higher CROSS_ABOVE on a short) exits before the failure
+				// level is reached. Only a condition that actually sells
+				// counts; a dip-buy ladder is not a stop.
+				if !covered && strings.EqualFold(id, t.MarketID) &&
+					((want == "CROSS_BELOW" && c.Trigger == "CROSS_BELOW" && c.Threshold >= level) ||
+						(want == "CROSS_ABOVE" && c.Trigger == "CROSS_ABOVE" && c.Threshold <= level)) {
+					if g := s.GroupFor(n.NodeID); g != nil {
+						for _, aid := range g.ActionNodeIDs {
+							if an := nodeByID[aid]; an != nil && an.Action != nil &&
+								(an.Action.ActionType == strategy.ActToWallet || an.Action.ActionType == strategy.ActSell) {
+								covered = true
+								break
+							}
+						}
+					}
+				}
+				if covered {
 					inv.CoveredBy = n.NodeID
 				}
 			case "date":

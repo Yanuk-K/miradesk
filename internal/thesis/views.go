@@ -51,8 +51,8 @@ func Rows(ts []Thesis) []map[string]any {
 			next = "Backtest / post draft"
 		}
 		row := map[string]any{"id": t.ID, "claim": short(t.Claim, 120), "question": short(t.Question, 90), "status": t.Status, "side": t.Side,
-			"p_blind": t.PBlind, "p_llm_raw": t.PLLMRaw, "p_det": t.PDet, "realized_vol": t.Vol, "vol_source": t.VolSource, "vol_note": t.VolNote, "anchor": t.Anchor, "clamped": t.Clamped,
-			"p_market": t.PMarket, "p_blend": t.PBlend, "edge": t.Edge, "edge_cents": t.EdgeCents, "edge_roi": t.EdgeROI,
+			"p_blind": t.PBlind, "p_llm_raw": t.PLLMRaw, "p_det": t.PDet, "realized_vol": t.Vol, "vol_source": t.VolSource, "vol_note": t.VolNote, "barrier_kind": t.BarrierKind, "anchor": t.Anchor, "clamped": t.Clamped,
+			"p_market": t.PMarket, "spread": t.Spread, "p_blend": t.PBlend, "edge": t.Edge, "edge_cents": t.EdgeCents, "edge_roi": t.EdgeROI,
 			"kelly_pct": round(t.Kelly*100, 2), "size_usd": t.SizeUSD,
 			"days_left": t.DaysLeft, "flags": len(t.Flags), "strategy": t.StrategyID, "forecast_at": t.ForecastAt, "next": next}
 		if t.Scores != nil {

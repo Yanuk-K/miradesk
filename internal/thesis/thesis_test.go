@@ -98,7 +98,9 @@ func TestSuggestSpecCompilesAndCoversInvalidations(t *testing.T) {
 	if spec == nil || spec.PrincipalUSD != 25 || spec.Legs[0].Outcome != "Yes" || spec.Legs[0].TakeProfits[0].Threshold != 0.62 {
 		t.Fatalf("spec: %+v", spec)
 	}
-	if len(spec.Legs[0].ExitWhen) != 3 || spec.Legs[0].TimeExit == nil {
+	// The THIS-market stop is the leg's one stop; the other two price
+	// invalidations stay as exits and the date is a time exit.
+	if spec.Legs[0].StopLoss == nil || spec.Legs[0].StopLoss.Threshold != 0.35 || len(spec.Legs[0].ExitWhen) != 2 || spec.Legs[0].TimeExit == nil {
 		t.Fatalf("every price invalidation should be an exit and the date a time exit: %+v", spec.Legs[0])
 	}
 	s, _, err := strategy.Compile(context.Background(), *spec, fakeRes{})
@@ -271,8 +273,16 @@ func TestPipelineForecast(t *testing.T) {
 	if th.Side != "YES" || th.SizeUSD <= 0 || th.SuggestedSpec == nil || th.SuggestedSpec.PrincipalUSD != th.SizeUSD {
 		t.Fatalf("side %s size %v spec %+v", th.Side, th.SizeUSD, th.SuggestedSpec)
 	}
-	if len(th.SuggestedSpec.Legs[0].ExitWhen) != 2 || th.SuggestedSpec.Legs[0].TimeExit == nil {
+	if len(th.SuggestedSpec.Legs[0].ExitWhen) != 1 || th.SuggestedSpec.Legs[0].TimeExit == nil {
 		t.Fatalf("exits: %+v", th.SuggestedSpec.Legs[0])
+	}
+	// The red team's THIS stop at 0.30 is 2c from a 0.32 mid, inside the
+	// fixed noise band, so it must not compile into a stop at all.
+	if sl := th.SuggestedSpec.Legs[0].StopLoss; sl != nil {
+		t.Fatalf("a stop 2c from mid should be dropped, got %+v", sl)
+	}
+	if len(th.Invalidations) != 3 {
+		t.Fatalf("the noise-band THIS invalidation should be dropped, got %+v", th.Invalidations)
 	}
 }
 

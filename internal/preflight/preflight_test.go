@@ -223,3 +223,107 @@ func TestAssumedFeeCheckNamesMarkets(t *testing.T) {
 		t.Fatalf("duplicate labels should count once and print once: %+v", dup)
 	}
 }
+
+func TestTightStopWarnsWithoutFailing(t *testing.T) {
+	var l checkLog
+	tightStopChecks(l.add, &Leg{Label: "Q"}, "buy", 0.01, 0.25, 0.21, false)
+	if len(l) != 1 || l[0].Code != "tight_stop" || l[0].Level != Warn {
+		t.Fatalf("a 4c stop on a 1c book should warn, got %+v", l)
+	}
+	l = nil
+	tightStopChecks(l.add, &Leg{Label: "Q"}, "buy", 0.01, 0.25, 0.13, false)
+	if len(l) != 0 {
+		t.Fatalf("a 12c stop is outside the 5c band: %+v", l)
+	}
+	// A 6c book is noise whatever the distance.
+	l = nil
+	tightStopChecks(l.add, &Leg{Label: "Q"}, "buy", 0.06, 0.25, 0.10, false)
+	if len(l) != 1 || l[0].Code != "tight_stop" || l[0].Level != Warn {
+		t.Fatalf("a 6c book should warn, got %+v", l)
+	}
+	// Exactly on the band boundary still warns.
+	l = nil
+	tightStopChecks(l.add, &Leg{Label: "Q"}, "buy", 0.02, 0.25, 0.20, false)
+	if len(l) != 1 {
+		t.Fatalf("a stop exactly 5c from mid should warn: %+v", l)
+	}
+}
+
+func TestStopLevelFindsTheAdverseExit(t *testing.T) {
+	buy := strategy.Node{NodeID: "buy", Type: "ACTION", Action: &strategy.Action{ActionType: strategy.ActBuy, AllocationPct: alloc(100),
+		Target: strategy.Target{Venue: strategy.VenuePolymarket, Market: &strategy.MarketRef{MarketID: "1", OutcomeToken: "YES", TokenID: "t"}}}}
+	tp := strategy.Node{NodeID: "tp", Type: "CONDITION", Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, TokenID: "t"},
+		Signal: strategy.SigProbability, Trigger: "CROSS_ABOVE", Threshold: 0.8}}
+	sl := strategy.Node{NodeID: "sl", Type: "CONDITION", Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, TokenID: "t"},
+		Signal: strategy.SigProbability, Trigger: "CROSS_BELOW", Threshold: 0.2}}
+	other := strategy.Node{NodeID: "other", Type: "CONDITION", Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, TokenID: "u"},
+		Signal: strategy.SigProbability, Trigger: "CROSS_BELOW", Threshold: 0.1}}
+	sell := strategy.Node{NodeID: "sell", Type: "ACTION", Action: &strategy.Action{ActionType: strategy.ActToWallet, AllocationPct: alloc(100)}}
+	s := &strategy.Strategy{RootNodeID: "buy", Nodes: []strategy.Node{buy, tp, sl, other, sell},
+		Edges: []strategy.Edge{{FromNodeID: "buy", ToNodeID: "tp"}, {FromNodeID: "buy", ToNodeID: "sl"}, {FromNodeID: "buy", ToNodeID: "other"}},
+		DecisionGroups: []strategy.DecisionGroup{
+			{ConditionNodeID: "tp", ActionNodeIDs: []string{"sell"}},
+			{ConditionNodeID: "sl", ActionNodeIDs: []string{"sell"}},
+			{ConditionNodeID: "other", ActionNodeIDs: []string{"sell"}},
+		}}
+	lvl, ok := stopLevel(s, s.NodeMap(), "buy", "t", false)
+	if !ok || lvl != 0.2 {
+		t.Fatalf("stopLevel = %v, %v; want the leg's own 0.2 stop", lvl, ok)
+	}
+}
+
+func TestStopLevelIgnoresEntryLadders(t *testing.T) {
+	buy := strategy.Node{NodeID: "buy", Type: "ACTION", Action: &strategy.Action{ActionType: strategy.ActBuy, AllocationPct: alloc(100),
+		Target: strategy.Target{Venue: strategy.VenuePolymarket, Market: &strategy.MarketRef{MarketID: "1", OutcomeToken: "YES", TokenID: "t"}}}}
+	dip := strategy.Node{NodeID: "dip", Type: "CONDITION", Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, TokenID: "t"},
+		Signal: strategy.SigProbability, Trigger: "CROSS_BELOW", Threshold: 0.22}}
+	buy2 := strategy.Node{NodeID: "buy2", Type: "ACTION", Action: &strategy.Action{ActionType: strategy.ActBuy, AllocationPct: alloc(100),
+		Target: strategy.Target{Venue: strategy.VenuePolymarket, Market: &strategy.MarketRef{MarketID: "1", OutcomeToken: "YES", TokenID: "t"}}}}
+	s := &strategy.Strategy{RootNodeID: "buy", Nodes: []strategy.Node{buy, dip, buy2},
+		Edges:          []strategy.Edge{{FromNodeID: "buy", ToNodeID: "dip"}, {FromNodeID: "buy2", ToNodeID: "dip"}},
+		DecisionGroups: []strategy.DecisionGroup{{ConditionNodeID: "dip", ActionNodeIDs: []string{"buy2"}}}}
+	if lvl, ok := stopLevel(s, s.NodeMap(), "buy", "t", false); ok {
+		t.Fatalf("a dip-buy ladder is not a stop, got %v", lvl)
+	}
+	// A real stop further down is still found.
+	sl := strategy.Node{NodeID: "sl", Type: "CONDITION", Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, TokenID: "t"},
+		Signal: strategy.SigProbability, Trigger: "CROSS_BELOW", Threshold: 0.10}}
+	sell := strategy.Node{NodeID: "sell", Type: "ACTION", Action: &strategy.Action{ActionType: strategy.ActToWallet, AllocationPct: alloc(100)}}
+	s.Nodes = append(s.Nodes, sl, sell)
+	s.Edges = append(s.Edges, strategy.Edge{FromNodeID: "buy", ToNodeID: "sl"})
+	s.DecisionGroups = append(s.DecisionGroups, strategy.DecisionGroup{ConditionNodeID: "sl", ActionNodeIDs: []string{"sell"}})
+	if lvl, ok := stopLevel(s, s.NodeMap(), "buy", "t", false); !ok || lvl != 0.10 {
+		t.Fatalf("real stop = %v, %v; want 0.10", lvl, ok)
+	}
+}
+
+func TestStopLevelIgnoresLaterStageStops(t *testing.T) {
+	buy := strategy.Node{NodeID: "buy", Type: "ACTION", Action: &strategy.Action{ActionType: strategy.ActBuy, AllocationPct: alloc(100),
+		Target: strategy.Target{Venue: strategy.VenuePolymarket, Market: &strategy.MarketRef{MarketID: "1", OutcomeToken: "YES", TokenID: "t"}}}}
+	sl := strategy.Node{NodeID: "sl", Type: "CONDITION", Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, TokenID: "t"},
+		Signal: strategy.SigProbability, Trigger: "CROSS_BELOW", Threshold: 0.15}}
+	tp := strategy.Node{NodeID: "tp", Type: "CONDITION", Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, TokenID: "t"},
+		Signal: strategy.SigProbability, Trigger: "CROSS_ABOVE", Threshold: 0.60}}
+	sl2 := strategy.Node{NodeID: "sl2", Type: "CONDITION", Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, TokenID: "t"},
+		Signal: strategy.SigProbability, Trigger: "CROSS_BELOW", Threshold: 0.45}}
+	sell := strategy.Node{NodeID: "sell", Type: "ACTION", Action: &strategy.Action{ActionType: strategy.ActToWallet, AllocationPct: alloc(100)}}
+	hold := strategy.Node{NodeID: "hold", Type: "ACTION", Action: &strategy.Action{ActionType: strategy.ActHold, AllocationPct: alloc(50)}}
+	s := &strategy.Strategy{RootNodeID: "buy", Nodes: []strategy.Node{buy, sl, tp, sl2, sell, hold},
+		Edges: []strategy.Edge{{FromNodeID: "buy", ToNodeID: "sl"}, {FromNodeID: "buy", ToNodeID: "tp"}, {FromNodeID: "hold", ToNodeID: "sl2"}},
+		DecisionGroups: []strategy.DecisionGroup{
+			{ConditionNodeID: "sl", ActionNodeIDs: []string{"sell"}},
+			{ConditionNodeID: "tp", ActionNodeIDs: []string{"sell", "hold"}},
+			{ConditionNodeID: "sl2", ActionNodeIDs: []string{"sell"}},
+		}}
+	if lvl, ok := stopLevel(s, s.NodeMap(), "buy", "t", false); !ok || lvl != 0.15 {
+		t.Fatalf("initial stop = %v, %v; a raised later-stage stop (0.45) must not be attributed to the BUY", lvl, ok)
+	}
+}
+
+func TestTightStopIgnoresAnAlreadyCrossedStop(t *testing.T) {
+	var l checkLog
+	tightStopChecks(l.add, &Leg{Label: "Q"}, "buy", 0.01, 0.25, 0.30, false)
+	if len(l) != 0 {
+		t.Fatalf("a stop above mid is the already-true check's job: %+v", l)
+	}
+}

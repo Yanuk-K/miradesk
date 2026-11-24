@@ -70,6 +70,10 @@ type Options struct {
 	Weight           float64  // blend weight override (0 = by liquidity)
 	Lessons          []string // from earlier resolved theses on related markets
 	Resolved         int      // resolved theses so far (calibration flag)
+	// PremiumSeries is recent daily YES-premium closes (oldest first) when the
+	// caller has them. A non-barrier thesis needs it (or its own
+	// PremiumVolDaily) for VolStop; without one it holds to resolution.
+	PremiumSeries []float64
 }
 
 // edgeGate applies the defaults and the legacy override.
@@ -121,7 +125,7 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	now := p.now().UTC()
 	t := &Thesis{Status: StatusForecast, Claim: strings.TrimSpace(o.Claim), MarketID: m.ID, Question: m.Question, EventID: m.EventID,
 		EventTitle: m.EventTitle, URL: m.URL, Outcomes: m.Outcomes, TokenIDs: m.TokenIDs, EndDate: m.EndDate, FeeRate: o.FeeRate,
-		ForecastAt: now.Format("2006-01-02 15:04"), Lessons: o.Lessons, Models: p.Models, Anchor: "none"}
+		ForecastAt: now.Format("2006-01-02 15:04"), Lessons: o.Lessons, Models: p.Models, Anchor: "none", PremiumSeries: o.PremiumSeries}
 	end, endErr := time.Parse(time.RFC3339, m.EndDate)
 	if endErr == nil {
 		t.DaysLeft = round(end.Sub(now).Hours()/24, 1)
@@ -160,6 +164,7 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 		if v, ok := p.Anchor(ctx, m.Question, end); ok && !math.IsNaN(v.P) && v.P > 0 {
 			t.PDet, t.Vol, t.Anchor = round(v.P, 4), round(v.Vol, 4), "barrier"
 			t.VolSource, t.VolNote = v.Source, v.Note
+			t.BarrierKind = v.Kind
 			if t.VolSource == "" {
 				t.VolSource = "close" // a callback that does not name its input
 			}
@@ -183,6 +188,9 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 		t.PMarket = (m.BestBid + m.BestAsk) / 2
 	}
 	t.PMarket = round(t.PMarket, 4)
+	if m.BestAsk > 0 && m.BestBid > 0 {
+		t.Spread = round(m.BestAsk-m.BestBid, 4)
+	}
 	t.Liquidity, t.Volume24h = m.Liquidity, m.Volume24h
 	t.BlendWeight = o.Weight
 	if t.BlendWeight <= 0 || t.BlendWeight > 1 {
@@ -256,6 +264,9 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	// would quietly undo the decision.
 	if t.SizeUSD > 0 {
 		t.SuggestedSpec = SuggestSpec(t, t.SizeUSD)
+		if t.SuggestedSpec != nil && len(t.SuggestedSpec.Legs) > 0 && t.SuggestedSpec.Legs[0].StopLoss == nil {
+			t.Flags = append(t.Flags, "no volatility-scaled stop: held to resolution unless an invalidation fires")
+		}
 	}
 	return t, nil
 }
@@ -678,7 +689,7 @@ Return JSON:
    {"kind": "date", "description": "...", "date": "YYYY-MM-DD"},
    {"kind": "news", "description": "a specific event that would break the thesis"}],
  "catalysts": [{"date": "YYYY-MM-DD", "event": "scheduled event that will move this market"}]}
-Give 2-5 invalidations; only use price kinds for markets that clearly exist. Price invalidations on THIS market should be levels where the market has clearly priced out the thesis.`
+Give 2-5 invalidations; only use price kinds for markets that clearly exist. Price invalidations on THIS market must be levels where the market has clearly priced out the thesis, not day-to-day noise: a premium stop that a normal volatility move reaches will be discarded, so place it beyond the noise band or use a news invalidation instead.`
 
 func (p *Pipeline) redTeam(ctx context.Context, t *Thesis, m *polymarket.Market) error {
 	side := t.Side
@@ -728,6 +739,16 @@ func (p *Pipeline) redTeam(ctx context.Context, t *Thesis, m *polymarket.Market)
 			}
 		default:
 			inv.Kind = "news"
+		}
+		// A hand-picked stop on THIS market inside the volatility noise band
+		// is the mistake that sold the bottom. Drop it before it can compile
+		// into a CROSS_BELOW exit; the auto stop (if any) is the only level
+		// inside the band.
+		if inv.Kind == "price" {
+			if reason := t.stopDropReason(&inv, side); reason != "" {
+				t.Flags = append(t.Flags, "dropped a red-team stop on this market: "+reason)
+				continue
+			}
 		}
 		t.Invalidations = append(t.Invalidations, inv)
 	}

@@ -77,12 +77,20 @@ type LegSpec struct {
 // ExitSpec triggers on the leg's own market. ClosePct is the share of the
 // remaining position to close (default 100). Op defaults by role and side:
 // take-profit is "above" for YES/LONG legs and "below" for SHORT legs.
-// Threshold 0 on a Polymarket leg means "auto": Miramarket's meaningful
-// floor rule from the current price (take-profit (p+1)/2, stop p/2).
+//
+// Threshold 0 on a Polymarket take-profit still means "auto": Miramarket's
+// (p+1)/2 floor rule from the current price. A zero-threshold STOP is no
+// longer manufactured: without an explicit threshold it emits no stop at all,
+// because p/2 is an arbitrary level that sits inside the noise band on a
+// volatile contract. Set AutoFloor to opt back into the old p/2 behaviour.
 type ExitSpec struct {
 	Op        string  `json:"op,omitempty"`
 	Threshold float64 `json:"threshold"`
 	ClosePct  float64 `json:"close_pct,omitempty"`
+	// AutoFloor opts into Miramarket's p/2 floor rule when Threshold is 0 on
+	// a Polymarket stop. It is deliberately off by default: a stop has to be
+	// justified by volatility, not by the entry price.
+	AutoFloor bool `json:"auto_floor,omitempty"`
 }
 
 // ResolvedMarket is what a Resolver returns for (venue, market, outcome).
@@ -478,7 +486,14 @@ func (c *compiler) position(l LegSpec, m *ResolvedMarket, level int, alloc float
 		}
 		return c.condition(CondSpec{Venue: m.Venue, Market: l.Market, Outcome: l.Outcome, Signal: priceSignal(m), Op: op, Threshold: th}, lvl)
 	}
-	others := l.StopLoss != nil || l.TimeExit != nil || len(l.ExitWhen) > 0
+	// A Polymarket stop with no explicit threshold is not a stop. The old
+	// p/2 floor rule manufactured a level inside the noise band on a volatile
+	// contract; callers that really want it must say so with AutoFloor.
+	stop := l.StopLoss
+	if stop != nil && stop.Threshold == 0 && m.Venue == VenuePolymarket && !stop.AutoFloor {
+		stop = nil
+	}
+	others := stop != nil || l.TimeExit != nil || len(l.ExitWhen) > 0
 
 	// Stage k: siblings [TP_k, SL, time exit, exit_when…] hang off `holder`
 	// (the BUY or the HOLD carrying the remaining position).
@@ -516,8 +531,8 @@ func (c *compiler) position(l LegSpec, m *ResolvedMarket, level int, alloc float
 				}
 			}
 		}
-		if l.StopLoss != nil {
-			cond, err := exitCond(*l.StopLoss, slOp, lvl)
+		if stop != nil {
+			cond, err := exitCond(*stop, slOp, lvl)
 			if err != nil {
 				return "", fmt.Errorf("stop_loss: %w", err)
 			}
@@ -547,7 +562,9 @@ func (c *compiler) position(l LegSpec, m *ResolvedMarket, level int, alloc float
 	return buy, nil
 }
 
-// floorThreshold is Miramarket's meaningfulProbabilityFloor.
+// floorThreshold is Miramarket's meaningfulProbabilityFloor. A stop reaches
+// it only through ExitSpec.AutoFloor; take-profits still use it for a zero
+// threshold.
 func floorThreshold(p float64, above bool) float64 {
 	raw := p / 2
 	if above {

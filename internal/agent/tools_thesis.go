@@ -78,7 +78,7 @@ func (a *Agent) thesisPipeline(c *Call) *thesis.Pipeline {
 			if !ok {
 				return thesis.VolInput{}, false
 			}
-			return thesis.VolInput{P: br.P, Vol: br.Vol, Source: br.VolSource, Note: br.VolNote}, true
+			return thesis.VolInput{P: br.P, Kind: br.Kind, Vol: br.Vol, Source: br.VolSource, Note: br.VolNote}, true
 		},
 		Resolve: func(ctx context.Context, ref string) (*polymarket.Market, error) {
 			m, _, err := a.d.Markets.FindPolymarket(ctx, ref)
@@ -194,8 +194,8 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 	emitThesis(c, t)
 	out := map[string]any{"shown_to_user": true, "thesis_id": t.ID, "status": t.Status, "claim": t.Claim, "question": t.Question,
 		"resolution": t.Resolution, "reference_class": t.ReferenceClass, "base_rate": t.BaseRate,
-		"p_blind": t.PBlind, "p_llm_raw": t.PLLMRaw, "p_det": t.PDet, "realized_vol": t.Vol, "vol_source": t.VolSource, "vol_note": t.VolNote, "anchor": t.Anchor, "clamped": t.Clamped,
-		"p_extremized": t.PExt, "samples_iqr": t.IQR, "p_market": t.PMarket, "blend_weight_on_model": t.BlendWeight, "p_blend": t.PBlend,
+		"p_blind": t.PBlind, "p_llm_raw": t.PLLMRaw, "p_det": t.PDet, "realized_vol": t.Vol, "vol_source": t.VolSource, "vol_note": t.VolNote, "barrier_kind": t.BarrierKind, "anchor": t.Anchor, "clamped": t.Clamped,
+		"p_extremized": t.PExt, "samples_iqr": t.IQR, "p_market": t.PMarket, "spread": t.Spread, "blend_weight_on_model": t.BlendWeight, "p_blend": t.PBlend,
 		"ask_yes": t.AskYes, "ask_no": t.AskNo, "fee": feeNote, "fee_per_side": t.FeeSide, "fee_source": t.FeeSource,
 		"side": t.Side, "edge_yes": t.EdgeYes, "edge_no": t.EdgeNo, "edge": t.Edge,
 		"edge_cents": t.EdgeCents, "edge_roi": t.EdgeROI, "min_edge_cents": t.MinEdgeCents, "min_edge_roi": t.MinEdgeROI,

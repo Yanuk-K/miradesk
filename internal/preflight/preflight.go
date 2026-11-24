@@ -91,6 +91,9 @@ type Leg struct {
 	FundingAPR  float64 `json:"funding_apr_pct,omitempty"`
 	EndDate     string  `json:"end_date,omitempty"`
 	Exits       string  `json:"exits"` // e.g. "take-profit, stop", "none (held to resolution)"
+	// StopLevel is the threshold of the nearest downside exit on this leg's
+	// own market, when one exists.
+	StopLevel float64 `json:"stop_level,omitempty"`
 }
 
 type Report struct {
@@ -390,6 +393,13 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 			}
 			spend := leg.CapitalUSD * (1 - fee)
 			w := walkUSD(levels(b.Asks), spend)
+			// A stop inside the spread's own noise band will sell the
+			// bottom. This is a warning, never a rejection: holding to
+			// resolution is a legitimate choice.
+			if lvl, ok := stopLevel(s, nodes, n.NodeID, m.TokenID, short); ok {
+				leg.StopLevel = lvl
+				tightStopChecks(add, &leg, n.NodeID, b.Spread, b.Mid, lvl, short)
+			}
 			fillChecks(add, &leg, w, b.Mid, n.NodeID)
 			if w.Avg > 0 {
 				leg.Shares = round(w.Qty, 4)
@@ -811,6 +821,82 @@ func describeExits(s *strategy.Strategy, nodes map[string]*strategy.Node, buy, t
 		out += " (no stop)"
 	}
 	return out
+}
+
+// stopLevel finds the nearest downside exit on a leg's own token among the
+// conditions directly downstream of its BUY. For a long that is the highest
+// CROSS_BELOW threshold; for a short the lowest CROSS_ABOVE. It deliberately
+// does not descend into later stages: a stop raised after a partial
+// take-profit applies to the remaining position, not to the initial BUY at
+// today's mid.
+func stopLevel(s *strategy.Strategy, nodes map[string]*strategy.Node, buy, token string, short bool) (float64, bool) {
+	var level float64
+	found := false
+	take := func(th float64) {
+		if th <= 0 {
+			return
+		}
+		if !found || (short && th < level) || (!short && th > level) {
+			level, found = th, true
+		}
+	}
+	for _, cid := range s.Next(buy) {
+		c := nodes[cid]
+		if c == nil || c.Condition == nil {
+			continue
+		}
+		cc := c.Condition
+		// Only a condition whose group actually sells is a stop. A
+		// CROSS_BELOW on the same token that feeds another BUY is an
+		// entry ladder, not a downside exit.
+		closes := false
+		if g := s.GroupFor(cid); g != nil {
+			for _, aid := range g.ActionNodeIDs {
+				if an := nodes[aid]; an != nil && an.Action != nil &&
+					(an.Action.ActionType == strategy.ActToWallet || an.Action.ActionType == strategy.ActSell) {
+					closes = true
+					break
+				}
+			}
+		}
+		if !closes || (cc.Signal != strategy.SigProbability && cc.Signal != strategy.SigPriceUSD) || cc.Watch.TokenID != token {
+			continue
+		}
+		up := cc.Trigger == "CROSS_ABOVE"
+		if up == short { // adverse direction for this side
+			take(cc.Threshold)
+		}
+	}
+	return level, found
+}
+
+// tightStopChecks warns when a Polymarket stop is inside the spread's noise
+// band: within max(2·spread, 0.05) of mid, or on a book whose spread is at
+// least 5 cents. It never fails the strategy; holding to resolution is a
+// legitimate answer to a noisy book.
+func tightStopChecks(add func(level, code, node, title, detail string), leg *Leg, node string, spread, mid, stop float64, short bool) {
+	if mid <= 0 || stop <= 0 {
+		return
+	}
+	if spread < 0 {
+		spread = 0
+	}
+	dist := mid - stop
+	if short {
+		dist = stop - mid
+	}
+	if dist <= 0 {
+		// A stop already on the wrong side of mid is the "already true"
+		// check's problem, not a tight-stop warning.
+		return
+	}
+	band := math.Max(2*spread, 0.05)
+	if spread < 0.05 && dist > band {
+		return
+	}
+	add(Warn, "tight_stop", node, "Stop sits inside the noise band",
+		fmt.Sprintf("%s: mid %.3f, stop %.3f, spread %.3f. A stop within max(2×spread, 0.05) of mid (or any stop on a book with a 5c+ spread) is likely to fire on noise and sell the bottom; hold to resolution or place the stop outside the band.",
+			leg.Label, mid, stop, spread))
 }
 
 func exitChecks(add func(level, code, node, title, detail string), leg *Leg, node, venue string) {

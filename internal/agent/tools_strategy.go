@@ -29,7 +29,7 @@ const condSpecSchema = `{"type":"object","properties":{
  "at":{"type":"string","description":"RFC3339 time for at_time"}},
  "required":["venue","market","signal"]}`
 
-const exitSchema = `{"type":"object","properties":{"op":{"type":"string","enum":["above","below"]},"threshold":{"type":"number"},"close_pct":{"type":"number","description":"% of remaining position to close (default 100)"}},"required":["threshold"]}`
+const exitSchema = `{"type":"object","properties":{"op":{"type":"string","enum":["above","below"]},"threshold":{"type":"number"},"close_pct":{"type":"number","description":"% of remaining position to close (default 100)"},"auto_floor":{"type":"boolean","description":"Opt into the old floor rule when threshold is 0: p/2 for a stop, (p+1)/2 for a take-profit. Off by default for stops."}},"required":["threshold"]}`
 
 var legSchema = `{"type":"object","properties":{
    "venue":{"type":"string","enum":["polymarket","hyperliquid","base_stocks"]},
@@ -39,7 +39,7 @@ var legSchema = `{"type":"object","properties":{
    "leverage":{"type":"integer","description":"Hyperliquid only, 1-50 (clamped to the coin's max)"},
    "entry_tiers":{"type":"array","description":"Entry ladder on the leg's own market: buy pct% of the leg's capital each time it crosses a level (in order). Omit to buy immediately.","items":{"type":"object","properties":{"op":{"type":"string","enum":["above","below"]},"threshold":{"type":"number"},"pct":{"type":"number"}},"required":["op","threshold","pct"]}},
    "take_profits":{"type":"array","description":"Ordered tiers on the leg's own market. Defaults: op=above for Yes/LONG, below for SHORT. Polymarket threshold 0 = auto floor rule ((p+1)/2)","items":` + exitSchema + `},
-   "stop_loss":` + exitSchema + `,
+   "stop_loss":{"type":"object","description":"Downside exit on the leg's own market. A zero threshold emits NO stop unless auto_floor is set: never manufacture p/2. Put the level outside the noise band, or omit it and hold to resolution.","properties":{"op":{"type":"string","enum":["above","below"]},"threshold":{"type":"number"},"close_pct":{"type":"number"},"auto_floor":{"type":"boolean"}},"required":["threshold"]},
    "time_exit":` + condSpecSchema + `,
    "exit_when":{"type":"array","description":"Extra exits on ANY market that close the whole remaining position (thesis-break exits, e.g. a driver market crossing a level)","items":` + condSpecSchema + `}},
   "required":["venue","market","outcome"]}`

@@ -52,6 +52,34 @@ func TestCompileTPSL(t *testing.T) {
 	}
 }
 
+func TestZeroStopIsNotManufactured(t *testing.T) {
+	// A zero-threshold Polymarket stop used to become p/2 silently. It now
+	// emits no stop at all: the author must supply a level or omit the stop.
+	s := mustCompile(t, Spec{Name: "no stop", PrincipalUSD: 50, Legs: []LegSpec{{
+		Venue: "polymarket", Market: "x", Outcome: "YES",
+		StopLoss: &ExitSpec{Threshold: 0},
+	}}})
+	if got := len(s.Next(s.RootNodeID)); got != 0 {
+		t.Fatalf("zero stop manufactured %d exit condition(s)", got)
+	}
+	if len(s.Nodes) != 1 || s.Nodes[0].Action == nil || s.Nodes[0].Action.ActionType != ActBuy {
+		t.Fatalf("expected a bare BUY, got %+v", s.Nodes)
+	}
+
+	// The old rule is still available, but only when explicitly asked for.
+	s = mustCompile(t, Spec{Name: "auto stop", PrincipalUSD: 50, Legs: []LegSpec{{
+		Venue: "polymarket", Market: "x", Outcome: "YES",
+		StopLoss: &ExitSpec{Threshold: 0, AutoFloor: true},
+	}}})
+	next := s.Next(s.RootNodeID)
+	if len(next) != 1 {
+		t.Fatalf("opt-in stop should emit one condition, got %d", len(next))
+	}
+	if got := s.NodeMap()[next[0]].Condition.Threshold; got != 0.21 { // 0.42 / 2
+		t.Fatalf("opt-in floor stop = %v, want 0.21", got)
+	}
+}
+
 func TestCompileLadderPerpWithGate(t *testing.T) {
 	s := mustCompile(t, Spec{Name: "eth short on pm", PrincipalUSD: 200,
 		EntryConditions: []CondSpec{{Venue: "polymarket", Market: "x", Outcome: "YES", Signal: "probability", Op: "above", Threshold: 70}},
