@@ -32,6 +32,18 @@ type BarrierResult struct {
 // IsTouchKind reports whether a price question needs an intrabar wick.
 func IsTouchKind(kind string) bool { return kind == "touch_up" || kind == "touch_down" }
 
+// BarrierKind classifies a question's barrier shape from its wording alone:
+// touch_up/touch_down for an intrabar wick, above/below for a settlement
+// price, and "" when the wording names neither. It needs no spot or strike, so
+// a post policy can decide whether a leg is a touch before it has a price. The
+// direction of an ambiguous "hit $X" is resolved as an upward touch; callers
+// that only need IsTouchKind care that it is a touch at all.
+func BarrierKind(question string) string {
+	q := strings.ToLower(question)
+	strike, sign, _ := parseStrike(q)
+	return barrierKind(q, 0, strike, sign)
+}
+
 // BarrierProb prices a threshold question. closeVol is the 30-day annualized
 // realized volatility. atrDaily is the ATR as a fraction of spot per day
 // (0.0416 = 4.16%/day), computed from daily bars.

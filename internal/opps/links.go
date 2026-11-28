@@ -319,10 +319,10 @@ func LogicalArb(p PMPair, lb links.Label, fee float64, now time.Time) *Opportuni
 	}
 	A, B := p.A, p.B
 	yes := func(m *polymarket.Market) Leg {
-		return Leg{MarketID: m.ID, Question: m.Question, Outcome: m.Outcomes[0], Price: m.BestAsk, TokenID: m.TokenIDs[0]}
+		return marketLeg(m, 0, m.BestAsk)
 	}
 	no := func(m *polymarket.Market) Leg {
-		return Leg{MarketID: m.ID, Question: m.Question, Outcome: m.Outcomes[1], Price: 1 - m.BestBid, TokenID: m.TokenIDs[1]}
+		return marketLeg(m, 1, 1-m.BestBid)
 	}
 	var options [][]Leg
 	switch lb.Relation {

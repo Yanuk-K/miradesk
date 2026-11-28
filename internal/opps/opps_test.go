@@ -372,3 +372,16 @@ func TestThresholdModelMarkets(t *testing.T) {
 		t.Logf("%s: p_det=%.6f (barrier %s %.0f); 2x clamp=%.6f, 0.5x clamp=%.6f", c.name, p, kind, strike, math.Min(2*p, 0.995), p*0.5)
 	}
 }
+
+// Only a multi-leg basket is held to settlement; a single-leg carry stays
+// directional and keeps the compiler's default take-profit.
+func TestBasketSpecHoldsOnlyMultiLegBaskets(t *testing.T) {
+	one := basketSpec("Carry: one leg", []Leg{{MarketID: "1", Outcome: "Yes", Price: 0.6}}, 10)
+	if one == nil || len(one.Legs) != 1 || one.Legs[0].HoldToResolution {
+		t.Fatalf("a single-leg carry must not be held to resolution: %+v", one)
+	}
+	two := basketSpec("Arb: two legs", []Leg{{MarketID: "1", Outcome: "Yes", Price: 0.6}, {MarketID: "1", Outcome: "No", Price: 0.4}}, 10)
+	if two == nil || len(two.Legs) != 2 || !two.Legs[0].HoldToResolution || !two.Legs[1].HoldToResolution {
+		t.Fatalf("a multi-leg basket must be held to resolution: %+v", two)
+	}
+}

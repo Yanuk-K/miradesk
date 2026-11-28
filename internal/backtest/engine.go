@@ -193,16 +193,43 @@ type position struct {
 	short   bool
 	qty     float64
 	entry   float64
-	margin  float64 // cost basis (USD committed)
+	margin  float64 // capital committed (Hyperliquid: margin after the fee; Polymarket: the cash spend, fee included)
 	lev     float64
 	funding float64
-	closed  bool
-	liquid  bool
-	parent  *position
-	opened  int64 // bar time of the entry fill; earlier intrabar moves never apply
+	// entryFee is the taker fee paid on entry. It is part of the cost basis
+	// ROI_PCT measures (margin + entryFee on Hyperliquid); Polymarket's fee is
+	// already inside margin, so it stays 0 there and the cost is margin.
+	entryFee  float64
+	closed    bool
+	liquid    bool
+	parent    *position
+	opened    int64 // time of the entry fill; earlier intrabar moves never apply
+	openedBar int64 // bar the entry filled in: ROI_PCT never fires on that bar
 	// size snapshot taken when a decision group fires, so sibling actions
 	// partition the same base (SPLIT_100 of 50/50 = two equal halves)
-	snapQty, snapMargin, snapFunding float64
+	snapQty, snapMargin, snapFunding, snapEntryFee float64
+}
+
+// costBasis is what the position cost: the margin plus the entry fee that
+// margin does not already include.
+func (p *position) costBasis() float64 { return p.margin + p.entryFee }
+
+// priceForROI is the price at which the position's equity is roiPct above its
+// cost. It inverts value(): a Polymarket share is worth its price, and a perp
+// moves one-for-one with the mark, so both are linear.
+func (p *position) priceForROI(cost, roiPct float64) float64 {
+	if p.qty <= 0 || cost <= 0 {
+		return 0
+	}
+	target := cost * (1 + roiPct/100)
+	if p.venue == strategy.VenueHyperliquid {
+		dir := 1.0
+		if p.short {
+			dir = -1
+		}
+		return p.entry + dir*(target-p.margin+p.funding)/p.qty
+	}
+	return target / p.qty
 }
 
 // liqPrice is the mark at which equity falls to maintenance margin.
@@ -217,7 +244,7 @@ func (p *position) liqPrice(mmr float64) float64 {
 }
 
 func (p *position) snapshot() {
-	p.snapQty, p.snapMargin, p.snapFunding = p.qty, p.margin, p.funding
+	p.snapQty, p.snapMargin, p.snapFunding, p.snapEntryFee = p.qty, p.margin, p.funding, p.entryFee
 }
 
 // a live position slice has no children holding it
@@ -445,7 +472,9 @@ func (sm *sim) arm(condID, raceKey string, t int64, cash float64, pos *position)
 		sm.raceCash[raceKey] = cash
 		sm.idle += cash
 	}
-	// CROSS_* fire immediately if already true when armed.
+	// CROSS_* fire immediately if already true when armed. An ROI take-profit
+	// cannot: isTrue rejects it on the bar that opened the position, so the
+	// fill that arms it never triggers it.
 	if sm.isTrue(a, t, -1, nil) {
 		sm.fire(a, t, "already true when armed", 0)
 	}
@@ -465,8 +494,34 @@ func (sm *sim) isTrue(a *armed, t int64, _ int, fillOut *float64) bool {
 	case strategy.SigResolution:
 		m := sm.d.Meta[c.Watch.MarketID]
 		return m != nil && m.Resolved && m.ResolvedAt > 0 && t >= m.ResolvedAt
-	case strategy.SigProbability, strategy.SigPriceUSD:
-		se := sm.d.Series[c.Watch.TokenID]
+	case strategy.SigProbability, strategy.SigPriceUSD, strategy.SigROI:
+		token := c.Watch.TokenID
+		above := c.Trigger == "CROSS_ABOVE"
+		thr := c.Threshold
+		if c.Signal == strategy.SigROI {
+			// ROI is a percent of the open position's own cost, never a price
+			// to watch: there is nothing to measure before a position exists.
+			p := a.pos
+			if p == nil || p.closed || p.qty <= 0 {
+				return false
+			}
+			// Never on the bar that opened the position. arm() evaluates a
+			// new condition immediately, and reads bar closes (and, for a
+			// maker fill, a high that can predate the print), so a bar that
+			// touched the target and closed past it would otherwise "take
+			// profit" during the very fill that opened the trade.
+			if t <= p.openedBar {
+				return false
+			}
+			thr = p.priceForROI(p.costBasis(), c.Threshold)
+			if thr <= 0 || math.IsNaN(thr) || math.IsInf(thr, 0) {
+				return false
+			}
+			// Profit rises with the price for a long and falls for a short.
+			above = above != p.short
+			token = p.token
+		}
+		se := sm.d.Series[token]
 		if se == nil {
 			return false
 		}
@@ -474,8 +529,6 @@ func (sm *sim) isTrue(a *armed, t int64, _ int, fillOut *float64) bool {
 		if i < 0 {
 			return false
 		}
-		above := c.Trigger == "CROSS_ABOVE"
-		thr := c.Threshold
 		// A condition armed before this bar triggers when the bar touches
 		// the level; it fills at the level, or at the open on a gap.
 		if se.T[i] == t && se.High != nil && t > a.armedAt {
@@ -632,7 +685,7 @@ func (sm *sim) fillResting(t int64) {
 		if f.At > 0 {
 			fillT = f.At / 1000
 		}
-		sm.applyMakerFill(ro, f, fillT)
+		sm.applyMakerFill(ro, f, fillT, t)
 	}
 	kept := sm.resting[:0]
 	for _, ro := range sm.resting {
@@ -643,7 +696,7 @@ func (sm *sim) fillResting(t int64) {
 	sm.resting = kept
 }
 
-func (sm *sim) applyMakerFill(ro *restingOrder, f Fill, fillT int64) {
+func (sm *sim) applyMakerFill(ro *restingOrder, f Fill, fillT, bar int64) {
 	if ro.pos != nil && ro.pos.closed {
 		ro.cancelled = true
 		return
@@ -652,7 +705,7 @@ func (sm *sim) applyMakerFill(ro *restingOrder, f Fill, fillT int64) {
 	sm.wallet -= used
 	if ro.pos == nil {
 		ro.pos = &position{venue: ro.venue, token: ro.token, label: ro.label, short: ro.short,
-			entry: ro.price, margin: used, qty: f.Qty, lev: ro.lev, opened: fillT}
+			entry: ro.price, margin: used, qty: f.Qty, lev: ro.lev, opened: fillT, openedBar: bar}
 		sm.live = append(sm.live, ro.pos)
 	} else {
 		ro.pos.qty += f.Qty
@@ -802,11 +855,16 @@ func (sm *sim) execAction(n *strategy.Node, t int64, cash float64, up *position,
 				return
 			}
 		}
-		pos := &position{venue: venue, token: m.TokenID, label: sm.label(m.TokenID), short: short, entry: fill, lev: lev, opened: t}
+		pos := &position{venue: venue, token: m.TokenID, label: sm.label(m.TokenID), short: short, entry: fill, lev: lev, opened: t, openedBar: t}
 		if venue == strategy.VenueHyperliquid {
+			// margin is the capital left after the fee; the fee is part of
+			// what the position cost, so ROI is measured on margin + entryFee.
 			pos.margin = cash - fee
+			pos.entryFee = fee
 			pos.qty = (pos.margin * lev) / fill
 		} else {
+			// Polymarket's fee is taken as fewer shares, so the cash spend
+			// (margin) already includes it: no separate entryFee.
 			pos.margin = cash
 			pos.qty = (cash - fee) / fill
 		}
@@ -854,13 +912,15 @@ func (sm *sim) slice(p *position, frac float64) *position {
 	if p.snapQty == 0 {
 		p.snapshot()
 	}
-	ch := &position{venue: p.venue, token: p.token, label: p.label, short: p.short, entry: p.entry, lev: p.lev, parent: p, opened: p.opened}
+	ch := &position{venue: p.venue, token: p.token, label: p.label, short: p.short, entry: p.entry, lev: p.lev, parent: p, opened: p.opened, openedBar: p.openedBar}
 	ch.qty = math.Min(p.snapQty*frac, p.qty)
 	ch.margin = p.snapMargin * frac
 	ch.funding = p.snapFunding * frac
+	ch.entryFee = p.snapEntryFee * frac
 	p.qty -= ch.qty
 	p.margin -= ch.margin
 	p.funding -= ch.funding
+	p.entryFee -= ch.entryFee
 	if p.qty <= p.snapQty*1e-9 {
 		p.closed = true
 		sm.dropLive(p)

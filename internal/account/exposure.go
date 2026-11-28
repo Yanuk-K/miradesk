@@ -77,7 +77,8 @@ func parseEnd(s string) (time.Time, bool) {
 	if s == "" {
 		return time.Time{}, false
 	}
-	for _, layout := range []string{time.RFC3339, time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02"} {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05-07:00:00", "2006-01-02 15:04:05-07:00:00",
+		"2006-01-02 15:04:05-07:00", "2006-01-02 15:04:05-07", "2006-01-02 15:04:05", "2006-01-02"} {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t, true
 		}
@@ -86,14 +87,53 @@ func parseEnd(s string) (time.Time, bool) {
 }
 
 // PostLeg is one BUY leg a caller is about to post. Market is only for the
-// reason line; Underlying and EndDate drive the rule. UnderlyingNote carries
-// the derivation failure so the refusal can say what could not be classified.
+// reason line; Underlying and EndDate drive the exposure rule. UnderlyingNote
+// carries the derivation failure so the refusal can say what could not be
+// classified.
+//
+// The Polymarket fields are the metadata the class policy needs. They are
+// populated from the venue's own market row; a caller that cannot read them
+// sets MetaErr so the policy fails closed instead of guessing.
 type PostLeg struct {
 	Market         string `json:"market,omitempty"`
 	Venue          string `json:"venue,omitempty"`
 	Underlying     string `json:"underlying,omitempty"`
 	UnderlyingNote string `json:"underlying_note,omitempty"`
 	EndDate        string `json:"end_date,omitempty"`
+
+	// Polymarket identity and quote. TokenID is the bought token; Prices and
+	// TokenIDs are parallel arrays in the market's own order. The policy
+	// resolves the bought outcome by TokenID, never by Prices[0].
+	MarketID string    `json:"market_id,omitempty"`
+	EventID  string    `json:"event_id,omitempty"`
+	Outcome  string    `json:"outcome,omitempty"`
+	TokenID  string    `json:"token_id,omitempty"`
+	Outcomes []string  `json:"outcomes,omitempty"`
+	TokenIDs []string  `json:"token_ids,omitempty"`
+	Prices   []float64 `json:"prices,omitempty"`
+
+	// Basket context: Basket is set by CheckPolicy/ClassifyLegs from the
+	// whole post, GroupID is the SPLIT_100 decision group a BUY belongs to,
+	// and HoldToResolution is the compiled basket marker.
+	Basket           bool   `json:"basket,omitempty"`
+	GroupID          string `json:"group_id,omitempty"`
+	HoldToResolution bool   `json:"hold_to_resolution,omitempty"`
+	NegRisk          bool   `json:"neg_risk,omitempty"`
+
+	// IsTouch is the wording's barrier shape (touch_up/touch_down). It is
+	// separate from the price test: a cheap favourite-shaped touch is still
+	// the paused class.
+	IsTouch bool `json:"is_touch,omitempty"`
+
+	// UMA resolution state. UMAProposedIndex is 0-based and -1 when unknown;
+	// settlement carry is exempt only when the bought index is the proposed
+	// one.
+	UMAStatus        string `json:"uma_status,omitempty"`
+	UMAProposedIndex int    `json:"uma_proposed_index"`
+
+	// MetaErr is a lookup failure the policy must treat as "class check
+	// unavailable", never as "not short-dated".
+	MetaErr string `json:"meta_error,omitempty"`
 }
 
 // PostLegDecision is what happened to one leg.

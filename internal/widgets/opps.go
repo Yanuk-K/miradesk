@@ -33,7 +33,7 @@ func (s *Server) oppDefs() []*Def {
 				{Name: "status", Value: "new", Label: "Show", Type: "text", Options: opts("New=new", "All=all", "Forecast=forecast", "Dismissed=dismissed", "Expired=expired")},
 				{Name: "min_score", Value: 0, Label: "Min score", Type: "number"}, groupParam("opp_id", "")},
 			Data: cols(col("title", "Opportunity", "text", append([]any{"pinned", "left", "width", 420}, sendToAgent("Investigate opportunity {id} ({title}). Check it against live prices and the resolution rules; if it's a lead rather than an arbitrage, run thesis_forecast with opportunity_id={id}. Tell me whether it's worth acting on.")...)...),
-				col("kind", "Kind", "text"), col("subject", "Subject", "text"), col("underlying", "Underlying", "text"), col("score", "Score", "number"), col("edge", "Edge", "number", "renderFn", "greenRed"),
+				col("kind", "Kind", "text"), col("edge_class", "Edge Class", "text"), col("subject", "Subject", "text"), col("underlying", "Underlying", "text"), col("score", "Score", "number"), col("edge", "Edge", "number", "renderFn", "greenRed"),
 				col("return_pct", "Return %", "number", "renderFn", "greenRed"), col("days_left", "Days", "number"), col("status", "Status", "text"),
 				col("thesis", "Thesis", "text"), col("note", "Note", "text", "width", 220), col("updated", "Seen", "dateString"),
 				col("id", "ID", "text", groupBy("opp_id", "id")...)),

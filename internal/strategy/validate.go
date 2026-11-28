@@ -153,17 +153,37 @@ func Validate(s *Strategy) Report {
 	// ROI_PCT is priced from the fill of the BUY it is chained under. A graph
 	// with no BUY above it has nothing to measure, so reject it rather than
 	// accepting a condition the runtime would arm against an absent position.
+	// The parent map follows the runtime's two edge kinds: ACTION -next->
+	// CONDITION (edges) and CONDITION -met-> ACTION (decision groups), so a
+	// BUY → COND → HOLD → COND(ROI_PCT) ladder is understood.
 	parents := map[string][]string{}
 	for _, ed := range s.Edges {
 		parents[ed.ToNodeID] = append(parents[ed.ToNodeID], ed.FromNodeID)
+	}
+	for _, g := range s.DecisionGroups {
+		for _, aid := range g.ActionNodeIDs {
+			parents[aid] = append(parents[aid], g.ConditionNodeID)
+		}
 	}
 	for i := range s.Nodes {
 		n := &s.Nodes[i]
 		if n.Type != "CONDITION" || n.Condition == nil || !usesROI(n.Condition) {
 			continue
 		}
-		if !hasBUYAbove(n.NodeID, nodes, parents) {
+		buy := buyAbove(n.NodeID, nodes, parents)
+		if buy == nil {
 			e("Condition %s uses ROI_PCT but has no BUY above it: ROI_PCT is priced from the fill (cost + entry fee) of the BUY it is chained under. Move it under the BUY/position it measures, or use an absolute IMPLIED_PROBABILITY/PRICE_USD threshold.", n.NodeID)
+			continue
+		}
+		// ROI_PCT measures the position that BUY opened, so it has to watch
+		// the same token: a percent of a different market's cost is meaningless.
+		if m := buy.Action.Target.Market; m != nil && m.TokenID != "" {
+			conds := append([]*Condition{n.Condition}, condPtrs(n.Condition.Conjuncts)...)
+			for _, c := range conds {
+				if c.Signal == SigROI && c.Watch.TokenID != "" && c.Watch.TokenID != m.TokenID {
+					e("Condition %s ROI_PCT watches token %q but the BUY above it buys %q: ROI_PCT must watch the position's own market.", n.NodeID, c.Watch.TokenID, m.TokenID)
+				}
+			}
 		}
 	}
 
@@ -275,11 +295,14 @@ func validateConjunct(id string, c *Condition, label string, e, w func(string, .
 	}
 	if c.Signal == SigROI {
 		// A signed percent: +20 takes 20% profit, -15 is a 15% stop. Zero is
-		// not an exit; it would fire immediately in either direction.
+		// not an exit; it would fire immediately in either direction, and a
+		// trigger that crosses the wrong way can never fire at all — both are
+		// rejections, not warnings, because a graph that carries one looks
+		// protected and is not.
 		if c.Threshold == 0 {
-			w("Condition %s %s ROI_PCT threshold is 0%%; it fires as soon as the position is marked, so it is not a usable take-profit or stop.", id, label)
+			e("Condition %s %s ROI_PCT threshold is 0%%; it fires as soon as the position is marked, so it is not a usable take-profit or stop.", id, label)
 		} else if c.Trigger == "CROSS_ABOVE" && c.Threshold < 0 || c.Trigger == "CROSS_BELOW" && c.Threshold > 0 {
-			w("Condition %s %s ROI_PCT is signed: a positive threshold is a take-profit (CROSS_ABOVE) and a negative one a stop (CROSS_BELOW); this trigger/threshold combination crosses the wrong way.", id, label)
+			e("Condition %s %s ROI_PCT is signed: a positive threshold is a take-profit (CROSS_ABOVE) and a negative one a stop (CROSS_BELOW); this trigger/threshold combination crosses the wrong way, so it would fire at once or never at all.", id, label)
 		}
 	}
 	if isStock && c.Watch.TokenID != "" {
@@ -658,9 +681,21 @@ func usesROI(c *Condition) bool {
 	return false
 }
 
-// hasBUYAbove walks the incoming edges from a condition and reports whether
-// any action ancestor is a BUY. That BUY's fill is what prices ROI_PCT.
-func hasBUYAbove(id string, nodes map[string]*Node, parents map[string][]string) bool {
+func condPtrs(cs []Condition) []*Condition {
+	out := make([]*Condition, len(cs))
+	for i := range cs {
+		out[i] = &cs[i]
+	}
+	return out
+}
+
+// buyAbove walks the incoming edges from a condition and returns the nearest
+// BUY ancestor. That BUY's fill is what prices ROI_PCT.
+//
+// The walk stops at SELL_MARKET_OUTCOME / MOVE_TO_WALLET: below those the
+// position has already been sold, so a BUY further up is not what the
+// condition measures.
+func buyAbove(id string, nodes map[string]*Node, parents map[string][]string) *Node {
 	seen := map[string]bool{}
 	stack := append([]string(nil), parents[id]...)
 	for len(stack) > 0 {
@@ -674,10 +709,15 @@ func hasBUYAbove(id string, nodes map[string]*Node, parents map[string][]string)
 		if n == nil {
 			continue
 		}
-		if n.Action != nil && n.Action.ActionType == ActBuy {
-			return true
+		if n.Action != nil {
+			switch n.Action.ActionType {
+			case ActBuy:
+				return n
+			case ActSell, ActToWallet:
+				continue
+			}
 		}
 		stack = append(stack, parents[p]...)
 	}
-	return false
+	return nil
 }

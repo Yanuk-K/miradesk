@@ -2,8 +2,9 @@
 // is posted: it walks each BUY's order book for the capital that BUY would
 // receive (average and worst fill, slippage, unfilled size), checks spreads
 // and exit depth, order minimums, market state and timing, triggers that are
-// already true, missing exits or stops, leverage and liquidation distance,
-// funding, and what fees and slippage cost relative to the principal.
+// already true, missing take-profits, exits or stops, leverage and
+// liquidation distance, funding, and what fees and slippage cost relative to
+// the principal.
 //
 // Live data shows small principals lose most of their PnL to fees and
 // minimums; this catches that (and the other footguns) before posting.
@@ -335,6 +336,34 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 	byMarket := map[string]float64{}
 	entryCapital := 0.0
 	assumedFees := map[string]string{} // market id -> label, for markets billed the assumed rate
+	// Basket legs are bought together as one SPLIT_100 hedge (sum-to-one,
+	// ladders, logicals, basis). Closing one leg early unhedges the trade and
+	// pays an exit spread that eats its 1–3% edge, so the compiler marks those
+	// legs hold_to_resolution; in the graph that shows up as a BUY with no
+	// take-profit of its own in a group of simultaneous BUYs.
+	basketLegs := map[string]bool{}
+	for _, g := range s.DecisionGroups {
+		if g.Mode != "SPLIT_100" || len(g.ActionNodeIDs) < 2 {
+			continue
+		}
+		// Every action in the split must be a Polymarket BUY: a group with a
+		// HOLD/exit action is a ladder, not a basket, and a perp split is
+		// still directional.
+		allBuys := true
+		for _, aid := range g.ActionNodeIDs {
+			an := nodes[aid]
+			if an == nil || an.Action == nil || an.Action.ActionType != strategy.ActBuy ||
+				an.Action.Target.Venue != strategy.VenuePolymarket {
+				allBuys = false
+				break
+			}
+		}
+		if allBuys {
+			for _, aid := range g.ActionNodeIDs {
+				basketLegs[aid] = true
+			}
+		}
+	}
 	for _, n := range s.Nodes {
 		a := n.Action
 		if n.Type != "ACTION" || a == nil || a.ActionType != strategy.ActBuy || a.Target.Market == nil {
@@ -516,7 +545,24 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 			leg.FeeUSD = round(leg.NotionalUSD*fee*sides, 4)
 		}
 		leg.Exits = describeExits(s, nodes, n.NodeID, m.TokenID, a.Target.Venue, short)
-		exitChecks(add, &leg, n.NodeID, a.Target.Venue)
+		takeProfit := hasTakeProfit(s, nodes, n.NodeID, m.TokenID, short)
+		// Baskets are Polymarket arb books; a multi-perp split is still
+		// directional and still needs its take-profit.
+		exempt := a.Target.Venue == strategy.VenuePolymarket && basketLegs[n.NodeID]
+		if !exempt && !takeProfit && a.Target.Venue == strategy.VenuePolymarket {
+			// The compiler omits the default take-profit when the entry leaves
+			// less than 12% of headroom to the $1 payout. Both the live mid and
+			// the price the graph was compiled at can say so: using only the
+			// live mid would refuse a graph the compiler itself produced when
+			// the market moved across the boundary.
+			for _, px := range []float64{leg.Mid, m.CurrentPrice} {
+				if _, ok := strategy.DefaultROIPct(a.Target.Venue, px); !ok {
+					exempt = true
+					break
+				}
+			}
+		}
+		exitChecks(add, &leg, n.NodeID, a.Target.Venue, takeProfit, exempt)
 		rep.Legs = append(rep.Legs, leg)
 		slip := leg.NotionalUSD * (math.Max(leg.SlippageBps, 0) + math.Max(leg.ExitSlipBps, 0)) / 1e4
 		rep.CostUSD += leg.FeeUSD + slip
@@ -800,6 +846,20 @@ func describeExits(s *strategy.Strategy, nodes map[string]*strategy.Node, buy, t
 					kind = "stop"
 					stop = true
 				}
+			case strategy.SigROI:
+				// A signed percent of the position's own cost: positive takes
+				// profit, negative stops out. Naming the percent matters,
+				// because a bare "take-profit" hides how far away it is. An
+				// ROI on another token measures nothing of this position.
+				switch {
+				case cc.Watch.TokenID != token:
+					kind = "exit on another market"
+				case cc.Trigger == "CROSS_BELOW" || cc.Threshold < 0:
+					kind = fmt.Sprintf("stop %+g%%", cc.Threshold)
+					stop = true
+				default:
+					kind = fmt.Sprintf("take-profit %+g%%", cc.Threshold)
+				}
 			}
 			parts = append(parts, kind)
 			if g := s.GroupFor(cid); g != nil {
@@ -899,7 +959,87 @@ func tightStopChecks(add func(level, code, node, title, detail string), leg *Leg
 			leg.Label, mid, stop, spread))
 }
 
-func exitChecks(add func(level, code, node, title, detail string), leg *Leg, node, venue string) {
+// hasTakeProfit reports whether a BUY has a favourable exit on its own token:
+// a probability/price cross in the profit direction, or a positive ROI_PCT.
+// It walks the same chain describeExits does, so a take-profit under a later
+// HOLD stage (after a partial close) still counts.
+func hasTakeProfit(s *strategy.Strategy, nodes map[string]*strategy.Node, buy, token string, short bool) bool {
+	seen := map[string]bool{}
+	var walk func(action string, depth int) bool
+	walk = func(action string, depth int) bool {
+		if depth > 32 {
+			return false
+		}
+		for _, cid := range s.Next(action) {
+			if seen[cid] {
+				continue
+			}
+			seen[cid] = true
+			c := nodes[cid]
+			if c == nil || c.Condition == nil {
+				continue
+			}
+			g := s.GroupFor(cid)
+			if g == nil {
+				continue
+			}
+			// Only a group that actually sells takes profit. A HOLD-only
+			// group carves a slice off and keeps it open, and a group with no
+			// exit does not close anything at all.
+			closes := false
+			for _, aid := range g.ActionNodeIDs {
+				an := nodes[aid]
+				if an == nil || an.Action == nil {
+					continue
+				}
+				if an.Action.ActionType == strategy.ActToWallet || an.Action.ActionType == strategy.ActSell {
+					closes = true
+					break
+				}
+			}
+			if closes {
+				cc := c.Condition
+				switch cc.Signal {
+				case strategy.SigROI:
+					if cc.Watch.TokenID == token && cc.Trigger == "CROSS_ABOVE" && cc.Threshold > 0 {
+						return true
+					}
+				case strategy.SigProbability, strategy.SigPriceUSD:
+					// A taker exit on the leg's own token in the profit direction.
+					if cc.Watch.TokenID == token && (cc.Trigger == "CROSS_ABOVE") != short {
+						return true
+					}
+				}
+			}
+			for _, aid := range g.ActionNodeIDs {
+				an := nodes[aid]
+				if an == nil || an.Action == nil {
+					continue
+				}
+				// Do not walk past a sale (the position is gone) or into a
+				// nested BUY's own exits.
+				switch an.Action.ActionType {
+				case strategy.ActBuy, strategy.ActSell, strategy.ActToWallet:
+					continue
+				}
+				if walk(aid, depth+1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(buy, 0)
+}
+
+func exitChecks(add func(level, code, node, title, detail string), leg *Leg, node, venue string, takeProfit, exempt bool) {
+	// A position with no take-profit can only round-trip: the eth-1900 run
+	// reached +154% MFE and gave it all back because resolution was its only
+	// exit. This is a blocking check, not a warning.
+	if !takeProfit && !exempt {
+		add(Fail, "no_take_profit", node, "No take-profit: a winner can round-trip to a loss",
+			fmt.Sprintf("%s has no exit that locks in a gain, so its best run can go all the way back before resolution or before the strategy ends. Add a take-profit (%+.0f%% ROI on perps and stocks, +25%% on Polymarket), or set hold_to_resolution for a leg that is meant to settle.", leg.Label, 20.0))
+	}
 	switch {
 	case strings.HasPrefix(leg.Exits, "none"):
 		switch venue {

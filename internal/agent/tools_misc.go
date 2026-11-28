@@ -44,7 +44,7 @@ func miscTools() []*Tool {
 		},
 		{
 			Name: "miramarket_push", Label: "Posting to Miramarket",
-			Description: "Post a saved local strategy to the user's Miramarket account. By default it is imported as a DRAFT with `miramarket-cli post --no-start` (nothing executes; the user reviews and starts it in the Miramarket app). Only when the user has switched on Live in the MiraDesk agent dock does it start a REAL-MONEY run right away (unless the pre-flight fails, which keeps it a draft); the tool result says which happened. Only call when the user explicitly asks to push/upload/post the strategy. demo_run=true starts a simulated paper run, and only for demo strategies.",
+			Description: "Post a saved local strategy to the user's Miramarket account. By default it is imported as a DRAFT with `miramarket-cli post --no-start` (nothing executes; the user reviews and starts it in the Miramarket app). Only when the user has switched on Live in the MiraDesk agent dock does it start a REAL-MONEY run right away (unless the pre-flight fails, which keeps it a draft); a leg with no take-profit is refused outright (posted=false, gate=take_profit_required) and never reaches the venue, demo or live. A Polymarket leg in the paused short-dated touch/longshot class is also refused (posted=false, gate=class_calibration) until that class has at least 20 resolved, positively-skilled forecasts; do not retry it. The tool result says which happened. Only call when the user explicitly asks to push/upload/post the strategy. demo_run=true starts a simulated paper run, and only for demo strategies.",
 			Schema: schema([]string{"strategy_id"}, map[string]string{"strategy_id": "string|Local strategy id (stg_…)",
 				"demo_run": "boolean|For demo strategies only: also start a simulated paper run"}),
 			Handler: miramarketPush, Timeout: 120 * time.Second,
@@ -398,13 +398,47 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 	// open legs per underlying, never two in the same expiry family, and no
 	// unclassifiable underlying. A refusal is structured so the caller can
 	// journal why, and it never becomes a generic error or a silent skip.
-	exp := postExposure(c, ss.s, ss.labels)
+	exp, legs := postExposure(c, ss.s, ss.labels)
 	if !exp.Allowed {
 		return map[string]any{"posted": false, "allowed": false, "reason": exp.Reason, "exposure": exp}, nil
 	}
 	// X-ray the draft against today's books first; the result travels with
 	// the post so the user sees blocking issues before starting it.
 	pre := preflight.Run(c.Ctx, ss.s, ss.row.Name, ss.labels, preflight.Inputs{Markets: c.A.d.Markets, Fees: c.feeFunc()})
+	// A take-profit is not optional. Everything else in a failing pre-flight
+	// only downgrades a live run to a draft, but a position with no
+	// take-profit can only round-trip (eth-1900 hit +154% MFE and gave it all
+	// back because resolution was its only exit), so the post is refused
+	// outright — demo, live and draft alike. A raw graph cannot skip the gate
+	// the compiler and pre-flight enforce.
+	legName := map[string]string{}
+	for _, l := range pre.Legs {
+		legName[l.Node] = l.Label
+	}
+	var missingTP []string
+	for _, chk := range pre.Checks {
+		if chk.Level == preflight.Fail && chk.Code == "no_take_profit" {
+			name := legName[chk.Node]
+			if name == "" {
+				name = chk.Node
+			}
+			missingTP = append(missingTP, name)
+		}
+	}
+	if len(missingTP) > 0 {
+		reason := "Every directional position needs a take-profit; these legs have none: " + strings.Join(missingTP, ", ") +
+			". Add a take-profit (roi_pct, +20% on perps/stocks and +25% on Polymarket), or set hold_to_resolution on a multi-leg basket that is meant to settle."
+		emitPreflight(c, pre)
+		return map[string]any{"posted": false, "allowed": false, "gate": "take_profit_required", "reason": reason,
+			"preflight": preflightBrief(pre)}, nil
+	}
+	// The class gate is deliberately after the mandatory take-profit check:
+	// a missing take-profit is the more basic defect and keeps its own gate.
+	// It still runs before anything is sent to the venue, for demo and live.
+	pol := postPolicy(c, legs)
+	if !pol.Allowed {
+		return map[string]any{"posted": false, "allowed": false, "gate": pol.Gate, "reason": pol.Reason, "policy": pol}, nil
+	}
 	// Live mode (the dock's switch) starts real-money runs, but never past a
 	// failing pre-flight: that one is imported as a draft instead.
 	live := c.In.Live && !ss.s.IsDemo
@@ -454,7 +488,7 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 	if res.RunID != "" && res.Demo {
 		out["demo_run_id"] = res.RunID
 	}
-	out["preflight"] = map[string]any{"verdict": pre.Verdict, "summary": pre.Summary, "est_cost_pct_of_principal": pre.CostPct, "checks": pre.Checks}
+	out["preflight"] = preflightBrief(pre)
 	if pre.Verdict != preflight.OK {
 		emitPreflight(c, pre)
 		if res.Started && !res.Demo {
@@ -465,6 +499,12 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 	}
 	c.CiteWeb("Miramarket strategy "+ss.row.Name, mm.StrategyURL(res.StrategyID))
 	return out, nil
+}
+
+// preflightBrief is the pre-flight shape every push reply carries.
+func preflightBrief(pre *preflight.Report) map[string]any {
+	return map[string]any{"verdict": pre.Verdict, "summary": pre.Summary,
+		"est_cost_pct_of_principal": pre.CostPct, "checks": pre.Checks}
 }
 
 func miramarketGenerate(c *Call, args json.RawMessage) (any, error) {

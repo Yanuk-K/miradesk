@@ -265,7 +265,13 @@ func (p *plainer) exits(buyID string, pos position, depth int) {
 			kind := p.exitKind(cn.Condition, pos)
 			if kind == "take profit" {
 				if len(tps) == 0 {
-					tpWhen = p.subject(cn.Condition) + " " + direction(cn.Condition)
+					if cn.Condition.Signal == SigROI {
+						// ROI is a percent of the position's own cost, so
+						// there is no price to name.
+						tpWhen = "the position is up"
+					} else {
+						tpWhen = p.subject(cn.Condition) + " " + direction(cn.Condition)
+					}
 				}
 				step := exitStep{level: p.level(cn.Condition)}
 				if closePct < 100 {
@@ -409,6 +415,13 @@ func (p *plainer) exitKind(c *Condition, pos position) string {
 			return "exit signal"
 		}
 		if (c.Trigger == "CROSS_ABOVE") != pos.short {
+			return "take profit"
+		}
+		return "stop loss"
+	case SigROI:
+		// Signed percent of the position's cost: positive takes profit,
+		// negative stops out, whatever the side is.
+		if c.Trigger == "CROSS_ABOVE" && c.Threshold > 0 {
 			return "take profit"
 		}
 		return "stop loss"
@@ -564,8 +577,11 @@ func direction(c *Condition) string {
 }
 
 func (p *plainer) level(c *Condition) string {
-	if c.Signal == SigProbability {
+	switch c.Signal {
+	case SigProbability:
 		return cents(c.Threshold)
+	case SigROI:
+		return num(math.Abs(c.Threshold), 1) + "%"
 	}
 	return price(c.Threshold)
 }
@@ -594,6 +610,12 @@ func (p *plainer) when(c *Condition) string {
 		}
 	case SigResolution:
 		s = p.marketRef(c) + " resolves"
+	case SigROI:
+		if c.Trigger == "CROSS_BELOW" || c.Threshold < 0 {
+			s = fmt.Sprintf("the position is down %s%%", num(math.Abs(c.Threshold), 1))
+		} else {
+			s = fmt.Sprintf("the position is up %s%%", num(c.Threshold, 1))
+		}
 	default:
 		s = fmt.Sprintf("%s's %s crosses %s", p.subject(c), strings.ToLower(c.Signal), trimFloat(c.Threshold))
 	}

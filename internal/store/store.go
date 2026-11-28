@@ -385,6 +385,26 @@ func (s *Store) Get(ctx context.Context, k string) (string, error) {
 	return v, err
 }
 
+// ListPrefix returns every kv entry whose key starts with prefix. Callers use
+// it to read a family of cached rows (for example the run history) without
+// asking the CLI to list them again.
+func (s *Store) ListPrefix(ctx context.Context, prefix string) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT k,v FROM kv WHERE k>=? AND k<? ORDER BY k`, prefix, prefix+"\xff")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) Delete(ctx context.Context, k string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM kv WHERE k=?`, k)
 	return err
@@ -514,7 +534,9 @@ func (s *Store) GetOpportunity(ctx context.Context, id string) (*OpportunityRow,
 	return r, err
 }
 
-// ListOpportunities returns hits by score; statuses and kinds filter when set.
+// ListOpportunities returns hits by edge tier, then score; statuses and kinds
+// filter when set. The tier is applied before LIMIT so truncation sees an
+// already-ranked set.
 func (s *Store) ListOpportunities(ctx context.Context, statuses, kinds []string, limit int) ([]OpportunityRow, error) {
 	if limit <= 0 {
 		limit = 200
@@ -532,7 +554,16 @@ func (s *Store) ListOpportunities(ctx context.Context, statuses, kinds []string,
 	}
 	in("status", statuses)
 	in("kind", kinds)
-	q += ` ORDER BY score DESC, updated_at DESC LIMIT ?`
+	// Tier before score: LIMIT is applied inside SQLite, so ordering by score
+	// alone truncates a 7.5-score book contradiction below a 92-score lead
+	// before Go ever sees it. Keep this CASE in step with opps.EdgeTier.
+	q += ` ORDER BY CASE kind
+		WHEN 'sum_to_one' THEN 1 WHEN 'ladder' THEN 1 WHEN 'logical' THEN 1
+		WHEN 'settlement_carry' THEN 1 WHEN 'basis' THEN 1
+		WHEN 'funding' THEN 2
+		WHEN 'cross_venue' THEN 3 WHEN 'flow' THEN 3 WHEN 'news_lag' THEN 3 WHEN 'catalyst' THEN 3
+		WHEN 'crypto_threshold' THEN 4 WHEN 'longshot' THEN 4
+		ELSE 4 END ASC, score DESC, updated_at DESC LIMIT ?`
 	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {

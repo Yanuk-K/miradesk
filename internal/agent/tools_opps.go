@@ -15,6 +15,26 @@ import (
 // matched counts and the stored inbox still include everything.
 const maxGroupShare = opps.MaxSharePerGroup
 
+// capWindow is how many candidate rows the display caps get to choose from per
+// row the caller asked for. One kind can otherwise fill the whole window.
+const capWindow = 8
+
+// capWindowSize is the number of rows to collect before the display caps run.
+// Floor 60 and ceiling 300 are measured, not round numbers: under 60 a
+// tier-ordered page of 8 was entirely one kind and the caps trimmed it to a
+// single row while 53 had matched; 300 is where the store query stops being
+// worth the rows nobody renders.
+func capWindowSize(limit int) int {
+	n := limit * capWindow
+	if n < 60 {
+		n = 60
+	}
+	if n > 300 {
+		n = 300
+	}
+	return n
+}
+
 func oppTools() []*Tool {
 	return []*Tool{{
 		Name: "opportunities", Label: "Checking the opportunity inbox",
@@ -93,6 +113,11 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 		// so a client never receives a document cut mid-object. has_more and
 		// next_offset tell it how to ask for the rest.
 		const budget = 12000
+		// The caps below are display caps: they need a superset to choose from, or
+		// a tier-ordered window that is all one kind trims itself to its single
+		// best row and the inbox reads empty while 50 rows matched. Collect a
+		// window, cap, then trim to the caller's limit.
+		collectLimit := capWindowSize(a.Limit)
 		var keep []opps.Opportunity
 		matched, used, cut, skipped := 0, 0, false, 0
 		for _, o := range os {
@@ -107,7 +132,7 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 				skipped++
 				continue
 			}
-			if len(keep) >= a.Limit {
+			if len(keep) >= collectLimit {
 				continue
 			}
 			b, err := json.Marshal(compactOpp(o))
@@ -133,8 +158,11 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 		if subject == "" {
 			kept, subjectOmitted = opps.CapBySubject(kept, maxGroupShare, a.Limit)
 		}
+		if len(kept) > a.Limit {
+			kept = kept[:a.Limit]
+		}
 		out := map[string]any{"count": len(kept), "matched": matched, "limit": a.Limit,
-			"has_more": len(kept) < matched || cut, "opportunities": compactOpps(kept)}
+			"has_more": len(kept) < matched || cut, "ranking": opps.Ranking, "opportunities": compactOpps(kept)}
 		if len(kept) > 0 {
 			// The offset advances over the rows that were selected, including
 			// any the cap dropped, so paging doesn't repeat a page.
@@ -155,7 +183,7 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 			out["last_scan"] = s.Last()
 		}
 		if len(kept) > 0 {
-			_ = c.Out.Table(c.Name("Opportunities"), "Scanner hits by score", opps.Rows(kept))
+			_ = c.Out.Table(c.Name("Opportunities"), "Scanner hits by edge tier, then score", opps.Rows(kept))
 			out["shown_to_user"] = true
 		} else {
 			out["note"] = "Nothing matches. Try status=all, a lower min_score, or action=scan."
@@ -206,9 +234,9 @@ func opportunities(c *Call, args json.RawMessage) (any, error) {
 			kept, subjectOmitted = opps.CapBySubject(kept, maxGroupShare, topN)
 		}
 		if len(kept) > 0 {
-			_ = c.Out.Table(c.Name("Opportunities"), "Scanner hits by score", opps.Rows(kept))
+			_ = c.Out.Table(c.Name("Opportunities"), "Scanner hits by edge tier, then score", opps.Rows(kept))
 		}
-		out := map[string]any{"shown_to_user": len(kept) > 0, "scan": sum, "top": compactOpps(kept)}
+		out := map[string]any{"shown_to_user": len(kept) > 0, "scan": sum, "ranking": opps.Ranking, "top": compactOpps(kept)}
 		if omitted := mergeCounts(kindOmitted, subjectOmitted); len(omitted) > 0 {
 			out["omitted"] = omitted
 			out["note"] = capNote(kindOmitted, subjectOmitted, kept)
@@ -301,7 +329,8 @@ func mergeCounts(ms ...map[string]int) map[string]int {
 
 // compactOpp is one inbox row as the agent sees it.
 func compactOpp(o opps.Opportunity) map[string]any {
-	m := map[string]any{"id": o.ID, "kind": o.Kind, "subject": o.SubjectOrOther(), "underlying": o.Underlying, "underlying_note": o.UnderlyingNote, "score": o.Score, "title": o.Title, "why": o.Why, "action": o.Action,
+	tier, class, _ := opps.EdgeTier(o.Kind)
+	m := map[string]any{"id": o.ID, "kind": o.Kind, "edge_class": class, "rank_tier": tier, "subject": o.SubjectOrOther(), "underlying": o.Underlying, "underlying_note": o.UnderlyingNote, "score": o.Score, "title": o.Title, "why": o.Why, "action": o.Action,
 		"edge": o.Edge, "edge_cents": r(o.Edge*100, 2), "edge_roi": o.ReturnPct, "return_pct": o.ReturnPct, "days_left": o.DaysLeft, "status": o.Status}
 	if o.MarketID != "" {
 		m["market_id"] = o.MarketID

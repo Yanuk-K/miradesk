@@ -81,10 +81,14 @@ func TestPlainShapes(t *testing.T) {
 		{When: CondSpec{Venue: "polymarket", Market: "x", Outcome: "YES", Signal: "probability", Op: "above", Threshold: 0.6}, Legs: []LegSpec{{Venue: "polymarket", Market: "x", Outcome: "YES"}}},
 		{When: CondSpec{Venue: "polymarket", Market: "x", Outcome: "YES", Signal: "probability", Op: "below", Threshold: 0.3}, Legs: []LegSpec{{Venue: "hl", Market: "ETH", Outcome: "SHORT"}}},
 	}})
+	// Neither leg names an exit, so the compiler injects its default ROI
+	// take-profit (+25% on Polymarket, +20% on perps).
 	wantAll(t, out, "- It waits for whichever of these happens first (the others are then cancelled):",
 		"  - If **Yes** on “Will X happen?” rises above 60¢:",
 		"    - Buys $100 of **Yes** on “Will X happen?”.",
-		"Nothing sells it automatically: it holds until the market resolves (each share then pays $1 if **Yes** happens, $0 if not).",
+		"**Take profit:** sells everything when the position is up 25%.",
+		"If that doesn't happen, it holds until the market resolves (each share then pays $1 if **Yes** happens, $0 if not).",
+		"**Take profit:** sells everything when the position is up 20%.",
 		"**No stop-loss** on the ETH short: a rising price never triggers a sale on its own.")
 
 	// Basket split right away, with a thesis-break exit and a time limit.

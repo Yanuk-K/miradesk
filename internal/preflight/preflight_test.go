@@ -1,11 +1,13 @@
 package preflight
 
 import (
+	"context"
 	"math"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Yanuk-K/miradesk/internal/markets"
 	"github.com/Yanuk-K/miradesk/internal/strategy"
 	"github.com/Yanuk-K/miradesk/internal/venues/hyperliquid"
 	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
@@ -52,7 +54,7 @@ func TestDescribeExits(t *testing.T) {
 		checks = append(checks, Check{Level: level, Code: code})
 	}
 	leg := &Leg{Label: "ETH-PERP", Exits: got, Leverage: 5}
-	exitChecks(add, leg, "buy", strategy.VenueHyperliquid)
+	exitChecks(add, leg, "buy", strategy.VenueHyperliquid, true, false)
 	if len(checks) != 1 || checks[0].Code != "no_stop" || checks[0].Level != Warn {
 		t.Fatalf("checks = %+v", checks)
 	}
@@ -325,5 +327,97 @@ func TestTightStopIgnoresAnAlreadyCrossedStop(t *testing.T) {
 	tightStopChecks(l.add, &Leg{Label: "Q"}, "buy", 0.01, 0.25, 0.30, false)
 	if len(l) != 0 {
 		t.Fatalf("a stop above mid is the already-true check's job: %+v", l)
+	}
+}
+
+// pmBuyGraph is one directional Polymarket BUY with, optionally, an ROI
+// take-profit race under it.
+func pmBuyGraph(withTP bool) *strategy.Strategy {
+	a := alloc(100)
+	buy := strategy.Node{NodeID: "buy", Type: "ACTION", Level: 0,
+		Action: &strategy.Action{ActionType: strategy.ActBuy, AllocationPct: a,
+			Target: strategy.Target{Venue: strategy.VenuePolymarket,
+				Market: &strategy.MarketRef{MarketID: "1", OutcomeToken: "YES", TokenID: "t", CurrentPrice: 0.25}}}}
+	s := &strategy.Strategy{Version: strategy.Version, StrategyID: "s", PrincipalUSD: 100, RootNodeID: "buy", Nodes: []strategy.Node{buy}}
+	if !withTP {
+		return s
+	}
+	tp := strategy.Node{NodeID: "tp", Type: "CONDITION", Level: 1,
+		Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, MarketID: "1", OutcomeToken: "YES", TokenID: "t"},
+			Signal: strategy.SigROI, Trigger: "CROSS_ABOVE", Threshold: 25}}
+	exit := strategy.Node{NodeID: "exit", Type: "ACTION", Level: 1,
+		Action: &strategy.Action{ActionType: strategy.ActToWallet, AllocationPct: alloc(100)}}
+	s.Nodes = append(s.Nodes, tp, exit)
+	s.Edges = append(s.Edges, strategy.Edge{EdgeID: "e1", FromNodeID: "buy", ToNodeID: "tp"})
+	s.DecisionGroups = append(s.DecisionGroups, strategy.DecisionGroup{GroupID: "g1", ConditionNodeID: "tp", ActionNodeIDs: []string{"exit"}, Level: 1, Mode: "SINGLE"})
+	return s
+}
+
+func codesOf(rep *Report) map[string]string {
+	out := map[string]string{}
+	for _, c := range rep.Checks {
+		out[c.Code] = c.Level
+	}
+	return out
+}
+
+// A directional BUY with no take-profit is a blocking pre-flight failure, not
+// a warning: nothing else about the graph can stop a winner round-tripping.
+func TestNoTakeProfitFailsDirectionalLeg(t *testing.T) {
+	rep := Run(t.Context(), pmBuyGraph(false), "s", nil, Inputs{Markets: &markets.Hub{}})
+	if got := codesOf(rep)["no_take_profit"]; got != Fail {
+		t.Fatalf("directional BUY without a take-profit = %q, want fail; checks %+v", got, rep.Checks)
+	}
+	if rep.Verdict != Fail {
+		t.Fatalf("verdict = %q, want fail", rep.Verdict)
+	}
+
+	rep = Run(t.Context(), pmBuyGraph(true), "s", nil, Inputs{Markets: &markets.Hub{}})
+	if got, ok := codesOf(rep)["no_take_profit"]; ok {
+		t.Fatalf("a take-profit must satisfy the gate, got %q", got)
+	}
+	for _, c := range rep.Checks {
+		if c.Level == Fail {
+			t.Fatalf("a take-protected leg should not fail: %+v", c)
+		}
+	}
+}
+
+// A basket leg is held to settlement by design: closing one leg early
+// unhedges the trade, so the gate must not demand a take-profit there.
+func TestNoTakeProfitExemptsSettlementBasket(t *testing.T) {
+	spec := strategy.Spec{Name: "basket", PrincipalUSD: 100, Legs: []strategy.LegSpec{
+		{Venue: "polymarket", Market: "a", Outcome: "YES", AllocationPct: 50, HoldToResolution: true},
+		{Venue: "polymarket", Market: "b", Outcome: "YES", AllocationPct: 50, HoldToResolution: true},
+	}}
+	s, _, err := strategy.Compile(t.Context(), spec, fixedPrice{0.25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := Run(t.Context(), s, "basket", nil, Inputs{Markets: &markets.Hub{}})
+	if got, ok := codesOf(rep)["no_take_profit"]; ok {
+		t.Fatalf("hold_to_resolution basket leg failed the take-profit gate (%q): %+v", got, rep.Checks)
+	}
+	if rep.Verdict == Fail {
+		t.Fatalf("a settlement basket should not fail pre-flight: %+v", rep.Checks)
+	}
+}
+
+// fixedPrice resolves every Polymarket market at one price.
+type fixedPrice struct{ price float64 }
+
+func (f fixedPrice) ResolveMarket(_ context.Context, venue, market, outcome string) (*strategy.ResolvedMarket, error) {
+	return &strategy.ResolvedMarket{Venue: venue, MarketID: market, TokenID: "tok-" + market,
+		Outcome: strings.ToUpper(outcome), Label: market, Price: f.price}, nil
+}
+
+// A graph compiled at a price with no headroom keeps its exemption after the
+// market moves: the compile-time price is part of the graph.
+func TestNoTakeProfitExemptsCompiledNoHeadroom(t *testing.T) {
+	s := pmBuyGraph(false)
+	s.Nodes[0].Action.Target.Market.CurrentPrice = 0.92
+	rep := Run(t.Context(), s, "s", nil, Inputs{Markets: &markets.Hub{}})
+	if got, ok := codesOf(rep)["no_take_profit"]; ok {
+		t.Fatalf("a graph compiled at 0.92 has no headroom and must be exempt, got %q", got)
 	}
 }

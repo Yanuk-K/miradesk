@@ -2,10 +2,15 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Yanuk-K/miradesk/internal/httpx"
 	"github.com/Yanuk-K/miradesk/internal/llm"
@@ -14,11 +19,17 @@ import (
 	"github.com/Yanuk-K/miradesk/internal/protocol"
 	"github.com/Yanuk-K/miradesk/internal/research"
 	"github.com/Yanuk-K/miradesk/internal/store"
+	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
 )
 
 // pushAgent wires an agent to a fake miramarket-cli that logs its arguments
 // and answers a started post with startReply.
 func pushAgent(t *testing.T, startReply string) (*Agent, *store.Store, string) {
+	t.Helper()
+	return pushAgentWithMarkets(t, startReply, &markets.Hub{})
+}
+
+func pushAgentWithMarkets(t *testing.T, startReply string, hub *markets.Hub) (*Agent, *store.Store, string) {
 	t.Helper()
 	dir := t.TempDir()
 	log := filepath.Join(dir, "args.log")
@@ -41,7 +52,7 @@ esac
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	a := New(Deps{LLM: llm.New("http://127.0.0.1:1", "k", "test", 0), Model: "m", Markets: &markets.Hub{},
+	a := New(Deps{LLM: llm.New("http://127.0.0.1:1", "k", "test", 0), Model: "m", Markets: hub,
 		Research: research.NewHub(httpx.New()), Scorer: &research.Scorer{}, Store: st,
 		Miramarket: miramarket.New(miramarket.Config{Command: cli, WorkDir: filepath.Join(dir, "work")})})
 	return a, st, log
@@ -52,9 +63,15 @@ esac
 const (
 	cashOnly = `{"version":"1","strategy_id":"s","initial_principal_usd":20,"root_node_id":"out","nodes":[
 {"node_id":"out","type":"ACTION","level":0,"action":{"action_type":"MOVE_TO_WALLET","allocation_pct":100,"target":{}}}],"edges":[],"decision_groups":[]}`
+	// The take-profit is there so this fixture fails on the missing perp data,
+	// not on the take-profit gate (which would refuse the post outright).
 	perpBuy = `{"version":"1","strategy_id":"s","initial_principal_usd":20,"root_node_id":"buy","nodes":[
 {"node_id":"buy","type":"ACTION","level":0,"action":{"action_type":"BUY_MARKET_OUTCOME","allocation_pct":100,
- "target":{"venue":"HYPERLIQUID","leverage":2,"market":{"market_id":"hl:ETH","outcome_token":"LONG","token_id":"hl:ETH"}}}}],"edges":[],"decision_groups":[]}`
+ "target":{"venue":"HYPERLIQUID","leverage":2,"market":{"market_id":"hl:ETH","outcome_token":"LONG","token_id":"hl:ETH"}}}},
+{"node_id":"tp","type":"CONDITION","level":1,"condition":{"watch":{"venue":"HYPERLIQUID","market_id":"hl:ETH","outcome_token":"LONG","token_id":"hl:ETH"},"signal":"ROI_PCT","trigger":"CROSS_ABOVE","threshold":20}},
+{"node_id":"exit","type":"ACTION","level":1,"action":{"action_type":"MOVE_TO_WALLET","allocation_pct":100,"target":{}}}],
+"edges":[{"edge_id":"e1","from_node_id":"buy","to_node_id":"tp"}],
+"decision_groups":[{"group_id":"g1","condition_node_id":"tp","action_node_ids":["exit"],"level":1,"mode":"SINGLE"}]}`
 )
 
 func push(t *testing.T, a *Agent, st *store.Store, graph string, live bool) (map[string]any, *store.StrategyRow) {
@@ -143,6 +160,133 @@ func TestPushRefusedByUnderlyingCap(t *testing.T) {
 	}
 	if out["posted"] != false || out["allowed"] != false || !strings.Contains(out["reason"].(string), "underlying BTC already at 2 open legs") {
 		t.Fatalf("third BTC leg must be refused with a structured reason: %v", out)
+	}
+	if b, _ := os.ReadFile(log); strings.Contains(string(b), "post ") {
+		t.Fatalf("a refused post must not reach the CLI: %s", b)
+	}
+}
+
+// A directional BUY with no take-profit is refused before the CLI is called:
+// pre-flight only downgrades other failures to a draft, but a position with no
+// take-profit can only round-trip, so it never reaches the venue at all.
+const pmBuyNoTP = `{"version":"1","strategy_id":"s","initial_principal_usd":20,"root_node_id":"buy","nodes":[
+{"node_id":"buy","type":"ACTION","level":0,"action":{"action_type":"BUY_MARKET_OUTCOME","allocation_pct":100,
+ "target":{"venue":"POLYMARKET","market":{"market_id":"1","outcome_token":"YES","token_id":"t","current_price":0.25}}}}],"edges":[],"decision_groups":[]}`
+
+func TestPushRefusedWithoutTakeProfit(t *testing.T) {
+	a, st, log := pushAgent(t, `{"ok":true,"command":"post","posted":true,"started":false,"strategyId":"k1","name":"n","demo":false}`)
+	// A label lets the exposure gate classify the underlying, so this is
+	// refused by the take-profit gate and not earlier by the exposure rule.
+	row := &store.StrategyRow{Name: "n", Graph: json.RawMessage(pmBuyNoTP),
+		Labels: json.RawMessage(`{"POLYMARKET|1":"Will Bitcoin dip to $60,000?"}`)}
+	if err := st.SaveStrategy(t.Context(), row); err != nil {
+		t.Fatal(err)
+	}
+	run := &Run{Ctx: t.Context(), A: a, Out: &recorder{}, In: &Input{}, data: &dataSession{charts: map[string]protocol.Artifact{}}}
+	args, _ := json.Marshal(map[string]string{"strategy_id": row.ID})
+	var out map[string]any
+	if err := json.Unmarshal([]byte(a.callTool(run, llm.ToolCall{ID: "t", Name: "miramarket_push", Arguments: string(args)})), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["posted"] != false || out["allowed"] != false || out["gate"] != "take_profit_required" {
+		t.Fatalf("a leg without a take-profit must be refused: %v", out)
+	}
+	reason, _ := out["reason"].(string)
+	if !strings.Contains(reason, "take-profit") {
+		t.Fatalf("refusal must explain the missing take-profit: %v", out)
+	}
+	pre, ok := out["preflight"].(map[string]any)
+	if !ok || pre["verdict"] != "fail" {
+		t.Fatalf("refusal must carry the pre-flight: %v", out)
+	}
+	if b, _ := os.ReadFile(log); strings.Contains(string(b), "post ") {
+		t.Fatalf("a refused post must not reach the CLI: %s", b)
+	}
+}
+
+// testRedirect sends the Polymarket client's Gamma and CLOB requests to one
+// local handler, so a push test can supply market metadata and a book without
+// touching the network.
+type testRedirect struct{ target *url.URL }
+
+func (r testRedirect) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.URL.Scheme, req.URL.Host = r.target.Scheme, r.target.Host
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// A 25c, 5-day ETH touch BUY with a take-profit: it clears the take-profit
+// gate, so the class gate is the one that must refuse it.
+const pmTouchBuy = `{"version":"1","strategy_id":"s","initial_principal_usd":20,"root_node_id":"buy","nodes":[
+{"node_id":"buy","type":"ACTION","level":0,"action":{"action_type":"BUY_MARKET_OUTCOME","allocation_pct":100,
+ "target":{"venue":"POLYMARKET","market":{"market_id":"777","outcome_token":"YES","token_id":"yes777","current_price":0.25}}}},
+{"node_id":"tp","type":"CONDITION","level":1,"condition":{"watch":{"venue":"POLYMARKET","market_id":"777","outcome_token":"YES","token_id":"yes777"},"signal":"ROI_PCT","trigger":"CROSS_ABOVE","threshold":25}},
+{"node_id":"exit","type":"ACTION","level":1,"action":{"action_type":"MOVE_TO_WALLET","allocation_pct":100,"target":{}}}],
+"edges":[{"edge_id":"e1","from_node_id":"buy","to_node_id":"tp"}],
+"decision_groups":[{"group_id":"g1","condition_node_id":"tp","action_node_ids":["exit"],"level":1,"mode":"SINGLE"}]}`
+
+const pmTouchDemo = `{"version":"1","strategy_id":"s","initial_principal_usd":20,"is_demo":true,"root_node_id":"buy","nodes":[
+{"node_id":"buy","type":"ACTION","level":0,"action":{"action_type":"BUY_MARKET_OUTCOME","allocation_pct":100,
+ "target":{"venue":"POLYMARKET","market":{"market_id":"777","outcome_token":"YES","token_id":"yes777","current_price":0.25}}}},
+{"node_id":"tp","type":"CONDITION","level":1,"condition":{"watch":{"venue":"POLYMARKET","market_id":"777","outcome_token":"YES","token_id":"yes777"},"signal":"ROI_PCT","trigger":"CROSS_ABOVE","threshold":25}},
+{"node_id":"exit","type":"ACTION","level":1,"action":{"action_type":"MOVE_TO_WALLET","allocation_pct":100,"target":{}}}],
+"edges":[{"edge_id":"e1","from_node_id":"buy","to_node_id":"tp"}],
+"decision_groups":[{"group_id":"g1","condition_node_id":"tp","action_node_ids":["exit"],"level":1,"mode":"SINGLE"}]}`
+
+func TestPushRefusedByClassCalibration(t *testing.T) {
+	end := time.Now().Add(5 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/markets"):
+			fmt.Fprintf(w, `[{"id":"777","question":"Will ETH dip to $3,000 by Friday?","conditionId":"0xabc",`+
+				`"outcomes":"[\"Yes\",\"No\"]","outcomePrices":"[\"0.25\",\"0.75\"]","clobTokenIds":"[\"yes777\",\"no777\"]",`+
+				`"endDate":%q,"active":true,"closed":false,"negRisk":false,"liquidity":"10000","volume":"10000",`+
+				`"bestBid":"0.24","bestAsk":"0.26"}]`, end)
+		case strings.HasSuffix(r.URL.Path, "/book"):
+			fmt.Fprint(w, `{"bids":[{"price":"0.24","size":"1000"}],"asks":[{"price":"0.26","size":"1000"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	h := httpx.New()
+	h.HTTP().Transport = testRedirect{u}
+	a, st, log := pushAgentWithMarkets(t, `{"ok":true,"command":"post","posted":true,"started":false,"strategyId":"k1","name":"n","demo":false}`,
+		&markets.Hub{PM: polymarket.New(h)})
+
+	for _, tc := range []struct {
+		name  string
+		graph string
+		live  bool
+	}{
+		{"draft", pmTouchBuy, false},
+		{"live", pmTouchBuy, true},
+		{"demo", pmTouchDemo, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, row := push(t, a, st, tc.graph, tc.live)
+			if out["posted"] != false || out["allowed"] != false || out["gate"] != "class_calibration" {
+				t.Fatalf("a paused-class leg must be refused by the class gate: %v / %s", out, row.MiramarketStatus)
+			}
+			reason, _ := out["reason"].(string)
+			if !strings.Contains(reason, "paused") || !strings.Contains(reason, "resolved legs") {
+				t.Fatalf("refusal must explain the paused class and its count: %v", out)
+			}
+			pol, ok := out["policy"].(map[string]any)
+			if !ok {
+				t.Fatalf("refusal must carry the policy object: %v", out)
+			}
+			if pol["class"] != string("polymarket_short_touch_longshot") {
+				t.Fatalf("policy class = %v", pol["class"])
+			}
+			if pol["resolved"] != float64(0) || pol["required"] != float64(20) || pol["skill"] != float64(0) {
+				t.Fatalf("policy calibration = %v", pol)
+			}
+			if legs, ok := pol["legs"].([]any); !ok || len(legs) != 1 {
+				t.Fatalf("policy legs = %v", pol["legs"])
+			}
+		})
 	}
 	if b, _ := os.ReadFile(log); strings.Contains(string(b), "post ") {
 		t.Fatalf("a refused post must not reach the CLI: %s", b)

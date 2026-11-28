@@ -72,6 +72,13 @@ type LegSpec struct {
 	// a condition on ANY market fires (e.g. thesis-break: a driver market's
 	// probability crosses a level). They race with the TP/SL at every stage.
 	ExitWhen []CondSpec `json:"exit_when,omitempty"`
+	// HoldToResolution says the position is meant to be carried to settlement:
+	// an arbitrage basket leg that must not be closed early (closing one leg
+	// unhedges the trade and pays an exit spread that eats its 1–3% edge). It
+	// suppresses the default ROI take-profit, so the leg is only exempt from
+	// the pre-flight take-profit gate when it is part of a basket. A
+	// single-leg directional bet is never exempt.
+	HoldToResolution bool `json:"hold_to_resolution,omitempty"`
 }
 
 // ExitSpec triggers on the leg's own market. ClosePct is the share of the
@@ -87,6 +94,10 @@ type ExitSpec struct {
 	Op        string  `json:"op,omitempty"`
 	Threshold float64 `json:"threshold"`
 	ClosePct  float64 `json:"close_pct,omitempty"`
+	// ROIPct is a signed percent of the position's own cost, resolved against
+	// the fill (cost + entry fee): +25 is a take-profit, -15 a stop. When set
+	// it replaces Threshold and emits ROI_PCT on the leg's own token.
+	ROIPct float64 `json:"roi_pct,omitempty"`
 	// AutoFloor opts into Miramarket's p/2 floor rule when Threshold is 0 on
 	// a Polymarket stop. It is deliberately off by default: a stop has to be
 	// justified by volatility, not by the entry price.
@@ -392,8 +403,28 @@ func buildCondition(cs CondSpec, m *ResolvedMarket) (Condition, error) {
 			return cond, fmt.Errorf("resolved triggers are Polymarket-only")
 		}
 		cond.Signal, cond.Trigger = SigResolution, "CROSS_ABOVE"
+	case "roi_pct", "roi":
+		// ROI is signed, so the sign picks the direction: +25 takes profit,
+		// -15 stops out. An explicit op that disagrees is a mistake.
+		cond.Signal = SigROI
+		if cs.Threshold == 0 {
+			return cond, fmt.Errorf("roi_pct threshold must be non-zero: +25 is a take-profit, -15 a stop")
+		}
+		if cs.Threshold > 0 {
+			cond.Trigger = "CROSS_ABOVE"
+		} else {
+			cond.Trigger = "CROSS_BELOW"
+		}
+		if cs.Op != "" {
+			if want, ok := map[string]string{"above": "CROSS_ABOVE", ">": "CROSS_ABOVE", "gt": "CROSS_ABOVE",
+				"cross_above": "CROSS_ABOVE", "below": "CROSS_BELOW", "<": "CROSS_BELOW", "lt": "CROSS_BELOW",
+				"cross_below": "CROSS_BELOW"}[strings.ToLower(cs.Op)]; ok && want != cond.Trigger {
+				return cond, fmt.Errorf("roi_pct %g crosses %s; the op must match the threshold's sign", cs.Threshold, cond.Trigger)
+			}
+		}
+		cond.Threshold = cs.Threshold
 	default:
-		return cond, fmt.Errorf("unknown signal %q (probability|price|before_close|at_time|resolved)", cs.Signal)
+		return cond, fmt.Errorf("unknown signal %q (probability|price|before_close|at_time|resolved|roi_pct)", cs.Signal)
 	}
 	return cond, err
 }
@@ -410,7 +441,7 @@ func (c *compiler) leg(l LegSpec, level int, alloc float64) (string, error) {
 		return "", fmt.Errorf("leverage is only supported on Hyperliquid perps")
 	}
 	if len(l.EntryTiers) == 0 {
-		return c.position(l, m, level, alloc)
+		return c.position(l, m, level, alloc, 0)
 	}
 	total := 0.0
 	for _, t := range l.EntryTiers {
@@ -429,7 +460,7 @@ func (c *compiler) leg(l LegSpec, level int, alloc float64) (string, error) {
 		c.edge(holder, cond)
 		pctOfLeg := tier.Pct / total * 100
 		if i == len(l.EntryTiers)-1 {
-			buy, err := c.position(l, m, lvl, 100)
+			buy, err := c.position(l, m, lvl, 100, tier.Threshold)
 			if err != nil {
 				return "", err
 			}
@@ -437,7 +468,7 @@ func (c *compiler) leg(l LegSpec, level int, alloc float64) (string, error) {
 			break
 		}
 		share := pctOfLeg / remaining * 100
-		buy, err := c.position(l, m, lvl, share)
+		buy, err := c.position(l, m, lvl, share, tier.Threshold)
 		if err != nil {
 			return "", err
 		}
@@ -455,9 +486,18 @@ func priceSignal(m *ResolvedMarket) string {
 	return "price"
 }
 
-// position emits a BUY and its exit ladder; returns the BUY id.
-func (c *compiler) position(l LegSpec, m *ResolvedMarket, level int, alloc float64) (string, error) {
-	t := Target{Venue: m.Venue, Market: &MarketRef{MarketID: m.MarketID, OutcomeToken: m.Outcome, TokenID: m.TokenID, CurrentPrice: m.Price}}
+// position emits a BUY and its exit ladder; returns the BUY id. refPrice is
+// the price the BUY is expected to fill at when that differs from today's
+// quote (an entry tier's own trigger), and 0 means use the quote.
+func (c *compiler) position(l LegSpec, m *ResolvedMarket, level int, alloc, refPrice float64) (string, error) {
+	px := m.Price
+	if refPrice > 0 {
+		// The tier buys at its trigger, not at today's mid. Recording that in
+		// the market ref also lets the pre-flight judge the take-profit's
+		// headroom at the price the position will actually pay.
+		px = refPrice
+	}
+	t := Target{Venue: m.Venue, Market: &MarketRef{MarketID: m.MarketID, OutcomeToken: m.Outcome, TokenID: m.TokenID, CurrentPrice: px}}
 	if m.Venue == VenueHyperliquid {
 		t.Leverage = max(l.Leverage, 1)
 		if m.MaxLeverage > 0 && t.Leverage > m.MaxLeverage {
@@ -473,6 +513,12 @@ func (c *compiler) position(l LegSpec, m *ResolvedMarket, level int, alloc float
 		tpOp, slOp = "below", "above"
 	}
 	exitCond := func(e ExitSpec, defOp string, lvl int) (string, error) {
+		if e.ROIPct != 0 {
+			// A signed percent of the position's cost; buildCondition derives
+			// the crossing direction from the sign.
+			return c.condition(CondSpec{Venue: m.Venue, Market: l.Market, Outcome: l.Outcome,
+				Signal: "roi_pct", Threshold: e.ROIPct}, lvl)
+		}
 		op := e.Op
 		if op == "" {
 			op = defOp
@@ -486,11 +532,29 @@ func (c *compiler) position(l LegSpec, m *ResolvedMarket, level int, alloc float
 		}
 		return c.condition(CondSpec{Venue: m.Venue, Market: l.Market, Outcome: l.Outcome, Signal: priceSignal(m), Op: op, Threshold: th}, lvl)
 	}
+	// A leg that names no take-profit and is not meant to be carried to
+	// settlement gets one: the eth-1900 run reached +154% MFE and gave all of
+	// it back because resolution was its only exit. The level is the same
+	// DefaultROIPct the pre-flight checks for, so a compiled graph always
+	// passes that gate (and a graph with no honest level omits it instead).
+	if len(l.TakeProfits) == 0 && !l.HoldToResolution {
+		if roiPct, ok := DefaultROIPct(m.Venue, px); ok {
+			cond := Condition{
+				Watch:     Watch{Venue: m.Venue, MarketID: m.MarketID, OutcomeToken: m.Outcome, TokenID: m.TokenID},
+				Signal:    SigROI,
+				Trigger:   "CROSS_ABOVE",
+				Threshold: roiPct,
+			}
+			cid := c.rawCondition(level+1, cond, "")
+			c.edge(buy, cid)
+			c.group(cid, level+1, []string{c.action(ActToWallet, level+1, 100, Target{})})
+		}
+	}
 	// A Polymarket stop with no explicit threshold is not a stop. The old
 	// p/2 floor rule manufactured a level inside the noise band on a volatile
 	// contract; callers that really want it must say so with AutoFloor.
 	stop := l.StopLoss
-	if stop != nil && stop.Threshold == 0 && m.Venue == VenuePolymarket && !stop.AutoFloor {
+	if stop != nil && stop.Threshold == 0 && stop.ROIPct == 0 && m.Venue == VenuePolymarket && !stop.AutoFloor {
 		stop = nil
 	}
 	others := stop != nil || l.TimeExit != nil || len(l.ExitWhen) > 0
@@ -572,4 +636,38 @@ func floorThreshold(p float64, above bool) float64 {
 	}
 	raw = min(max(raw, 0.03), 0.97)
 	return float64(int(raw*1000+0.5)) / 1000
+}
+
+// DefaultROIPct is the take-profit the compiler injects when a leg names none:
+// +20% of the position's cost on perps and tokenized stocks, +25% on
+// Polymarket, clamped so it stays reachable before the $1 payout.
+//
+// A Polymarket share bought at p can only rise 1/p−1 before it is worth $1, so
+// a +25% target is fiction above p≈0.8. The clamp keeps 35% of that headroom
+// for the exit's own spread and fee. When the clamped level drops below 12%
+// (entry ≳ 0.84, i.e. less than 12% of room to $1) there is no honest
+// take-profit: ok is false and the caller omits it, because a level that
+// cannot fire is not a take-profit and a second condition would only make the
+// pre-flight price a two-sided taker exit.
+func DefaultROIPct(venue string, price float64) (float64, bool) {
+	const (
+		perpPct  = 20.0
+		polyPct  = 25.0
+		minPct   = 12.0
+		headroom = 0.65
+	)
+	if venue != VenuePolymarket {
+		return perpPct, true
+	}
+	if price <= 0 {
+		return polyPct, true
+	}
+	if price >= 1 {
+		return 0, false
+	}
+	pct := math.Round(math.Min(polyPct, headroom*(1/price-1)*100)*100) / 100
+	if pct < minPct {
+		return 0, false
+	}
+	return pct, true
 }

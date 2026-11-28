@@ -2,6 +2,7 @@ package strategy
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -64,6 +65,13 @@ func condText(c *Condition, labels map[string]string) string {
 		}
 	case SigResolution:
 		return mkt + " resolves"
+	case SigROI:
+		// ROI is measured on the position the BUY opened, not on a price to
+		// watch, so naming the market again would be noise.
+		if c.Trigger == "CROSS_BELOW" || c.Threshold < 0 {
+			return fmt.Sprintf("stop-loss when the position is down %s%% (ROI)", trimFloat(math.Abs(c.Threshold)))
+		}
+		return fmt.Sprintf("take-profit when the position is up %s%% (ROI)", trimFloat(c.Threshold))
 	}
 	return fmt.Sprintf("%s %s %s %g", mkt, c.Signal, op, c.Threshold)
 }

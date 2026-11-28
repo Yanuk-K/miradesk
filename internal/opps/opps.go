@@ -77,7 +77,15 @@ type Leg struct {
 	Outcome  string  `json:"outcome"`         // Yes | No (or the market's label)
 	Price    float64 `json:"price"`           // ask paid, before fees
 	Shares   float64 `json:"shares_at_price"` // depth at that price (0 = unknown)
-	TokenID  string  `json:"-"`
+	// Polymarket's own taker-fee schedule for this market, carried on the leg
+	// so a re-price from a fresh book (scanner.verifyArbs builds a synthetic
+	// event with no Markets) and a saved row keep it. FeeKnown separates a
+	// genuinely fee-free market (true, rate 0) from an unread schedule
+	// (false), which falls back to PolymarketFeeRate.
+	FeeRate     float64 `json:"fee_rate,omitempty"`
+	FeeExponent float64 `json:"fee_exponent,omitempty"`
+	FeeKnown    bool    `json:"fee_known,omitempty"`
+	TokenID     string  `json:"-"`
 }
 
 type Opportunity struct {
@@ -185,7 +193,10 @@ func (r *Repo) List(ctx context.Context, statuses, kinds []string, limit int) ([
 			out = append(out, *o)
 		}
 	}
-	return out, nil
+	// The store already orders by tier before LIMIT (the enforcement point);
+	// Rank keeps this call path consistent for any store or caller that
+	// hands back rows in another order. It is a stable no-op when they agree.
+	return Rank(out), nil
 }
 
 func (r *Repo) SetStatus(ctx context.Context, id, status, note string) error {
@@ -277,7 +288,13 @@ func basketSpec(name string, legs []Leg, principal float64) *strategy.Spec {
 			pct = round(left, 2)
 		}
 		left -= pct
-		spec.Legs = append(spec.Legs, strategy.LegSpec{Venue: "polymarket", Market: l.MarketID, Outcome: l.Outcome, AllocationPct: pct})
+		// A multi-leg basket is one hedged position: closing a leg early
+		// unhedges the trade and pays an exit spread that wipes a 1–3% edge,
+		// so the legs settle instead of taking profit. A single-leg carry is
+		// still directional and keeps the default take-profit; its high entry
+		// is handled by the compiler's headroom rule.
+		spec.Legs = append(spec.Legs, strategy.LegSpec{Venue: "polymarket", Market: l.MarketID, Outcome: l.Outcome,
+			AllocationPct: pct, HoldToResolution: len(legs) > 1})
 	}
 	return spec
 }

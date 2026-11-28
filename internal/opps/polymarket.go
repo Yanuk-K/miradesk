@@ -85,7 +85,7 @@ func yesBasket(e *polymarket.Event, ms []*polymarket.Market, fee float64, now ti
 	var legs []Leg
 	sum := 0.0
 	for _, m := range ms {
-		legs = append(legs, Leg{MarketID: m.ID, Question: m.Question, Outcome: m.Outcomes[0], Price: m.BestAsk, TokenID: m.TokenIDs[0]})
+		legs = append(legs, marketLeg(m, 0, m.BestAsk))
 		sum += m.BestAsk
 	}
 	return ArbFromLegs(KindSumToOne, e, legs, 1, fee, now,
@@ -97,7 +97,7 @@ func noBasket(e *polymarket.Event, ms []*polymarket.Market, fee float64, now tim
 	var legs []Leg
 	bids := 0.0
 	for _, m := range ms {
-		legs = append(legs, Leg{MarketID: m.ID, Question: m.Question, Outcome: m.Outcomes[1], Price: 1 - m.BestBid, TokenID: m.TokenIDs[1]})
+		legs = append(legs, marketLeg(m, 1, 1-m.BestBid))
 		bids += m.BestBid
 	}
 	payout := float64(len(legs) - 1) // at most one listed outcome wins
@@ -106,9 +106,17 @@ func noBasket(e *polymarket.Event, ms []*polymarket.Market, fee float64, now tim
 		"Buy NO on every outcome in proportion to price (basket spec attached).")
 }
 
+// marketLeg is a basket leg that carries the market's fee schedule, so
+// ArbFromLegs prices the market instead of assuming the platform rate.
+func marketLeg(m *polymarket.Market, outcome int, price float64) Leg {
+	return Leg{MarketID: m.ID, Question: m.Question, Outcome: m.Outcomes[outcome], Price: price, TokenID: m.TokenIDs[outcome],
+		FeeRate: m.FeeRate, FeeExponent: m.FeeExponent, FeeKnown: m.FeeKnown}
+}
+
 // Polymarket's fee schedule, for pricing a basket leg by leg. The platform
 // charges rate × p(1−p) per share — rate × (1 − p) of what the leg costs —
-// and Miramarket adds its own builder fee on every fill.
+// and Miramarket adds its own builder fee on every fill. PolymarketFeeRate is
+// only the fallback when the market's own schedule could not be read.
 const (
 	PolymarketFeeRate        = 0.07
 	PolymarketBuilderFeeRate = polymarket.BuilderFeeRate
@@ -116,15 +124,37 @@ const (
 
 // ArbFromLegs prices a basket with a guaranteed payout per set, after fees,
 // and returns it when it clears a 0.5% edge.
-func ArbFromLegs(kind string, e *polymarket.Event, legs []Leg, payout, fee float64, now time.Time, why, action string) *Opportunity {
+func ArbFromLegs(kind string, e *polymarket.Event, inLegs []Leg, payout, fee float64, now time.Time, why, action string) *Opportunity {
+	legs := make([]Leg, len(inLegs))
+	copy(legs, inLegs)
 	cost := 0.0
 	loFee, hiFee := 0.0, 0.0
-	for i, l := range legs {
-		// Charge at least Polymarket's own schedule at the leg's price: the fee
-		// is rate × p(1−p) per share, i.e. rate × (1 − p) of the spend, plus
-		// Miramarket's builder fee. A flat caller estimate is a floor, so a
-		// cheap leg is never under-charged (2% flat is 4.6% of a 0.34 leg).
-		f := math.Max(fee, PolymarketFeeRate*(1-l.Price)+PolymarketBuilderFeeRate)
+	known := 0
+	for i := range legs {
+		l := &legs[i]
+		// A leg built before the schedule was known (or reconstructed from a
+		// saved row) can still borrow it from the event's markets.
+		if !l.FeeKnown {
+			for j := range e.Markets {
+				if m := &e.Markets[j]; m.ID == l.MarketID && m.FeeKnown {
+					l.FeeRate, l.FeeExponent, l.FeeKnown = m.FeeRate, m.FeeExponent, true
+					break
+				}
+			}
+		}
+		// The market's own schedule when it was read, including a genuine
+		// fee-free market; otherwise the platform-rate fallback with the
+		// caller's flat estimate as a floor, so a cheap leg with no readable
+		// schedule is never under-charged. The builder fee is always charged.
+		taker := PolymarketFeeRate * (1 - l.Price)
+		if l.FeeKnown {
+			taker = (polymarket.Market{FeeRate: l.FeeRate, FeeExponent: l.FeeExponent}).TakerFee(l.Price)
+			known++
+		}
+		f := taker + PolymarketBuilderFeeRate
+		if !l.FeeKnown {
+			f = math.Max(fee, f)
+		}
 		if i == 0 || f < loFee {
 			loFee = f
 		}
@@ -136,6 +166,13 @@ func ArbFromLegs(kind string, e *polymarket.Event, legs []Leg, payout, fee float
 	edge := payout - cost
 	if cost <= 0 || edge/cost < 0.005 {
 		return nil
+	}
+	feeSource := "assumed"
+	switch {
+	case known == len(legs):
+		feeSource = "market"
+	case known > 0:
+		feeSource = "mixed"
 	}
 	o := &Opportunity{Kind: kind, Venue: "polymarket", EventID: e.ID, EventTitle: e.Title, URL: e.URL, Legs: legs,
 		Subject: subjectOf(e.Title, eventTags(e), ""),
@@ -156,7 +193,7 @@ func ArbFromLegs(kind string, e *polymarket.Event, legs []Leg, payout, fee float
 	o.MinUSD = round(sets*cost, 2)
 	o.Title = fmt.Sprintf("%s: %+.1f%% after fees (%d legs)", short(e.Title, 70), o.ReturnPct, len(legs))
 	o.Details = map[string]any{"payout_per_set": payout, "cost_per_set_after_fees": round(cost, 4), "fee_per_side": round(fee, 4), "min_sets": sets,
-		"fee_per_side_effective": fmt.Sprintf("%.2f%%–%.2f%%", loFee*100, hiFee*100)}
+		"fee_per_side_effective": fmt.Sprintf("%.2f%%–%.2f%%", loFee*100, hiFee*100), "fee_source": feeSource}
 	if o.DaysLeft > 0 {
 		o.Details["annualized_pct"] = round(annualize(edge/cost, o.DaysLeft), 1)
 	}
@@ -202,8 +239,8 @@ func Ladders(events []polymarket.Event, fee float64, now time.Time) []Opportunit
 					}
 					violations++
 					legs := []Leg{
-						{MarketID: B.ID, Question: B.Question, Outcome: B.Outcomes[0], Price: B.BestAsk, TokenID: B.TokenIDs[0]},
-						{MarketID: A.ID, Question: A.Question, Outcome: A.Outcomes[1], Price: 1 - A.BestBid, TokenID: A.TokenIDs[1]},
+						marketLeg(B, 0, B.BestAsk),
+						marketLeg(A, 1, 1-A.BestBid),
 					}
 					why := fmt.Sprintf("%q implies %q, so it can't be more likely, yet its YES bid %.3f is above the other's YES ask %.3f. YES on the wider market plus NO on the narrower one pays at least $1.",
 						short(A.Question, 90), short(B.Question, 90), A.BestBid, B.BestAsk)
