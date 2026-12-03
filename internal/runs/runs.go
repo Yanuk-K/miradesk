@@ -254,7 +254,14 @@ func Analyze(d *miramarket.StrategyDetail, labels map[string]Market, quotes ...Q
 // quote is the same current-market-price notion leg_stats uses for its
 // closing_price; a leg with no quote is marked "none", never valued at zero
 // silently.
-func AnalyzeWithMarks(ctx context.Context, d *miramarket.StrategyDetail, labels map[string]Market, q Quotes) *Analysis {
+func AnalyzeWithMarks(ctx context.Context, d *miramarket.StrategyDetail, labels map[string]Market, q Quotes, perpSides ...map[string]string) *Analysis {
+	// sides says, per token, which way a perp leg was opened ("short"). A perp
+	// marked as if it were long reports the opposite P&L: seven BTC shorts on
+	// this book read +$14.98 where the truth was -$13.62.
+	var sides map[string]string
+	if len(perpSides) > 0 {
+		sides = perpSides[0]
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -477,9 +484,42 @@ func AnalyzeWithMarks(ctx context.Context, d *miramarket.StrategyDetail, labels 
 		}
 		if !marked[tok] && q != nil {
 			if px, ok := quote(ctx, q, l); ok && px > 0 {
-				l.OpenValue = held * px
-				l.MarkSource = MarkSourceMarket
-				marked[tok] = true
+				if l.Venue == "hyperliquid" {
+					// A perp's value is its margin plus (or, short, minus) the
+					// move on every coin held -- never shares x price, which is
+					// notional and counts leverage as profit.
+					side := strings.ToLower(sides[tok])
+					// EntryPrice is only set after this pass, so read the fill
+					// price the trades recorded (entryValue / entryShares).
+					entry := 0.0
+					if l.entryShares > 0 {
+						entry = l.entryValue / l.entryShares
+					} else if held > 0 {
+						entry = l.entryValue / held
+					}
+					if side != "" && entry > 0 {
+						cost := l.BoughtUSD
+						if l.Shares > 0 {
+							cost = l.BoughtUSD * (held / l.Shares)
+						}
+						move := px - entry
+						if side == "short" {
+							move = -move
+						}
+						l.OpenValue = cost + move*held
+						l.MarkSource = MarkSourceMarket
+						marked[tok] = true
+					} else {
+						// No side known: a number here would be a guess about
+						// which way the position is, and has been reported as
+						// profit before. Leave it unmarked.
+						l.MarkSource = MarkSourceNone
+					}
+				} else {
+					l.OpenValue = held * px
+					l.MarkSource = MarkSourceMarket
+					marked[tok] = true
+				}
 			}
 		}
 		if !marked[tok] {

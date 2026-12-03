@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Yanuk-K/miradesk/internal/httpx"
+	"github.com/Yanuk-K/miradesk/internal/strategy"
 	"github.com/Yanuk-K/miradesk/internal/miramarket"
 	"github.com/Yanuk-K/miradesk/internal/store"
 	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
@@ -198,7 +199,41 @@ func (b *Book) analyze(ctx context.Context, d *miramarket.StrategyDetail, labels
 		// the CLOB/Gamma mid, so an open demo leg is not left at zero.
 		q = HistoryQuotes{PM: b.PM, Fallback: fallback}
 	}
-	return AnalyzeWithMarks(ctx, d, labels, q)
+	return AnalyzeWithMarks(ctx, d, labels, q, b.perpSides(ctx, d))
+}
+
+// perpSides reads the run's own strategy graph and says which way each perp leg
+// was opened. Empty when the graph cannot be read: assuming a side is what let
+// seven BTC shorts be valued as longs, and the book report $28.50 of profit that
+// did not exist.
+func (b *Book) perpSides(ctx context.Context, d *miramarket.StrategyDetail) map[string]string {
+	if b.Store == nil && b.CLI == nil {
+		return nil
+	}
+	raw, err := b.Graph(ctx, &Analysis{StrategyID: d.ID, RunID: d.RunID, RunStatus: d.RunStatus})
+	if err != nil {
+		return nil
+	}
+	g, err := strategy.Parse(raw)
+	if err != nil || g == nil {
+		return nil
+	}
+	sides := map[string]string{}
+	for _, n := range g.Nodes {
+		if n.Action == nil || n.Action.Target.Market == nil {
+			continue
+		}
+		m := n.Action.Target.Market
+		if !strings.HasPrefix(m.TokenID, "hl:") {
+			continue
+		}
+		side := "long"
+		if strings.EqualFold(m.OutcomeToken, "SHORT") {
+			side = "short"
+		}
+		sides[m.TokenID] = side
+	}
+	return sides
 }
 
 func rowOf(a *Analysis, it miramarket.StrategyItem) Row {

@@ -395,3 +395,51 @@ func TestReconcileNoteNamesTheMissingPiece(t *testing.T) {
 		t.Fatalf("the reconciling note must name the unpriced open leg:\n%s", all)
 	}
 }
+
+// fakeQuotes marks every perp coin at one price.
+type fakeQuotes struct{ hl float64 }
+
+func (f fakeQuotes) PolymarketMid(context.Context, string) (float64, bool) { return 0, false }
+func (f fakeQuotes) HyperliquidMark(context.Context, string) (float64, bool) {
+	return f.hl, f.hl > 0
+}
+
+// A Hyperliquid leg is valued as margin plus the move on the coins held, in the
+// direction it was actually opened. Marking a short as if it were long is what
+// reported seven BTC shorts as +$14.98 when they were -$13.62.
+func TestAnalyzeValuesPerpLegsByTheirOwnSide(t *testing.T) {
+	const detail = `{"ok":true,"id":"jd79rx","name":"btc-short","status":"active","source":"app","initialPrincipalUsd":100,
+	  "runId":"run1","runStatus":"running","runCount":1,"run":{"isDemo":true},
+	  "executedTrades":[{"at":1790000000000,"intentAt":1790000000000,"costBasisUsd":100,"fillPriceUsd":56740.5,
+	    "nodeKey":"n1","shareSize":0.0017624,"side":"buy","status":"completed","tokenId":"hl:BTC"}],
+	  "settlement":[]}`
+	d, err := miramarket.ParseDetail([]byte(detail))
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := map[string]Market{"hl:BTC": {Venue: "hyperliquid", MarketID: "hl:BTC", Label: "BTC-PERP", Outcome: "SHORT"}}
+	q := fakeQuotes{hl: 59307}
+
+	short := AnalyzeWithMarks(context.Background(), d, labels, q, map[string]string{"hl:BTC": "short"})
+	if len(short.Legs) != 1 {
+		t.Fatalf("legs: %+v", short.Legs)
+	}
+	if got := short.Legs[0].OpenPnLUSD; math.Abs(got-(-4.5177)) > 0.01 {
+		t.Fatalf("a short from 56,740.5 marked at 59,307 lost $4.52, got %v", got)
+	}
+	if short.Legs[0].OpenPnLUSD > 0 {
+		t.Fatal("a rising mark must not make a short a profit")
+	}
+
+	long := AnalyzeWithMarks(context.Background(), d, labels, q, map[string]string{"hl:BTC": "long"})
+	if got := long.Legs[0].OpenPnLUSD; math.Abs(got-4.5177) > 0.01 {
+		t.Fatalf("the same leg as a long gained $4.52, got %v", got)
+	}
+
+	// With no side, a number would be a guess: the leg stays unmarked rather
+	// than reporting a direction nobody checked.
+	unknown := AnalyzeWithMarks(context.Background(), d, labels, q)
+	if unknown.Legs[0].MarkSource != MarkSourceNone || unknown.Legs[0].OpenPnLUSD != 0 {
+		t.Fatalf("unmarked leg: source %q pnl %v", unknown.Legs[0].MarkSource, unknown.Legs[0].OpenPnLUSD)
+	}
+}
