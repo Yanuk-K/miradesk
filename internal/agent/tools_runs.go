@@ -61,12 +61,15 @@ func strategyRuns(c *Call, args json.RawMessage) (any, error) {
 			}
 		}
 		rows = runs.Filter(rows, a.Mode)
+		// A book that was reset measures from its own start: what ran before it
+		// is history, and counting it would keep a record nobody believes in.
+		since := b.ResetAt(c.Ctx)
 		// Demo principals are paper money (often $1000s): never add them to live.
 		recs := map[string]runs.Record{}
 		if a.Mode == "live" || a.Mode == "demo" {
-			recs[a.Mode] = runs.Summarize(rows)
+			recs[a.Mode] = runs.SummarizeSince(rows, since)
 		} else {
-			recs["live"], recs["demo"] = runs.Summarize(runs.Filter(rows, "live")), runs.Summarize(runs.Filter(rows, "demo"))
+			recs["live"], recs["demo"] = runs.SummarizeSince(runs.Filter(rows, "live"), since), runs.SummarizeSince(runs.Filter(rows, "demo"), since)
 		}
 		table := make([]map[string]any, 0, len(rows))
 		for _, r := range rows {

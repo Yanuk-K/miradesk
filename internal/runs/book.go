@@ -2,6 +2,7 @@ package runs
 
 import (
 	"context"
+	"errors"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -106,6 +107,54 @@ const (
 )
 
 func key(strategyID string) string { return "mm_run:" + strategyID }
+
+// errNoStore is returned when the desk has no store to keep a marker in.
+var errNoStore = errors.New("no store")
+
+// resetKey holds the moment the book last started fresh.
+const resetKey = "mm_book_reset_at"
+
+// Since keeps the rows whose run started at or after t; a zero t keeps every
+// row. A row whose start time cannot be read is kept -- it is more honest to
+// show an undated run than to hide it.
+func Since(rows []Row, t time.Time) []Row {
+	if t.IsZero() {
+		return rows
+	}
+	out := make([]Row, 0, len(rows))
+	for _, r := range rows {
+		started, err := time.ParseInLocation("2006-01-02 15:04:05", r.StartedAt, time.UTC)
+		if err != nil || !started.Before(t.UTC().Truncate(time.Second)) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// ResetAt is when the book last started fresh (zero when it never has).
+func (b *Book) ResetAt(ctx context.Context) time.Time {
+	if b.Store == nil {
+		return time.Time{}
+	}
+	raw, err := b.Store.Get(ctx, resetKey)
+	if err != nil || raw == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// ResetBook starts the book fresh from `at`: everything that began before it
+// stays readable as history but is out of the totals.
+func (b *Book) ResetBook(ctx context.Context, at time.Time) error {
+	if b.Store == nil {
+		return errNoStore
+	}
+	return b.Store.Put(ctx, resetKey, at.UTC().Format(time.RFC3339))
+}
 
 func (b *Book) strategies(ctx context.Context, refresh bool) ([]miramarket.StrategyItem, error) {
 	b.mu.Lock()
@@ -516,13 +565,25 @@ type Record struct {
 	BySource        []Bucket `json:"by_source"`
 	Failures        []Bucket `json:"failure_categories"`
 	Note            string   `json:"note,omitempty"`
+	// ResetAt says the book was started fresh here: rows that began earlier are
+	// history and are not in these totals.
+	ResetAt string `json:"reset_at,omitempty"`
 }
 
 // Summarize builds the track record over rows (already filtered by mode).
 // Win rate, profit factor and best/worst use PnL net of modelled fees; the
 // gross totals stay alongside so the difference is visible.
-func Summarize(rows []Row) Record {
+func Summarize(rows []Row) Record { return SummarizeSince(rows, time.Time{}) }
+
+// SummarizeSince is Summarize over the rows that began at or after `since`
+// (zero time: all of them), so a reset book measures from its own start instead
+// of inheriting a record nobody believes in any more.
+func SummarizeSince(rows []Row, since time.Time) Record {
+	rows = Since(rows, since)
 	rec := Record{}
+	if !since.IsZero() {
+		rec.ResetAt = since.UTC().Format("2006-01-02T15:04:05Z")
+	}
 	buckets := map[string]map[string]*Bucket{"mode": {}, "venue": {}, "status": {}, "source": {}, "fail": {}}
 	add := func(dim, k string, r Row) {
 		if k == "" {
