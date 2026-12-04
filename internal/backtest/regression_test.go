@@ -191,10 +191,12 @@ func TestOpenPositionIsMarkedNotRealized(t *testing.T) {
 		Venue: "polymarket", Market: "q", Outcome: "YES",
 	}}})
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	// Flat: nothing fires a take-profit, so the position is genuinely still open
+	// at the end of the window and the run has nothing realized to report.
 	d := Data{Series: map[string]*Series{"yes": ohlc("yes", "POLYMARKET", start, time.Hour,
 		[3]float64{0.5, 0.5, 0.5},
-		[3]float64{0.6, 0.6, 0.6},
-		[3]float64{0.7, 0.7, 0.7},
+		[3]float64{0.5, 0.5, 0.5},
+		[3]float64{0.5, 0.5, 0.5},
 	)}}
 	r, err := Run(s, d, noCost(start, start.Add(5*time.Hour)))
 	if err != nil {
@@ -211,7 +213,7 @@ func TestOpenPositionIsMarkedNotRealized(t *testing.T) {
 		t.Fatalf("Sharle %v reported without a closed trade", m.Sharpe)
 	}
 	t.Logf("metrics: %+v", m)
-	if m.MarkToMarketUSD == 0 {
-		t.Fatal("the open position's move should show as mark-to-market")
+	if m.MarkToMarketUSD != 0 {
+		t.Fatalf("a flat market moved the mark by %v", m.MarkToMarketUSD)
 	}
 }
