@@ -152,6 +152,13 @@ type Metrics struct {
 	Principal       float64 `json:"principal_usd"`
 	FinalEquity     float64 `json:"final_equity_usd"`
 	TotalReturnPct  float64 `json:"total_return_pct"`
+	// RealizedPnLUSD is the money from positions that were actually closed
+	// (an exit, a settlement, or a liquidation). TotalReturnPct includes open
+	// positions marked to the last print, which is not money yet: a run with no
+	// closed round trip has a realized result of zero whatever the mark says.
+	RealizedPnLUSD  float64 `json:"realized_pnl_usd"`
+	// MarkToMarketUSD is the part of the unrealized result carried at the end.
+	MarkToMarketUSD float64 `json:"mark_to_market_usd"`
 	MaxDrawdownPct  float64 `json:"max_drawdown_pct"`
 	Sharpe          float64 `json:"sharpe_annualized"`
 	Trades          int     `json:"trades"`
@@ -1166,14 +1173,25 @@ func (sm *sim) finish(timeline []int64, rets []float64) {
 			}
 		}
 	}
+	for _, tr := range sm.res.Trades {
+		if tr.Side == "CLOSE" || tr.Side == "SETTLE" || tr.Side == "LIQ" {
+			m.RealizedPnLUSD += tr.PnL
+		}
+	}
+	m.RealizedPnLUSD = r2(m.RealizedPnLUSD)
+	m.MarkToMarketUSD = r2(m.FinalEquity - m.Principal - m.RealizedPnLUSD)
 	if m.ClosedTrades > 0 {
 		m.WinRatePct = r2(float64(wins) / float64(m.ClosedTrades) * 100)
 	}
 	m.FeesUSD, m.FundingUSD = r2(m.FeesUSD), r2(m.FundingUSD)
 	m.ExposurePct = r2(float64(sm.exposure) / float64(len(timeline)) * 100)
-	if len(rets) > 2 {
+	// A Sharpe from a handful of bars on one open position is noise, and it was
+	// being reported as if it were a result. It needs closed round trips and a
+	// window long enough for the number to mean anything (30 days).
+	windowSecs := float64(tEnd - timeline[0])
+	if len(rets) > 2 && m.ClosedTrades > 0 && windowSecs >= 30*24*3600 {
 		mean, sd := meanStd(rets)
-		dt := float64(tEnd-timeline[0]) / float64(len(timeline)-1)
+		dt := windowSecs / float64(len(timeline)-1)
 		if sd > 0 && dt > 0 {
 			m.Sharpe = r2(mean / sd * math.Sqrt(365*24*3600/dt))
 		}

@@ -22,7 +22,11 @@ const DataV2 = DataURL + "/v2"
 // "data", and paginated routes add a "pagination" object we do not follow
 // (the desk reads the newest N rows, not a full crawl).
 type envelope[T any] struct {
-	Data T `json:"data"`
+	Data       T `json:"data"`
+	Pagination struct {
+		HasMore    bool   `json:"has_more"`
+		NextCursor string `json:"next_cursor"`
+	} `json:"pagination"`
 }
 
 // FlowTrade is one fill from the data-api tape.
@@ -99,10 +103,71 @@ type TapeFilter struct {
 	Limit       int     // max 500
 	ConditionID string  // one market
 	Wallet      string  // one trader
+	// Cursor continues a previous page. The data API is cursor-only: an
+	// `offset` is rejected outright, so walking back through a window means
+	// following `pagination.next_cursor`.
+	Cursor string
 }
 
-// Tape returns recent taker fills, newest first.
+// TapePage is one page of the tape and the cursor that fetches the next, older
+// page. `HasMore` is the venue's own answer, not a guess from the page size.
+type TapePage struct {
+	Trades []FlowTrade
+	Next   string
+	HasMore bool
+}
+
+// Tape returns recent taker fills, newest first: the first page only. Callers
+// that need a window use TapeSince.
 func (c *Client) Tape(ctx context.Context, f TapeFilter) ([]FlowTrade, error) {
+	page, err := c.TapePage(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	return page.Trades, nil
+}
+
+// TapeSince walks cursor pages until it has prints older than `from`, the
+// venue runs out, or `maxPages` is reached. The newest-first tape means a
+// single page of 500 can cover hours on a busy market and miss most of a quiet
+// one, which is exactly the case a maker fill model needs: a book that trades
+// rarely.
+func (c *Client) TapeSince(ctx context.Context, f TapeFilter, from time.Time, maxPages int) ([]FlowTrade, int, error) {
+	if maxPages < 1 {
+		maxPages = 1
+	}
+	var out []FlowTrade
+	cursor := ""
+	pages := 0
+	for pages < maxPages {
+		page, err := c.TapePage(ctx, TapeFilter{MinUSD: f.MinUSD, Limit: f.Limit, ConditionID: f.ConditionID, Wallet: f.Wallet, Cursor: cursor})
+		if err != nil {
+			if pages == 0 {
+				return nil, 0, err
+			}
+			break // keep what the earlier pages gave us
+		}
+		pages++
+		out = append(out, page.Trades...)
+		oldest := int64(0)
+		for _, t := range page.Trades {
+			if oldest == 0 || t.Time < oldest {
+				oldest = t.Time
+			}
+		}
+		if !page.HasMore || page.Next == "" || len(page.Trades) == 0 {
+			break
+		}
+		if !from.IsZero() && oldest > 0 && oldest <= from.Unix() {
+			break // this page already reaches back past the window
+		}
+		cursor = page.Next
+	}
+	return out, pages, nil
+}
+
+// TapePage returns one page of recent taker fills, newest first.
+func (c *Client) TapePage(ctx context.Context, f TapeFilter) (TapePage, error) {
 	if f.Limit <= 0 || f.Limit > 500 {
 		f.Limit = 200
 	}
@@ -117,16 +182,18 @@ func (c *Client) Tape(ctx context.Context, f TapeFilter) ([]FlowTrade, error) {
 	if f.Wallet != "" {
 		q.Set("user", f.Wallet)
 	}
+	if f.Cursor != "" {
+		q.Set("cursor", f.Cursor)
+	}
 	var env envelope[[]rawTrade]
 	if err := c.h.JSON(ctx, httpx.Req{URL: DataV2 + "/trades", Query: q, TTL: 20 * time.Second}, &env); err != nil {
-		return nil, err
+		return TapePage{}, err
 	}
-	raw := env.Data
-	out := make([]FlowTrade, 0, len(raw))
-	for _, r := range raw {
+	out := make([]FlowTrade, 0, len(env.Data))
+	for _, r := range env.Data {
 		out = append(out, r.trade())
 	}
-	return out, nil
+	return TapePage{Trades: out, Next: env.Pagination.NextCursor, HasMore: env.Pagination.HasMore}, nil
 }
 
 // MarketsByCondition looks open markets up by condition id (≤ 50 per call).

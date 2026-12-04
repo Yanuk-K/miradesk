@@ -257,21 +257,39 @@ func (h *Hub) LoadBacktestData(ctx context.Context, s *strategy.Strategy, o Load
 						}
 					}
 					if o.NeedTape && se != nil && m.ConditionID != "" {
-						trades, terr := h.PM.Tape(ctx, polymarket.TapeFilter{ConditionID: m.ConditionID, Limit: 500})
+						// One page of 500 covers hours on a busy market and almost
+						// nothing of a quiet one -- the exact case a maker model
+						// needs -- so walk cursor pages back to the window's start.
+						trades, pages, terr := h.PM.TapeSince(ctx, polymarket.TapeFilter{ConditionID: m.ConditionID, Limit: 500}, o.Start, 10)
 						if terr != nil {
 							mu.Lock()
 							notes = append(notes, fmt.Sprintf("Polymarket tape unavailable for %s (%v); maker entries cannot fill.", shortLabel(m.Question), terr))
 							mu.Unlock()
 						} else {
 							var skipped, complement int
+							// Build the tape in our token's frame first: a print on
+							// the other side of the same market is the same trade seen
+							// from across the book (our token traded at 1-p, same size,
+							// same time), and dropping those threw away most of a
+							// two-sided tape on any real market.
+							mapped := make([]polymarket.FlowTrade, 0, len(trades)*2)
 							for _, tr := range trades {
-								if tr.Asset != r.token {
-									complement++
+								if tr.Price <= 0 || tr.Price > 1 || tr.Size <= 0 {
 									continue
 								}
-								if tr.Price <= 0 || tr.Size <= 0 {
+								if tr.Asset == r.token {
+									mapped = append(mapped, tr)
 									continue
 								}
+								complement++
+								// Side is left unknown: a BUY on the complement is a
+								// SELL on ours, and an unknown side is the
+								// conservative choice for a queue model.
+								mapped = append(mapped, polymarket.FlowTrade{
+									Time: tr.Time, Asset: r.token, Price: 1 - tr.Price, Size: tr.Size, Wallet: tr.Wallet,
+								})
+							}
+							for _, tr := range mapped {
 								if tr.Time*1000 > asOf.UnixMilli() {
 									skipped++
 									continue
@@ -288,19 +306,19 @@ func (h *Hub) LoadBacktestData(ctx context.Context, s *strategy.Strategy, o Load
 							sort.Slice(se.Prints, func(i, j int) bool { return se.Prints[i].T < se.Prints[j].T })
 							mu.Lock()
 							if len(se.Prints) > 0 {
-								notes = append(notes, fmt.Sprintf("Polymarket tape for %s: %d taker print(s) from %s to %s (the data API's latest 500; prints outside that window are absent, so maker fills there are understated).",
+								notes = append(notes, fmt.Sprintf("Polymarket tape for %s: %d print(s) from %s to %s, %d page(s) walked (%d mirrored from the complement token).",
 									shortLabel(m.Question), len(se.Prints),
 									time.UnixMilli(se.Prints[0].T).UTC().Format("2006-01-02 15:04"),
-									time.UnixMilli(se.Prints[len(se.Prints)-1].T).UTC().Format("2006-01-02 15:04")))
+									time.UnixMilli(se.Prints[len(se.Prints)-1].T).UTC().Format("2006-01-02 15:04"),
+									pages, complement))
 							} else {
 								notes = append(notes, fmt.Sprintf("Polymarket tape for %s has no prints inside the window; maker entries cannot fill.", shortLabel(m.Question)))
 							}
 							if skipped > 0 {
 								notes = append(notes, fmt.Sprintf("%d Polymarket print(s) after as_of were excluded.", skipped))
 							}
-							if complement > 0 {
-								notes = append(notes, fmt.Sprintf("%d Polymarket print(s) on the complement token were not converted, so maker fills may be understated.", complement))
-							}
+							// Complement prints are converted now (see the tape note above); a
+							// second note saying they were dropped would contradict it.
 							mu.Unlock()
 						}
 					}

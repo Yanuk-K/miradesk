@@ -182,3 +182,36 @@ func TestRegressionSameBarTPAndStopPrefersStop(t *testing.T) {
 		t.Errorf("equity %v, want 96.67 (stopped at 2900)", r.Metrics.FinalEquity)
 	}
 }
+
+// A run whose position is still open at the end has no realized result, however
+// far the mark has moved. The +21.84% backtest that started this work was one
+// unclosed taker fill reported as a result.
+func TestOpenPositionIsMarkedNotRealized(t *testing.T) {
+	s := compile(t, strategy.Spec{Name: "open", PrincipalUSD: 100, Legs: []strategy.LegSpec{{
+		Venue: "polymarket", Market: "q", Outcome: "YES",
+	}}})
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := Data{Series: map[string]*Series{"yes": ohlc("yes", "POLYMARKET", start, time.Hour,
+		[3]float64{0.5, 0.5, 0.5},
+		[3]float64{0.6, 0.6, 0.6},
+		[3]float64{0.7, 0.7, 0.7},
+	)}}
+	r, err := Run(s, d, noCost(start, start.Add(5*time.Hour)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := r.Metrics
+	if m.ClosedTrades != 0 {
+		t.Fatalf("closed trades %d, want 0", m.ClosedTrades)
+	}
+	if m.RealizedPnLUSD != 0 {
+		t.Fatalf("an open position realized %v", m.RealizedPnLUSD)
+	}
+	if m.Sharpe != 0 {
+		t.Fatalf("Sharle %v reported without a closed trade", m.Sharpe)
+	}
+	t.Logf("metrics: %+v", m)
+	if m.MarkToMarketUSD == 0 {
+		t.Fatal("the open position's move should show as mark-to-market")
+	}
+}
