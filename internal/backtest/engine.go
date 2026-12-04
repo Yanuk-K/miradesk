@@ -171,6 +171,11 @@ type Metrics struct {
 	BenchmarkLabel  string  `json:"buy_and_hold_market"`
 	Liquidations    int     `json:"liquidations"`
 	SkippedBuys     int     `json:"skipped_buys"`
+	// UnverifiedFills counts taker entries filled at the bar price because the
+	// tape had no print at or better around the decision. Those prices are an
+	// assumption, not a trade, and the count is reported so they cannot pass as
+	// evidence.
+	UnverifiedFills int `json:"unverified_fills"`
 	OpenAtEnd       int     `json:"positions_open_at_end"`
 	ConditionsFired int     `json:"conditions_fired"`
 	ConditionsArmed int     `json:"conditions_armed_at_end"`
@@ -755,6 +760,47 @@ func (sm *sim) cancelRestingFor(p *position, t int64) {
 	}
 }
 
+
+// tapeFillPrice is the volume-weighted price of the prints a taker order would
+// have met: inside a short window after the decision (feed plus order latency,
+// then a minute), on the side it lifts, at or better than the price it was
+// willing to pay. ok=false means the tape says nothing about this trade.
+func (sm *sim) tapeFillPrice(token string, t int64, limit, qty float64, short bool) (float64, bool) {
+	se := sm.d.Series[token]
+	if se == nil || len(se.Prints) == 0 || qty <= 0 {
+		return 0, false
+	}
+	from := t*1000 + DefaultFeedLatency.Milliseconds() + DefaultOrderLatency.Milliseconds()
+	to := from + 60_000
+	buy := !short
+	spent, got := 0.0, 0.0
+	for _, pr := range se.Prints {
+		if pr.T < from || pr.T > to || pr.Size <= 0 || pr.Price <= 0 {
+			continue
+		}
+		better := (buy && pr.Price <= limit+1e-9) || (!buy && pr.Price >= limit-1e-9)
+		if !better {
+			continue
+		}
+		if pr.Side != "" && ((buy && pr.Side != "SELL") || (!buy && pr.Side != "BUY")) {
+			continue // our aggressor meets the other side
+		}
+		take := math.Min(pr.Size, qty-got)
+		if take <= 0 {
+			break
+		}
+		spent += take * pr.Price
+		got += take
+		if qty-got <= 1e-9 {
+			break
+		}
+	}
+	if got <= 0 {
+		return 0, false
+	}
+	return spent / got, true
+}
+
 func (sm *sim) execAction(n *strategy.Node, t int64, cash float64, up *position, frac float64) {
 	a := n.Action
 	// Each execution of an action starts its own race (an action reachable
@@ -783,6 +829,17 @@ func (sm *sim) execAction(n *strategy.Node, t int64, cash float64, up *position,
 			lev = float64(max(a.Target.Leverage, 1))
 		}
 		short := strings.EqualFold(m.OutcomeToken, "SHORT")
+		if sm.p.FillModel.Mode() != FillModeMaker {
+			// A taker order pays what the book shows, not what the bar closed at.
+			// Where the tape has prints around the decision, the fill is their
+			// volume-weighted price; where it has none, the bar price stands but is
+			// counted as unverified, because it is an assumption rather than a trade.
+			if vwap, ok := sm.tapeFillPrice(m.TokenID, t, px, cash*lev/px, short); ok {
+				px = vwap
+			} else {
+				sm.res.Metrics.UnverifiedFills++
+			}
+		}
 		if sm.p.FillModel.Mode() == FillModeMaker {
 			// A maker entry joins the touch instead of crossing it. It pays no
 			// taker fee (and no rebate is credited, which is conservative) but

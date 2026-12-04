@@ -410,7 +410,9 @@ func strategyBacktest(c *Call, args json.RawMessage) (any, error) {
 	}
 	c.Status("Loading price history")
 	data, notes, err := c.A.d.Markets.LoadBacktestData(c.Ctx, ss.s, markets.LoadOptions{Start: start, End: end, AsOf: asOf,
-		NeedTape: p.FillModel.Mode() == backtest.FillModeMaker, StockSource: a.StockSource})
+		// Every fill model needs the tape now: the maker rests on it, and the taker
+		// checks its fill against it instead of trusting the bar's close.
+		NeedTape: true, StockSource: a.StockSource})
 	if err != nil {
 		return nil, err
 	}
