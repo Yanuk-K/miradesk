@@ -176,6 +176,10 @@ type Metrics struct {
 	// assumption, not a trade, and the count is reported so they cannot pass as
 	// evidence.
 	UnverifiedFills int `json:"unverified_fills"`
+	// FeeAssumed counts fills charged the platform's default rate because the
+	// market's own schedule could not be read. Polymarket markets vary from
+	// fee-free to the cap, so a default is a guess, and a guess must be visible.
+	FeeAssumed int `json:"fee_assumed_fills"`
 	OpenAtEnd       int     `json:"positions_open_at_end"`
 	ConditionsFired int     `json:"conditions_fired"`
 	ConditionsArmed int     `json:"conditions_armed_at_end"`
@@ -1091,6 +1095,9 @@ func (sm *sim) feeBps(venue, token string, price float64) float64 {
 			if m.FeeExp > 0 {
 				exp = m.FeeExp
 			}
+		} else {
+			// The cap stands in for a schedule nobody read. Name it.
+			sm.res.Metrics.FeeAssumed++
 		}
 		// Polymarket charges rate x (p(1-p))^exponent per SHARE. As a fraction
 		// of the spend that is that figure over p — which only collapses to
