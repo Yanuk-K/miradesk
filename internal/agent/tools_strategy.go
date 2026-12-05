@@ -233,7 +233,12 @@ func strategyCreate(c *Call, args json.RawMessage) (any, error) {
 		capRows = append(capRows, map[string]any{"node": f.NodeID, "action": n.Action.ActionType, "capital_if_reached_usd": r(f.CapitalUSD, 2)})
 	}
 	_ = c.Out.Table(c.Name("Strategy flow: "+short(a.Name, 40)), desc, flowRows(s, labels))
-	out := map[string]any{"saved": true, "strategy_id": row.ID, "name": a.Name, "flow": desc, "validator": rep.Validator, "warnings": rep.Warnings,
+	// Say what this is, not just that it saved. A leg with a take-profit passes
+	// every gate and still behaves like a bet, so the shape travels with the
+	// draft and the agent has to see it before it posts.
+	shape := strategy.ClassifyStrategy(s)
+	out := map[string]any{"saved": true, "strategy_id": row.ID, "name": a.Name, "shape": shape.String(),
+		"shape_note": shapeNote(shape), "flow": desc, "validator": rep.Validator, "warnings": rep.Warnings,
 		"capital_estimate": capRows, "nodes": nodeIndex(s), "next": "Backtest with strategy_backtest; push to Miramarket only when the user asks (miramarket_push)."}
 	if a.ThesisID != "" && c.A.d.Theses != nil {
 		if t, err := c.A.d.Theses.Get(c.Ctx, a.ThesisID); err != nil {
@@ -658,4 +663,18 @@ func calibrate(c *Call, p *backtest.Params, a btArgs) []string {
 	}
 	sort.Strings(notes)
 	return notes
+}
+
+// shapeNote is the one sentence a draft's shape earns. Empty for a strategy
+// that opens more than one position or names what would break its thesis: those
+// already have something to be wrong about.
+func shapeNote(sh strategy.Shape) string {
+	switch {
+	case sh.Legs >= 2:
+		return ""
+	case sh.ThesisBreak:
+		return "One position, with an exit that watches another market. That is the minimum for a thesis rather than a price bet."
+	default:
+		return "One position and a price exit. This is a bet with a stop, not a strategy: add a leg (a related market, the other outcome, or the same ticker's perp) or exit_when on the market that would break the thesis."
+	}
 }
