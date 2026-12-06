@@ -19,6 +19,9 @@ const (
 	SigPNL         = "PNL_USD"
 	SigTime        = "TIME_SINCE_GROUP_SECONDS"
 	SigResolution  = "TIME_TO_RESOLUTION_SECONDS"
+	// SigLimit is not a price watch: the runtime places a resting order at
+	// Threshold and the condition is met when that order fills.
+	SigLimit = "LIMIT_PRICE"
 )
 
 const (
@@ -66,10 +69,20 @@ type Condition struct {
 	Signal     string         `json:"signal"`
 	Trigger    string         `json:"trigger"` // CROSS_ABOVE | CROSS_BELOW
 	Threshold  float64        `json:"threshold"`
+	// Limit is only read for SigLimit: when the resting order is cancelled
+	// unfilled, and whether its price comes from the book instead of Threshold.
+	Limit      *LimitSpec     `json:"limit,omitempty"`
 	Timing     *Timing        `json:"timing,omitempty"`
 	Reference  map[string]any `json:"reference,omitempty"`
 	Stabilizer map[string]any `json:"stabilizers,omitempty"`
 	Conjuncts  []Condition    `json:"conjuncts,omitempty"`
+}
+
+// LimitSpec is the product's `limit` block on a LIMIT_PRICE condition.
+type LimitSpec struct {
+	ExpiresAfterSeconds int64  `json:"expires_after_seconds,omitempty"`
+	ExpiresAtDayEnd     bool   `json:"expires_at_day_end,omitempty"`
+	PriceFrom           string `json:"price_from,omitempty"`
 }
 
 type MarketRef struct {

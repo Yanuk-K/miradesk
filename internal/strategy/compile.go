@@ -39,6 +39,8 @@ type EntryTier struct {
 	Op        string  `json:"op"`
 	Threshold float64 `json:"threshold"`
 	Pct       float64 `json:"pct"`
+	// LimitPrice rests this slice at a price instead of taking the touch.
+	LimitPrice float64 `json:"limit_price,omitempty"`
 }
 
 // CondSpec describes one trigger.
@@ -65,6 +67,13 @@ type LegSpec struct {
 	AllocationPct float64     `json:"allocation_pct,omitempty"`
 	Leverage      int         `json:"leverage,omitempty"`
 	EntryTiers    []EntryTier `json:"entry_tiers,omitempty"`
+	// LimitPrice makes the entry rest on the venue's book instead of buying
+	// at the touch: a LIMIT_PRICE condition at this price, with the BUY under
+	// it. It is a fraction 0-1 on Polymarket (0.42 = 42c) and dollars per
+	// coin on a perp. Zero means market entry.
+	LimitPrice          float64 `json:"limit_price,omitempty"`
+	LimitExpirySeconds  int64   `json:"limit_expiry_seconds,omitempty"`
+	LimitExpiresAtDayEnd bool   `json:"limit_expires_at_day_end,omitempty"`
 	TakeProfits   []ExitSpec  `json:"take_profits,omitempty"`
 	StopLoss      *ExitSpec   `json:"stop_loss,omitempty"`
 	TimeExit      *CondSpec   `json:"time_exit,omitempty"`
@@ -354,6 +363,32 @@ func (c *compiler) condition(cs CondSpec, level int) (string, error) {
 	return c.rawCondition(level, cond, cs.Signal), nil
 }
 
+// limitCondition is the entry that rests on the book. A buy wants the price
+// at or below its limit (CROSS_BELOW); a short perp wants the price to come up
+// to it (CROSS_ABOVE), because the short is sold at a level above the market.
+func (c *compiler) limitCondition(m *ResolvedMarket, l LegSpec, price float64, level int) (string, error) {
+	if price <= 0 {
+		return "", fmt.Errorf("limit_price must be greater than zero")
+	}
+	if m.Venue == VenuePolymarket && price >= 1 {
+		return "", fmt.Errorf("limit_price on Polymarket is a fraction of a dollar (0.42 = 42c), got %g", price)
+	}
+	trig := "CROSS_BELOW"
+	if strings.EqualFold(m.Outcome, "SHORT") {
+		trig = "CROSS_ABOVE"
+	}
+	cond := Condition{
+		Watch:     Watch{Venue: m.Venue, MarketID: m.MarketID, OutcomeToken: m.Outcome, TokenID: m.TokenID},
+		Signal:    SigLimit,
+		Trigger:   trig,
+		Threshold: price,
+	}
+	if l.LimitExpirySeconds > 0 || l.LimitExpiresAtDayEnd {
+		cond.Limit = &LimitSpec{ExpiresAfterSeconds: l.LimitExpirySeconds, ExpiresAtDayEnd: l.LimitExpiresAtDayEnd}
+	}
+	return c.rawCondition(level, cond, fmt.Sprintf("rest at %g until filled", price)), nil
+}
+
 func buildCondition(cs CondSpec, m *ResolvedMarket) (Condition, error) {
 	cond := Condition{Watch: Watch{Venue: m.Venue, MarketID: m.MarketID, OutcomeToken: m.Outcome, TokenID: m.TokenID}}
 	trig := func() (string, error) {
@@ -441,7 +476,24 @@ func (c *compiler) leg(l LegSpec, level int, alloc float64) (string, error) {
 		return "", fmt.Errorf("leverage is only supported on Hyperliquid perps")
 	}
 	if len(l.EntryTiers) == 0 {
-		return c.position(l, m, level, alloc, 0)
+		if l.LimitPrice <= 0 {
+			return c.position(l, m, level, alloc, 0)
+		}
+		buy, err := c.position(l, m, level, alloc, l.LimitPrice)
+		if err != nil {
+			return "", err
+		}
+		// The order rests at the price the author named; the BUY under it is
+		// what the venue executes when the order fills, so the condition is
+		// the entry rather than a filter in front of it.
+		cond, err := c.limitCondition(m, l, l.LimitPrice, level)
+		if err != nil {
+			return "", err
+		}
+		// Condition, group and the BUY under it share one level: the product
+		// checks that all three agree.
+		c.group(cond, level, []string{buy})
+		return cond, nil
 	}
 	total := 0.0
 	for _, t := range l.EntryTiers {

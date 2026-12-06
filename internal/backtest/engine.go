@@ -288,6 +288,10 @@ type armed struct {
 }
 
 type sim struct {
+	// limitFill is true while the actions of a LIMIT_PRICE condition run: that
+	// entry rests on the book, so it fills at its own price as a maker even
+	// when the run's fill model is taker.
+	limitFill bool
 	s        *strategy.Strategy
 	nodes    map[string]*strategy.Node
 	d        Data
@@ -510,6 +514,41 @@ func (sm *sim) isTrue(a *armed, t int64, _ int, fillOut *float64) bool {
 	case strategy.SigResolution:
 		m := sm.d.Meta[c.Watch.MarketID]
 		return m != nil && m.Resolved && m.ResolvedAt > 0 && t >= m.ResolvedAt
+	case strategy.SigLimit:
+		// A resting order, not a price watch: it fills when the tape trades at
+		// the limit or through it, and it fills at its own price. Never better
+		// than the limit — a fill inside the spread is the queue's reward, and
+		// assuming it would flatter every result.
+		token := c.Watch.TokenID
+		se := sm.d.Series[token]
+		if se == nil {
+			return false
+		}
+		i := se.idxAt(t)
+		if i < 0 {
+			return false
+		}
+		thr := c.Threshold
+		above := c.Trigger == "CROSS_ABOVE"
+		touched := false
+		if se.T[i] == t && se.High != nil && t > a.armedAt {
+			if (above && se.High[i] >= thr) || (!above && se.Low[i] <= thr) {
+				touched = true
+			}
+		}
+		if !touched && se.Close != nil {
+			px := se.Close[i]
+			if (above && px >= thr) || (!above && px <= thr) {
+				touched = true
+			}
+		}
+		if !touched {
+			return false
+		}
+		if fillOut != nil {
+			*fillOut = thr
+		}
+		return true
 	case strategy.SigProbability, strategy.SigPriceUSD, strategy.SigROI:
 		token := c.Watch.TokenID
 		above := c.Trigger == "CROSS_ABOVE"
@@ -628,8 +667,15 @@ func (sm *sim) fire(a *armed, t int64, why string, touch float64) {
 	// Actions on the watched token fill at the trigger price.
 	prev := sm.touch
 	sm.touch = nil
+	c := sm.nodes[a.cond].Condition
 	if touch > 0 {
-		sm.touch = map[string]float64{sm.nodes[a.cond].Condition.Watch.TokenID: touch}
+		// A resting order fills at its own price, never at the bar's close: the
+		// limit is what the venue was told, and a fill through it is the
+		// queue's reward rather than ours to book.
+		if c.Signal == strategy.SigLimit && c.Threshold > 0 {
+			touch = c.Threshold
+		}
+		sm.touch = map[string]float64{c.Watch.TokenID: touch}
 	}
 	defer func() { sm.touch = prev }()
 	sm.cancel[a.raceKey] = true // winner takes all among siblings
@@ -646,6 +692,9 @@ func (sm *sim) fire(a *armed, t int64, why string, touch float64) {
 	if g == nil {
 		return
 	}
+	prevLimit := sm.limitFill
+	sm.limitFill = c.Signal == strategy.SigLimit
+	defer func() { sm.limitFill = prevLimit }()
 	for _, aid := range g.ActionNodeIDs {
 		an := sm.nodes[aid]
 		if an == nil || an.Action == nil {
@@ -833,7 +882,7 @@ func (sm *sim) execAction(n *strategy.Node, t int64, cash float64, up *position,
 			lev = float64(max(a.Target.Leverage, 1))
 		}
 		short := strings.EqualFold(m.OutcomeToken, "SHORT")
-		if sm.p.FillModel.Mode() != FillModeMaker {
+		if sm.p.FillModel.Mode() != FillModeMaker && !sm.limitFill {
 			// A taker order pays what the book shows, not what the bar closed at.
 			// Where the tape has prints around the decision, the fill is their
 			// volume-weighted price; where it has none, the bar price stands but is
@@ -844,7 +893,7 @@ func (sm *sim) execAction(n *strategy.Node, t int64, cash float64, up *position,
 				sm.res.Metrics.UnverifiedFills++
 			}
 		}
-		if sm.p.FillModel.Mode() == FillModeMaker {
+		if sm.p.FillModel.Mode() == FillModeMaker || sm.limitFill {
 			// A maker entry joins the touch instead of crossing it. It pays no
 			// taker fee (and no rebate is credited, which is conservative) but
 			// only fills if the tape consumes the queue ahead of it.
@@ -1280,7 +1329,7 @@ func (sm *sim) finish(timeline []int64, rets []float64) {
 		}
 	}
 	sm.res.Notes = append(sm.res.Notes,
-		"Fills: "+sm.p.FillModel.Summary()+".",
+		"Fills: "+sm.p.FillModel.Summary()+"."+limitEntryNote(sm.s),
 		fmt.Sprintf("Costs: fee bps %v, slippage bps %v.", sm.p.FeeBps, sm.p.SlippageBps),
 	)
 	if sm.p.FillModel.Mode() == FillModeMaker {
@@ -1354,6 +1403,20 @@ func trim(f float64) string {
 func levText(l float64) string {
 	if l > 1 {
 		return fmt.Sprintf(", %gx", l)
+	}
+	return ""
+}
+
+// limitEntryNote says so when a LIMIT_PRICE entry fills as a maker inside an
+// otherwise taker run, because the fill summary alone would misdescribe it.
+func limitEntryNote(st *strategy.Strategy) string {
+	if st == nil {
+		return ""
+	}
+	for i := range st.Nodes {
+		if n := &st.Nodes[i]; n.Type == "CONDITION" && n.Condition != nil && n.Condition.Signal == strategy.SigLimit {
+			return " A LIMIT_PRICE entry rests on the book and fills at its own price as a maker, whatever the model above says; it pays no taker fee."
+		}
 	}
 	return ""
 }

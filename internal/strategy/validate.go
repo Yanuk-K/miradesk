@@ -244,7 +244,7 @@ func conjKey(c *Condition) string {
 func validateConjunct(id string, c *Condition, label string, e, w func(string, ...any)) {
 	isTime := c.Signal == SigTime || c.Signal == SigResolution
 	switch c.Signal {
-	case SigProbability, SigPriceUSD, SigTime, SigResolution, SigROI:
+	case SigProbability, SigPriceUSD, SigTime, SigResolution, SigROI, SigLimit:
 	case SigPNL:
 		e("Condition %s %s uses %s: Miramarket stores it but the runtime never reads it. Use ROI_PCT (signed percent under the BUY it measures), an absolute IMPLIED_PROBABILITY (0-1) or PRICE_USD threshold instead.", id, label, c.Signal)
 	default:
@@ -282,13 +282,26 @@ func validateConjunct(id string, c *Condition, label string, e, w func(string, .
 	}
 	v := c.Watch.Venue
 	isStock, isPerp := v == VenueBaseStocks, v == VenueHyperliquid
-	if (isStock || isPerp) && !isTime && c.Signal != SigPriceUSD && c.Signal != SigROI {
-		e("Condition %s %s watches %s with %s; stocks and perps only support PRICE_USD (or ROI_PCT on a position).", id, label, v, c.Signal)
+	// A perp can rest a limit order on Hyperliquid's own book; a tokenized
+	// stock has no resting order at all, so only PRICE_USD (or ROI_PCT on a
+	// position) is open to it.
+	if isStock && !isTime && c.Signal != SigPriceUSD && c.Signal != SigROI {
+		e("Condition %s %s watches %s with %s; a tokenized stock only supports PRICE_USD.", id, label, v, c.Signal)
+	} else if isPerp && !isTime && c.Signal != SigPriceUSD && c.Signal != SigROI && c.Signal != SigLimit {
+		e("Condition %s %s watches %s with %s; a perp supports PRICE_USD, ROI_PCT and LIMIT_PRICE.", id, label, v, c.Signal)
 	} else if !(isStock || isPerp) && c.Signal == SigPriceUSD {
 		e("Condition %s %s uses PRICE_USD on %s; PRICE_USD is only for BASE_STOCKS and HYPERLIQUID.", id, label, v)
 	}
 	if c.Signal == SigPriceUSD && !(c.Threshold > 0) {
 		e("Condition %s %s PRICE_USD threshold must be a positive dollar amount.", id, label)
+	}
+	if c.Signal == SigLimit {
+		if v == VenuePolymarket && (c.Threshold <= 0 || c.Threshold >= 1) {
+			e("Condition %s %s LIMIT_PRICE on Polymarket is a fraction of a dollar, strictly between 0 and 1 (got %g).", id, label, c.Threshold)
+		}
+		if v == VenueHyperliquid && !(c.Threshold > 0) {
+			e("Condition %s %s LIMIT_PRICE on a perp is dollars per coin and must be positive (got %g).", id, label, c.Threshold)
+		}
 	}
 	if c.Signal == SigProbability && (c.Threshold <= 0 || c.Threshold >= 1) {
 		e("Condition %s %s IMPLIED_PROBABILITY threshold must be strictly between 0 and 1 (got %g).", id, label, c.Threshold)
