@@ -446,9 +446,51 @@ func strategyBacktest(c *Call, args json.RawMessage) (any, error) {
 	if len(trades) > 30 {
 		trades = trades[:30]
 	}
+	// Whether the result could be luck. The equity curve is the sample; the
+	// trial count is how many strategies the desk has saved, because that is
+	// how many ideas were in the pool this one was picked from.
+	trials := 1
+	if rows, err := c.A.d.Store.ListStrategies(c.Ctx, 5000); err == nil && len(rows) > trials {
+		trials = len(rows)
+	}
+	honesty := honestyOf(res, trials)
+	if honesty.Note != "" {
+		res.Notes = append(res.Notes, "Honesty: "+honesty.Note+".")
+	} else {
+		// PSR and the deflated Sharpe assume a roughly symmetric return
+		// distribution. A binary payoff is not symmetric, so on Polymarket legs
+		// these are reported as diagnostics only; the closed-trade count and the
+		// Wilson bound on the win rate are what a verdict should rest on.
+		res.Notes = append(res.Notes, fmt.Sprintf("Honesty: %d closed trades, PSR %.2f and deflated %.2f against %d saved ideas (diagnostics only on binary legs), ES %.2f%% per bar, %.0f%% of the time under water, longest drawdown %.1f%%.",
+			res.Metrics.ClosedTrades, honesty.PSR, honesty.Deflated, honesty.Trials, honesty.ExpectedShortfall*100, honesty.TimeUnderWater*100, honesty.MaxDrawdown*100))
+	}
+
 	return map[string]any{"backtest_id": id, "strategy_id": ss.row.ID, "as_of": res.AsOf, "fills": res.Fills,
-		"metrics": res.Metrics, "events": events, "trades": trades, "notes": res.Notes,
+		"metrics": res.Metrics, "honesty": honesty, "events": events, "trades": trades, "notes": res.Notes,
 		"shown_to_user": "metrics table, equity chart, trade log"}, nil
+}
+
+// honestyOf turns a backtest's equity curve into per-bar returns and asks the
+// statistics whether the result is distinguishable from luck.
+func honestyOf(res *backtest.Result, trials int) quant.Honesty {
+	eq := res.Equity
+	if len(eq) < 3 {
+		return quant.Honesty{Trials: max(trials, 1), Note: "no equity curve to test"}
+	}
+	ret := make([]float64, 0, len(eq)-1)
+	for i := 1; i < len(eq); i++ {
+		prev := eq[i-1].Equity
+		if prev == 0 {
+			continue
+		}
+		ret = append(ret, eq[i].Equity/prev-1)
+	}
+	h := quant.Summarize(ret, trials)
+	// One bar is not one day: the curve is sampled at bar frequency, so the
+	// annualised Sharpe would be wrong by the square root of the bar count per
+	// day. Report the per-bar figure and let the caller compare like with like.
+	h.SharpeAnnual = 0
+	return h
 }
 
 func emitBacktest(c *Call, ss *savedStrategy, res *backtest.Result, data backtest.Data) {
