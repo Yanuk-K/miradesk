@@ -38,11 +38,17 @@ type Config struct {
 	WorkDir string
 	// WebURL is used for deep links to strategies.
 	WebURL string
+	// SelfHostURL, with SelfHostToken, points at a self-hosted Miramarket
+	// service: the CLI's commands are then answered by its HTTP API and no
+	// CLI is run (see selfhost.go).
+	SelfHostURL   string
+	SelfHostToken string
 }
 
 type CLI struct {
 	cfg  Config
 	argv []string
+	self *selfHost // set when a self-hosted service answers instead of the CLI
 
 	// The CLI refreshes (and rotates) the Privy refresh token at the start of
 	// every command, so concurrent invocations could race on token.json.
@@ -66,13 +72,26 @@ func New(cfg Config) *CLI {
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = filepath.Join(os.TempDir(), "miradesk-miramarket")
 	}
-	return &CLI{cfg: cfg, argv: strings.Fields(cfg.Command)}
+	c := &CLI{cfg: cfg, argv: strings.Fields(cfg.Command)}
+	if strings.TrimSpace(cfg.SelfHostURL) != "" {
+		c.self = newSelfHost(strings.TrimSpace(cfg.SelfHostURL), strings.TrimSpace(cfg.SelfHostToken))
+	}
+	return c
 }
+
+// SelfHosted reports whether a self-hosted Miramarket service answers
+// instead of the hosted product's CLI.
+func (c *CLI) SelfHosted() bool { return c.self != nil }
+
+var errSelfHostedLogin = errors.New("a self-hosted Miramarket has no login: set MIRAMARKET_SELFHOST_TOKEN to its API token (`docker compose exec miramarket miramarket token`)")
 
 var ErrNotLoggedIn = errors.New("not connected to Miramarket: run `miramarket-cli login` (or `miradesk miramarket login`), or ask the agent to connect your account")
 
 // Available reports whether the CLI binary can be found.
 func (c *CLI) Available() error {
+	if c.self != nil {
+		return nil
+	}
 	if len(c.argv) == 0 {
 		return errors.New("MIRAMARKET_CLI is empty")
 	}
@@ -125,6 +144,9 @@ func (e Envelope) Err() error {
 // A non-zero exit with an envelope (ok:false) is returned without error so
 // callers can read code/details; err is only for "no envelope at all".
 func (c *CLI) Run(ctx context.Context, args ...string) (Envelope, error) {
+	if c.self != nil {
+		return c.self.run(ctx, args)
+	}
 	if err := c.Available(); err != nil {
 		return nil, err
 	}
@@ -246,6 +268,9 @@ var (
 // so the CLI prints the verification URL to stderr when stdout is not a
 // TTY) and returns once the URL is known or the login finished.
 func (c *CLI) StartLogin(ctx context.Context) (*DeviceLogin, error) {
+	if c.self != nil {
+		return nil, errSelfHostedLogin
+	}
 	if err := c.Available(); err != nil {
 		return nil, err
 	}
@@ -344,6 +369,9 @@ func (c *CLI) LoginStatus() *DeviceLogin {
 // cover Polymarket's region check, so per-venue availability comes from
 // checks.geo.providers instead.
 type AccountStatus struct {
+	// Mode is "simulate" or "live" on a self-hosted service, empty on the
+	// hosted product.
+	Mode     string    `json:"mode,omitempty"`
 	Ready    bool      `json:"ready"`
 	Blockers []Blocker `json:"blockers"`
 	Region   string    `json:"region,omitempty"` // "US-CA"
@@ -391,7 +419,8 @@ func parseAccountStatus(raw []byte) (*AccountStatus, error) {
 		Error string `json:"error"`
 	}
 	var v struct {
-		Ready    bool `json:"ready"`
+		Mode     string `json:"mode"`
+		Ready    bool   `json:"ready"`
 		Blockers []struct {
 			Code           string `json:"code"`
 			Message        string `json:"message"`
@@ -428,7 +457,7 @@ func parseAccountStatus(raw []byte) (*AccountStatus, error) {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		return nil, fmt.Errorf("miramarket-cli account status: %w", err)
 	}
-	s := &AccountStatus{Ready: v.Ready, Blockers: []Blocker{}, CheckErrors: map[string]string{}}
+	s := &AccountStatus{Mode: v.Mode, Ready: v.Ready, Blockers: []Blocker{}, CheckErrors: map[string]string{}}
 	for _, b := range v.Blockers {
 		s.Blockers = append(s.Blockers, Blocker{Code: b.Code, Message: b.Message, RequiredAction: b.RequiredAction, HumanRequired: b.HumanRequired})
 	}
@@ -600,12 +629,18 @@ func (c *CLI) Generate(ctx context.Context, prompt, choose, selection string) (E
 
 // StrategyURL is a deep link to a strategy in the Miramarket app.
 func (c *CLI) StrategyURL(id string) string {
+	if c.self != nil {
+		return c.self.base + "/v1/strategies/" + id
+	}
 	return strings.TrimRight(c.cfg.WebURL, "/") + "/strategies/" + id
 }
 
 // Passthrough runs the CLI interactively with the terminal attached
 // (`miradesk miramarket login|logout|account …`).
 func (c *CLI) Passthrough(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if c.self != nil {
+		return errors.New("a self-hosted Miramarket has no CLI to run: drive it from MiraDesk, or run `docker compose exec miramarket miramarket <command>` for its operator commands")
+	}
 	if err := c.Available(); err != nil {
 		return err
 	}

@@ -342,6 +342,21 @@ Everything that touches your Miramarket account runs through the **official `mir
 - **Live switch:** with **Live** on in the agent dock, a push runs `miramarket-cli post` without `--no-start`, so Miramarket's server health-checks the markets and starts a real-money run at once. The switch is per browser tab and off on every page load; the agent can't turn it on, and MCP and `miradesk ask` never post live. A push stays a draft when the pre-flight fails, and when the server refuses to start the run (for example region, delegation or USDC blockers) the draft it saved is recorded with the reason.
 - **Readiness:** `miramarket_account action=status` relays the CLI's account blockers (wallet delegation, policies, region, capital). You have to resolve those yourself; the agent can't.
 
+### Self-hosted Miramarket
+
+MiraDesk can drive a self-hosted Miramarket service (one container, `docker compose up`) instead of the hosted product. Set its address and API token, and every account and strategy operation goes to its HTTP API; no CLI or login is needed:
+
+```bash
+MIRAMARKET_SELFHOST_URL=http://127.0.0.1:8080
+MIRAMARKET_SELFHOST_TOKEN=$(docker compose exec miramarket miramarket token)
+```
+
+- **The service decides what a run is.** In simulate mode, its default, every run is simulated on live prices and no funds move, whatever the strategy or the Live switch says; a push reports it as a demo run. In live mode, a demo (paper) run is refused rather than started live.
+- **Validation and pull** use the service's own checks (`POST /v1/strategies/validate`, `GET /v1/strategies/{id}/pull`).
+- **Account and Runs.** In simulate mode, the Account tab shows the service's simulated positions and trades, and the Runs tab analyses its runs. In live mode, holdings are read from the service's wallet, as for the hosted product.
+- **Readiness** reports the service's mode, its market allowlist per venue, and the kill switch, which only the operator can release.
+- **Not available:** device login (the token replaces it), `miradesk miramarket <args>` (there is no CLI to run), and `preview`. Text to strategy (`miramarket_generate`) works once the service has `DEEPSEEK_API_KEY`. Strategy links point at the service's API.
+
 ## Configuration
 
 Everything is set through environment variables or `.env`. See [`.env.example`](.env.example) for the full annotated list.
@@ -354,6 +369,7 @@ Everything is set through environment variables or `.env`. See [`.env.example`](
 | News & social | `FINNHUB_API_KEY`, `CRYPTOPANIC_API_KEY`, `X_BEARER_TOKEN`, `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` | All optional. |
 | Macro & filings | `FRED_API_KEY`, `SEC_USER_AGENT` | FRED series work without a key; a free key adds search across all series. SEC EDGAR requires `SEC_USER_AGENT`, e.g. `"Jane Doe jane@example.com"`. |
 | Miramarket | `MIRAMARKET_CLI`, `MIRAMARKET_CONFIG_DIR`, `MIRAMARKET_API_URL`, `MIRAMARKET_WEB_URL` | `MIRAMARKET_CLI` defaults to `miramarket-cli` and can also be e.g. `node /path/to/miramarket-cli/bin/run.js`. Other `MIRAMARKET_*` variables pass through to the CLI unchanged. |
+| Self-hosted Miramarket | `MIRAMARKET_SELFHOST_URL`, `MIRAMARKET_SELFHOST_TOKEN` | Both set: account and strategy operations go to a self-hosted service's API instead of the CLI (see [Self-hosted Miramarket](#self-hosted-miramarket)). |
 | Server | `MMR_ADDR`, `MMR_PUBLIC_URL`, `MMR_API_KEYS`, `MMR_CORS_ORIGINS`, `MMR_DATA_DIR`, `MMR_ENV_FILE`, `MMR_LOG_LEVEL` | Binds `127.0.0.1:7070` by default. Set `MMR_API_KEYS` before binding beyond loopback. A relative `MMR_DATA_DIR` resolves against the `.env` folder. |
 | Background jobs | `MMR_WATCH_INTERVAL_MINUTES` (default 60), `MMR_OPPS_INTERVAL_MINUTES` (default 15) | Sentiment watchlist and opportunity scanner intervals. `0` turns a job off. |
 | Position sizing | `MMR_BANKROLL_USD` (default 250) | Bankroll the forecast sizes from when neither `thesis_forecast`'s `bankroll_usd` nor a connected Miramarket account supplies one. `sizing.usd` is quarter Kelly on a probability shrunk halfway to the market, capped at 10% of this book and 10% of the market's liquidity; below the venue minimum it skips instead of rounding up. |

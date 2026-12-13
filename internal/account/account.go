@@ -306,6 +306,15 @@ func (b *Book) Snapshot(ctx context.Context, refresh bool) (*Snapshot, error) {
 
 func (b *Book) build(ctx context.Context, refresh bool) (*Snapshot, error) {
 	s := &Snapshot{At: time.Now().UTC(), Positions: []Position{}, Settled: []Position{}, Activity: []Fill{}, Balances: []Balance{}}
+	if b.CLI != nil {
+		sim, err := b.CLI.Simulated(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if sim != nil {
+			return simulatedSnapshot(s, sim), nil
+		}
+	}
 	p, perr := b.portfolio(ctx, refresh)
 	if perr == nil {
 		b.mu.Lock()
@@ -555,4 +564,56 @@ func (b *Book) markReviews(ctx context.Context, s *Snapshot) {
 			p.Resolution, p.ResolutionNote = v.State, v.Summary
 		}
 	}
+}
+
+// simulatedSnapshot is the account of a self-hosted service that simulates:
+// its runs' open positions, valued at their last mark, and their trades.
+func simulatedSnapshot(s *Snapshot, sim *miramarket.SimulatedBook) *Snapshot {
+	num := func(m map[string]any, k string) float64 { f, _ := m[k].(float64); return f }
+	str := func(m map[string]any, k string) string { v, _ := m[k].(string); return v }
+	for _, p := range sim.Positions {
+		venue, market := simulatedMarket(str(p, "venue"), str(p, "tokenId"))
+		pos := Position{Wallet: "simulated", Venue: venue, Market: market, Outcome: str(p, "perpSide"),
+			Asset: str(p, "tokenId"), Size: num(p, "shares"), AvgPrice: num(p, "fillPriceUsd"), Price: num(p, "lastMarkPriceUsd"),
+			CostUSD: round(num(p, "costBasisUsd"), 4), ValueUSD: round(num(p, "valueUsd"), 4), PnLUSD: round(num(p, "unrealizedPnlUsd"), 4),
+			Leverage: num(p, "leverage"), Status: "open"}
+		if pos.Price == 0 {
+			pos.Price = pos.AvgPrice
+		}
+		if pos.CostUSD > 0 {
+			pos.PnLPct = round(pos.PnLUSD/pos.CostUSD*100, 2)
+		}
+		s.Positions = append(s.Positions, pos)
+		s.PositionsUSD += pos.ValueUSD
+		s.OpenPnLUSD += pos.PnLUSD
+	}
+	for _, t := range sim.Trades {
+		usd := num(t, "costBasisUsd")
+		if v := num(t, "proceedsUsd"); v > 0 {
+			usd = v
+		}
+		_, market := simulatedMarket("", str(t, "tokenId"))
+		s.Activity = append(s.Activity, Fill{Time: int64(num(t, "at")) / 1000, Wallet: "simulated", Side: strings.ToUpper(str(t, "side")),
+			Market: market, Price: num(t, "fillPriceUsd"), Size: num(t, "shareSize"), USD: round(usd, 4)})
+	}
+	s.PositionsUSD, s.OpenPnLUSD = round(s.PositionsUSD, 4), round(s.OpenPnLUSD, 4)
+	s.ByWallet = []WalletSummary{{Role: "simulated", Open: len(s.Positions), ValueUSD: s.PositionsUSD, OpenPnLUSD: s.OpenPnLUSD}}
+	s.Notes = append(s.Notes, "Self-hosted Miramarket in simulate mode: these positions and trades are simulated on live prices; no funds are held.")
+	return s
+}
+
+// simulatedMarket names a simulated position's venue and market from its
+// token id as Miramarket reads it (lib/venueOfToken.ts): "hl:<coin>" or
+// "hl:<dex>:<coin>" is a Hyperliquid perp, a 0x address a Base stock token,
+// anything else a Polymarket outcome token.
+func simulatedMarket(venue, token string) (string, string) {
+	switch {
+	case strings.HasPrefix(token, "hl:"):
+		return "hyperliquid", strings.TrimPrefix(token, "hl:")
+	case len(token) == 42 && strings.HasPrefix(token, "0x"):
+		return "base_stocks", token
+	case venue != "":
+		return strings.ToLower(venue), token
+	}
+	return "polymarket", token
 }
