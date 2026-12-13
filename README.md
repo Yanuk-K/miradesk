@@ -5,7 +5,7 @@
 You can use it in three ways:
 
 - **In the browser.** MiraDesk is a live trading-desk UI with 15 dashboard tabs, 60 widgets and an AI agent docked beside them.
-- **From an MCP client.** Its 48 tools work in Claude Code, Claude Desktop, Cursor and any other MCP client.
+- **From an MCP client.** Its 50 tools work in Claude Code, Claude Desktop, Cursor and any other MCP client.
 - **From the terminal**, with `miradesk ask "…"`.
 
 It is pure Go, with no Python, no cgo and no frontend build step. The HTTP layer pools connections, coalesces duplicate requests, caches with a TTL and paces each host, so most widgets load in under a second.
@@ -183,7 +183,7 @@ The agent has 52 tools. The 46 that don't need the browser are also served over 
 | Jev | `polymarket_judge` (P(YES) with the price withheld, then edge and a trade or pass decision in code), `market_drivers` (related markets, scenario table, hedge leg) |
 | Forecasting | `thesis_forecast`, `thesis`, `opportunities`, `calendar` |
 | Strategies | `strategy_create`, `strategy_backtest`, `strategy_sweep`, `strategy_get`, `strategy_preflight`, `strategy_runs` |
-| Miramarket | `miramarket_account` (status, connect, list, show, pull, portfolio), `miramarket_generate` (Miramarket's own text-to-strategy pipeline), `miramarket_push` (drafts; live runs only with the dock's Live switch) |
+| Miramarket | `miramarket_account` (status, connect, list, show, pull, portfolio), `miramarket_generate` (Miramarket's own text-to-strategy pipeline), `miramarket_push` (drafts; live runs only with the dock's Live switch), `strategy_edit` (change a running strategy in place; a waiting stop or take-profit moves with its armed trigger), `miramarket_close` (cancel a run, or exit a completed strategy, closing what it holds). Edits and closes of a live run need the Live switch too |
 | Reports | `report_save`, `report_get` |
 | Charts & data (desk only) | `chart`, `data_query`, `update_chart` |
 | Dashboard (desk only) | `dashboard_widget_read`, `dashboard_add_widget`, `create_dashboard_app` |
@@ -197,7 +197,7 @@ The agent's tools are exposed over the Model Context Protocol in two ways:
 - **Streamable HTTP** at `POST http://127.0.0.1:7070/mcp`, served by `miradesk serve`. It is stateless and replies with JSON. To guard against DNS rebinding, it refuses browser origins other than loopback and `MMR_CORS_ORIGINS`.
 - **stdio** with `miradesk mcp`. It finds `.env` and `data/` in the project folder (`bin/..`), so it works from any working directory. Set `MMR_ENV_FILE` to point it elsewhere.
 
-There are 48 tools: the 46 data, research, strategy and account tools, plus **`ask_miramarket_agent`**, which hands a whole question to the agent (this one needs `LLM_API_KEY`), and **`render_chart`**, which returns a chart that MCP Apps hosts render inline through a `ui://miradesk/chart.html` view. The safety boundary applies to MCP too: over MCP `miramarket_push` always creates drafts, because the Live switch exists only in the MiraDesk dock.
+There are 50 tools: the 48 data, research, strategy and account tools, plus **`ask_miramarket_agent`**, which hands a whole question to the agent (this one needs `LLM_API_KEY`), and **`render_chart`**, which returns a chart that MCP Apps hosts render inline through a `ui://miradesk/chart.html` view. The safety boundary applies to MCP too: over MCP `miramarket_push` always creates drafts, and `strategy_edit` and `miramarket_close` leave live runs alone, because the Live switch exists only in the MiraDesk dock.
 
 ```bash
 # Claude Code
