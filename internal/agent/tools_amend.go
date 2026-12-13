@@ -176,7 +176,7 @@ func strategyEdit(c *Call, args json.RawMessage) (any, error) {
 		"locked_node_keys": res.LockedNodeKeys}
 	switch {
 	case res.Amended == nil:
-		out["armed_levels_moved"] = "not reported by miramarket-cli; miramarket_account action=pull shows the strategy as it now stands"
+		out["armed_levels_moved"] = "not reported by this miramarket-cli version; miramarket_account action=pull shows the strategy as it now stands"
 	case len(res.Amended) == 0:
 		out["armed_levels_moved"] = []miramarket.Amendment{}
 		out["note"] = "No armed trigger moved: the change was to nodes the run has not reached yet."
