@@ -147,6 +147,12 @@ func (s *selfHost) run(ctx context.Context, args []string) (Envelope, error) {
 		return s.runs(ctx, arg(2), limit)
 	case "strategies generate":
 		return s.generate(ctx, arg(2), flags["choose"], flags["selection"])
+	case "strategies update":
+		return s.update(ctx, arg(2), arg(3))
+	case "strategies cancel":
+		return s.cancel(ctx, flags["strategy-id"])
+	case "strategies exit":
+		return s.exit(ctx, arg(2))
 	}
 	switch arg(0) {
 	case "validate":
@@ -452,6 +458,59 @@ func (s *selfHost) pull(ctx context.Context, id string) (Envelope, error) {
 		out[k] = x
 	}
 	return out, nil
+}
+
+// update replaces a running strategy's graph (PATCH). A refusal (409) is
+// the engine's own sentence and code, passed on as they are.
+func (s *selfHost) update(ctx context.Context, id, path string) (Envelope, error) {
+	if id == "" || path == "" {
+		return Envelope{"ok": false, "command": "strategies update", "error": "a strategy id and a strategy file are required", "code": "INPUT_ERROR"}, nil
+	}
+	raw, err := readStrategyFile(path)
+	if err != nil {
+		return nil, err
+	}
+	v, ae, err := s.do(ctx, http.MethodPatch, "/v1/strategies/"+url.PathEscape(id), map[string]any{"rawJson": raw})
+	if err != nil {
+		return nil, err
+	}
+	if ae != nil {
+		return failed("strategies update", ae), nil
+	}
+	return Envelope{"ok": true, "command": "strategies update", "strategyId": id, "runId": v["runId"], "amended": orDefault(v["amended"], []any{}),
+		"lockedNodeKeys": orDefault(v["lockedNodeKeys"], []any{}), "waitingConditionKeys": orDefault(v["waitingConditionKeys"], []any{})}, nil
+}
+
+// cancel ends every run of the strategy that is under way. The CLI names a
+// run; the service ends a strategy's runs, so it takes --strategy-id.
+func (s *selfHost) cancel(ctx context.Context, id string) (Envelope, error) {
+	if id == "" {
+		return Envelope{"ok": false, "command": "strategies cancel", "error": "a self-hosted Miramarket cancels by strategy: pass --strategy-id", "code": "INPUT_ERROR"}, nil
+	}
+	v, ae, err := s.do(ctx, http.MethodPost, "/v1/strategies/"+url.PathEscape(id)+"/cancel", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	if ae != nil {
+		return failed("strategies cancel", ae), nil
+	}
+	runs, _ := v["cancelledRuns"].([]any)
+	return Envelope{"ok": true, "command": "strategies cancel", "strategyId": id, "cancelledRuns": orDefault(v["cancelledRuns"], []any{}),
+		"message": fmt.Sprintf("Cancelled %d run(s); whatever they held is being closed in the background.", len(runs))}, nil
+}
+
+func (s *selfHost) exit(ctx context.Context, id string) (Envelope, error) {
+	if id == "" {
+		return Envelope{"ok": false, "command": "strategies exit", "error": "a strategy id is required", "code": "INPUT_ERROR"}, nil
+	}
+	v, ae, err := s.do(ctx, http.MethodPost, "/v1/strategies/"+url.PathEscape(id)+"/exit", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	if ae != nil {
+		return failed("strategies exit", ae), nil
+	}
+	return Envelope{"ok": true, "command": "strategies exit", "strategyId": id, "message": v["message"]}, nil
 }
 
 // generate runs text to strategy. A build that takes longer than the

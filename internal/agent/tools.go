@@ -44,6 +44,7 @@ func allTools() []*Tool {
 	ts = append(ts, dataTools()...)
 	ts = append(ts, strategyTools()...)
 	ts = append(ts, miscTools()...)
+	ts = append(ts, amendTools()...)
 	ts = append(ts, dashboardTools()...)
 	ts = append(ts, chartTools()...)
 	ts = append(ts, queryTools()...)

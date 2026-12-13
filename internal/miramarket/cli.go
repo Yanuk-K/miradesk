@@ -627,6 +627,121 @@ func (c *CLI) Pull(ctx context.Context, id string) (Envelope, error) {
 	return c.Run(ctx, "strategies", "pull", id)
 }
 
+// Amendment is an armed level that moved with an edit: the condition's
+// operator and value as its trigger now holds them.
+type Amendment struct {
+	NodeKey  string  `json:"nodeKey"`
+	Operator string  `json:"operator"`
+	Value    float64 `json:"value"`
+}
+
+// EditResult is what an in-place edit of a running strategy changed.
+// Amended is nil when the answer does not say (miramarket-cli's update does
+// not report it); a self-hosted service always does, empty when no armed
+// level moved.
+type EditResult struct {
+	StrategyID           string      `json:"strategyId"`
+	RunID                string      `json:"runId,omitempty"`
+	Amended              []Amendment `json:"amended"`
+	LockedNodeKeys       []string    `json:"lockedNodeKeys"`
+	WaitingConditionKeys []string    `json:"waitingConditionKeys,omitempty"`
+}
+
+// Edit replaces a running strategy's graph with raw (`strategies update`).
+// What the run has done or is waiting on stays as it is, except that a
+// waiting condition may move its level; anything else is refused, and the
+// refusal comes back as the error, in the service's own words.
+func (c *CLI) Edit(ctx context.Context, id string, raw []byte) (*EditResult, Envelope, error) {
+	path, err := c.writeStrategy(raw, "edit")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer os.Remove(path)
+	env, err := c.Run(ctx, "strategies", "update", id, path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !env.OK() {
+		return nil, env, env.Err()
+	}
+	r := &EditResult{StrategyID: id, RunID: env.Str("runId"), LockedNodeKeys: stringList(env["lockedNodeKeys"]), WaitingConditionKeys: stringList(env["waitingConditionKeys"])}
+	if list, ok := env["amended"].([]any); ok {
+		r.Amended = []Amendment{}
+		for _, x := range list {
+			m, _ := x.(map[string]any)
+			a := Amendment{}
+			a.NodeKey, _ = m["nodeKey"].(string)
+			a.Operator, _ = m["operator"].(string)
+			a.Value, _ = m["value"].(float64)
+			r.Amended = append(r.Amended, a)
+		}
+	}
+	return r, env, nil
+}
+
+func stringList(v any) []string {
+	list, _ := v.([]any)
+	out := []string{}
+	for _, x := range list {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// CloseResult is what closing a strategy did: the runs it ended, or the
+// exit of one already complete.
+type CloseResult struct {
+	StrategyID    string   `json:"strategyId"`
+	Action        string   `json:"action"` // "cancelled" or "exited"
+	CancelledRuns []string `json:"cancelledRuns,omitempty"`
+	Message       string   `json:"message,omitempty"`
+}
+
+// ErrNothingToClose is returned by Close for a strategy that has no run
+// under way and has not completed (a draft, or one already archived).
+var ErrNothingToClose = errors.New("the strategy has no run under way and has not completed, so there is nothing to close")
+
+// Close ends a strategy and the positions it holds. A run under way is
+// cancelled (`strategies cancel`), which also closes what it holds and
+// archives the strategy; a strategy whose run has completed is exited
+// (`strategies exit`), which archives it and closes what it still holds.
+func (c *CLI) Close(ctx context.Context, id string) (*CloseResult, Envelope, error) {
+	show, err := c.ShowStrategy(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !show.OK() {
+		return nil, show, show.Err()
+	}
+	switch run := show.Str("runStatus"); {
+	case run == "running" || run == "pending":
+		env, err := c.Run(ctx, "strategies", "cancel", show.Str("runId"), "--strategy-id", id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !env.OK() {
+			return nil, env, env.Err()
+		}
+		r := &CloseResult{StrategyID: id, Action: "cancelled", CancelledRuns: stringList(env["cancelledRuns"]), Message: env.Str("message")}
+		if len(r.CancelledRuns) == 0 && env.Str("runId") != "" {
+			r.CancelledRuns = []string{env.Str("runId")}
+		}
+		return r, env, nil
+	case show.Str("status") == "completed":
+		env, err := c.Run(ctx, "strategies", "exit", id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !env.OK() {
+			return nil, env, env.Err()
+		}
+		return &CloseResult{StrategyID: id, Action: "exited", Message: env.Str("message")}, env, nil
+	}
+	return nil, show, ErrNothingToClose
+}
+
 // Generate runs Miramarket's text-to-strategy pipeline. For a pending market
 // question, pass choose (+ selection) instead of a prompt.
 func (c *CLI) Generate(ctx context.Context, prompt, choose, selection string) (Envelope, error) {
