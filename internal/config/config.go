@@ -47,6 +47,11 @@ type Config struct {
 	MiramarketConfigDir string // optional MIRAMARKET_CONFIG_DIR for the CLI
 	MiramarketAPIURL    string // public market-data API (base-stocks quotes)
 	MiramarketAppURL    string // web app, for deep links
+	// A self-hosted Miramarket service (MIRAMARKET_SELFHOST_URL and _TOKEN):
+	// when set, account and strategy operations go to its API instead of
+	// the CLI.
+	MiramarketSelfHostURL   string
+	MiramarketSelfHostToken string
 
 	// TypeSafe System One (Jev) for typed intent/argument judgments
 	TypesafeKey   string
@@ -102,6 +107,9 @@ func Load() Config {
 		MiramarketConfigDir: env("MIRAMARKET_CONFIG_DIR", ""),
 		MiramarketAPIURL:    strings.TrimRight(env("MIRAMARKET_API_URL", "https://api.miramarket.org"), "/"),
 		MiramarketAppURL:    strings.TrimRight(env("MIRAMARKET_WEB_URL", "https://app.miramarket.org"), "/"),
+
+		MiramarketSelfHostURL:   strings.TrimRight(env("MIRAMARKET_SELFHOST_URL", ""), "/"),
+		MiramarketSelfHostToken: env("MIRAMARKET_SELFHOST_TOKEN", ""),
 
 		BankrollUSD: envFloat("MMR_BANKROLL_USD", 250),
 

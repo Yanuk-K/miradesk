@@ -254,6 +254,15 @@ func accountReadiness(st *miramarket.AccountStatus) map[string]any {
 	if region == "" {
 		region = "your region"
 	}
+	// A self-hosted service has no region check; it trades live or simulates.
+	trading := "live trading"
+	if st.Mode != "" {
+		region = "this self-hosted service"
+	}
+	if st.Mode == "simulate" {
+		trading = "simulated trading"
+		sb.WriteString("This self-hosted Miramarket simulates: every run is simulated on live prices and no funds move. ")
+	}
 
 	tradable := []string{}
 	var venues []map[string]any
@@ -296,11 +305,11 @@ func accountReadiness(st *miramarket.AccountStatus) map[string]any {
 		}
 		switch {
 		case len(open) == 0 && len(closed) > 0:
-			fmt.Fprintf(&sb, "Live trading from %s is blocked on every venue MiraDesk supports: %s. ", region, strings.Join(closed, "; "))
+			fmt.Fprintf(&sb, "%s from %s is blocked on every venue MiraDesk supports: %s. ", strings.ToUpper(trading[:1])+trading[1:], region, strings.Join(closed, "; "))
 		case len(closed) > 0:
-			fmt.Fprintf(&sb, "From %s, live trading is available on %s but blocked on %s. ", region, strings.Join(open, ", "), strings.Join(closed, "; "))
+			fmt.Fprintf(&sb, "From %s, %s is available on %s but blocked on %s. ", region, trading, strings.Join(open, ", "), strings.Join(closed, "; "))
 		case len(open) > 0:
-			fmt.Fprintf(&sb, "From %s, live trading is available on %s. ", region, strings.Join(open, ", "))
+			fmt.Fprintf(&sb, "From %s, %s is available on %s. ", region, trading, strings.Join(open, ", "))
 		}
 		if len(other) > 0 {
 			fmt.Fprintf(&sb, "Also available to this account, but not supported by MiraDesk: %s. ", strings.Join(other, ", "))
@@ -341,10 +350,13 @@ func accountReadiness(st *miramarket.AccountStatus) map[string]any {
 	}
 	summary := strings.TrimSpace(sb.String())
 	if !ready {
-		summary = "Not ready to trade live. " + summary
+		summary = "Not ready to trade " + strings.TrimSuffix(trading, " trading") + ". " + summary
 	}
 	out := map[string]any{"ready_to_trade": ready, "tradable_venues": tradable, "summary": summary,
 		"blockers": blockers, "region": st.Region, "venues": venues}
+	if st.Mode != "" {
+		out["self_hosted_mode"] = st.Mode
+	}
 	if st.DepositWallet != "" {
 		out["deposit_wallet"] = st.DepositWallet
 	}
@@ -388,7 +400,7 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 	}
 	mm := c.A.d.Miramarket
 	if !mm.Connected(c.Ctx) {
-		return nil, miramarket.ErrNotLoggedIn
+		return nil, mm.NotConnected()
 	}
 	ss, err := loadStrategy(c, a.StrategyID)
 	if err != nil {
@@ -517,7 +529,7 @@ func miramarketGenerate(c *Call, args json.RawMessage) (any, error) {
 	}
 	mm := c.A.d.Miramarket
 	if !mm.Connected(c.Ctx) {
-		return nil, miramarket.ErrNotLoggedIn
+		return nil, mm.NotConnected()
 	}
 	env, err := mm.Generate(c.Ctx, a.Prompt, a.Choose, a.Selection)
 	if err != nil {

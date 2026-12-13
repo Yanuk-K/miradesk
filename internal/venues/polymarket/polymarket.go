@@ -570,8 +570,8 @@ type PricePoint struct {
 	P float64 `json:"p"`
 }
 
-// History returns the CLOB price history of one outcome token. interval is
-// one of 1h, 6h, 1d, 1w, 1m, max; fidelity is the bucket size in minutes.
+// History returns the price history of one outcome token. interval is one
+// of 1h, 6h, 1d, 1w, 1m, max; fidelity is the bucket size in minutes.
 func (c *Client) History(ctx context.Context, tokenID, interval string, fidelity int) ([]PricePoint, error) {
 	if interval == "" {
 		interval = "1w"
@@ -582,37 +582,74 @@ func (c *Client) History(ctx context.Context, tokenID, interval string, fidelity
 			fidelity = 60
 		}
 	}
-	var res struct {
-		History []PricePoint `json:"history"`
+	q := url.Values{"interval": {interval}, "bucketSeconds": {strconv.Itoa(bucketSeconds(interval, fidelity))}}
+	return c.pricesHistory(ctx, tokenID, q, 60*time.Second)
+}
+
+// bucketSeconds is a fidelity in minutes as the data-api takes it, raised
+// to the smallest bucket it allows for an interval (5 min for a week,
+// 10 min for a month or more).
+func bucketSeconds(interval string, fidelity int) int {
+	b := max(fidelity, 1) * 60
+	switch interval {
+	case "1w":
+		b = max(b, 300)
+	case "1m", "max", "all":
+		b = max(b, 600)
 	}
-	q := url.Values{"market": {tokenID}, "interval": {interval}, "fidelity": {strconv.Itoa(fidelity)}}
-	if err := c.h.JSON(ctx, httpx.Req{URL: ClobURL + "/prices-history", Query: q, TTL: 60 * time.Second}, &res); err != nil {
-		return nil, err
+	return b
+}
+
+// pricesHistory reads the data-api's prices-history (which replaced the
+// CLOB's /prices-history, now retired), following its cursor to the end.
+func (c *Client) pricesHistory(ctx context.Context, tokenID string, q url.Values, ttl time.Duration) ([]PricePoint, error) {
+	q.Set("tokenId", tokenID)
+	var out []PricePoint
+	for page := 0; ; page++ {
+		var res struct {
+			Data []struct {
+				Timestamp int64   `json:"timestamp"`
+				Price     float64 `json:"price"`
+			} `json:"data"`
+			Pagination struct {
+				HasMore    bool   `json:"has_more"`
+				NextCursor string `json:"next_cursor"`
+			} `json:"pagination"`
+		}
+		if err := c.h.JSON(ctx, httpx.Req{URL: DataV2 + "/prices-history", Query: q, TTL: ttl}, &res); err != nil {
+			return nil, err
+		}
+		for _, p := range res.Data {
+			out = append(out, PricePoint{T: p.Timestamp, P: p.Price})
+		}
+		if !res.Pagination.HasMore || res.Pagination.NextCursor == "" {
+			return out, nil
+		}
+		if page == 20 {
+			return nil, fmt.Errorf("polymarket prices-history for %s: more than %d pages", tokenID, page+1)
+		}
+		q.Set("cursor", res.Pagination.NextCursor)
 	}
-	return res.History, nil
 }
 
 // HistoryRange fetches [start,end] (unix seconds) at fidelity minutes.
-// The CLOB rejects startTs/endTs ranges longer than about 15 days ("interval
-// is too long"), so longer ranges are fetched in 14-day chunks.
+// The data-api rejects start/end ranges longer than 15 days, so longer
+// ranges are fetched in 14-day chunks.
 const historyChunk = 14 * 24 * 3600
 
 func (c *Client) HistoryRange(ctx context.Context, tokenID string, start, end int64, fidelity int) ([]PricePoint, error) {
 	var out []PricePoint
 	for from := start; from < end; from += historyChunk {
 		to := min(from+historyChunk, end)
-		var res struct {
-			History []PricePoint `json:"history"`
-		}
-		q := url.Values{"market": {tokenID}, "startTs": {strconv.FormatInt(from, 10)}, "endTs": {strconv.FormatInt(to, 10)}, "fidelity": {strconv.Itoa(max(fidelity, 1))}}
-		if err := c.h.JSON(ctx, httpx.Req{URL: ClobURL + "/prices-history", Query: q, TTL: 5 * time.Minute}, &res); err != nil {
+		q := url.Values{"start": {strconv.FormatInt(from, 10)}, "end": {strconv.FormatInt(to, 10)}, "bucketSeconds": {strconv.Itoa(max(fidelity, 1) * 60)}}
+		pts, err := c.pricesHistory(ctx, tokenID, q, 5*time.Minute)
+		if err != nil {
 			return nil, err
 		}
-		// The CLOB sometimes appends the current price outside the
-		// requested [from,to] window. Dropping it here matters: keeping it
-		// would advance the old `last` watermark past every real point in
-		// the following chunks, leaving one point for a month.
-		out = append(out, historyWindow(res.History, from, to)...)
+		// A point outside the requested [from,to] window would advance the
+		// old `last` watermark past every real point in the following
+		// chunks, leaving one point for a month; it is dropped.
+		out = append(out, historyWindow(pts, from, to)...)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].T < out[j].T })
 	if len(out) > 1 {

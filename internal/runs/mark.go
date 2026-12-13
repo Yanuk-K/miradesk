@@ -106,10 +106,12 @@ func openShares(l *Leg) float64 {
 }
 
 // heldShares is the quantity still held, ignoring the rounding residue a
-// fully sold leg leaves behind (Analyze rounds Shares to 6 decimals).
+// fully sold leg leaves behind: Analyze rounds Shares to 6 decimals and not
+// the sold shares, which leaves up to 5e-7 whatever the leg's size (a
+// fraction of a coin on a perp is far above 1e-5 of it).
 func heldShares(l *Leg) float64 {
 	held := l.Shares - l.soldShares
-	if held <= 0 || held < 1e-9 || held <= l.Shares*1e-5 {
+	if held <= 0 || held < 1e-6 || held <= l.Shares*1e-5 {
 		return 0
 	}
 	return held

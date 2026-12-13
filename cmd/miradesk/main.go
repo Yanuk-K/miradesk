@@ -101,7 +101,8 @@ func build(cfg config.Config) (*app, error) {
 	rh.TavilyKey, rh.ExaKey, rh.BraveKey = cfg.TavilyKey, cfg.ExaKey, cfg.BraveKey
 	scorer := &research.Scorer{LLM: lc, Model: cfg.LLMFastModel, Jev: jev}
 	mm := miramarket.New(miramarket.Config{Command: cfg.MiramarketCLI, ConfigDir: cfg.MiramarketConfigDir,
-		WorkDir: filepath.Join(cfg.DataDir, "miramarket"), WebURL: cfg.MiramarketAppURL})
+		WorkDir: filepath.Join(cfg.DataDir, "miramarket"), WebURL: cfg.MiramarketAppURL,
+		SelfHostURL: cfg.MiramarketSelfHostURL, SelfHostToken: cfg.MiramarketSelfHostToken})
 	fc, sc := fred.New(h, cfg.FREDAPIKey), sec.New(h, cfg.SECUserAgent)
 	book := &runs.Book{CLI: mm, Store: st, PM: mk.PM, Quotes: runs.HubQuotes{PM: mk.PM, HL: mk.HL}}
 	acct := &account.Book{CLI: mm, PM: mk.PM, HL: mk.HL, Store: st}
@@ -231,7 +232,7 @@ func (a *app) serve(ctx context.Context) error {
 		_ = hs.Shutdown(sh)
 	}()
 	slog.Info("miramarket research listening", "addr", a.cfg.Addr, "public_url", a.cfg.PublicURL, "model", a.cfg.LLMModel,
-		"llm_configured", a.cfg.LLMAPIKey != "", "jev", a.cfg.TypesafeKey != "", "miramarket_cli", a.mm.Available() == nil, "web_search", a.res.SearchProvider(), "auth", len(a.cfg.APIKeys) > 0)
+		"llm_configured", a.cfg.LLMAPIKey != "", "jev", a.cfg.TypesafeKey != "", "miramarket_cli", a.mm.Available() == nil, "miramarket_self_hosted", a.mm.SelfHosted(), "web_search", a.res.SearchProvider(), "auth", len(a.cfg.APIKeys) > 0)
 	if err := a.mm.Available(); err != nil {
 		slog.Warn("Miramarket account features disabled", "err", err)
 	}

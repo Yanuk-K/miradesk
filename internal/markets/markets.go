@@ -213,7 +213,7 @@ func (h *Hub) LoadBacktestData(ctx context.Context, s *strategy.Strategy, o Load
 						errs <- fmt.Errorf("polymarket history %s: %w", r.token, err)
 						return
 					}
-					se = &backtest.Series{Venue: r.venue, Token: r.token, Source: "Polymarket CLOB prices-history"}
+					se = &backtest.Series{Venue: r.venue, Token: r.token, Source: "Polymarket data-api prices-history"}
 					for _, p := range pts {
 						se.T = append(se.T, p.T)
 						se.Close = append(se.Close, p.P)
