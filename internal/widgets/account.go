@@ -103,7 +103,9 @@ func (s *Server) acctPositions(ctx context.Context, q query) (any, error) {
 		row := map[string]any{"wallet": p.Wallet, "venue": p.Venue, "market": p.Market, "outcome": p.Outcome, "size": p.Size, "avg_price": p.AvgPrice,
 			"price": p.Price, "cost_usd": p.CostUSD, "value_usd": p.ValueUSD, "pnl_usd": p.PnLUSD, "pnl_pct": p.PnLPct, "status": p.Status,
 			"end_date": p.EndDate, "slug": p.Slug}
-		if p.Venue == "hyperliquid" {
+		// A simulated perp records no leverage or liquidation price; zeros
+		// would read as a 0x position at liquidation.
+		if p.Venue == "hyperliquid" && p.Leverage > 0 {
 			row["detail"] = fmt.Sprintf("%.0fx · liq %.4g (%.1f%% away) · funding paid %s", p.Leverage, p.LiqPrice, p.LiqDistPct, money(p.FundingUSD))
 		}
 		if p.Resolution != "" {
