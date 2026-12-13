@@ -88,7 +88,7 @@ func failed(command string, e *apiError) Envelope {
 	code := strings.ToUpper(e.code)
 	switch {
 	case e.status == http.StatusUnauthorized:
-		code = "NOT_AUTHENTICATED"
+		code = "SELFHOST_TOKEN_REFUSED"
 	case e.status == http.StatusNotFound && strings.HasPrefix(command, "strategies"):
 		code = "STRATEGY_NOT_FOUND"
 	}
@@ -172,7 +172,7 @@ func (s *selfHost) authStatus(ctx context.Context) (Envelope, error) {
 	}
 	if ae != nil && ae.status == http.StatusUnauthorized {
 		return Envelope{"ok": true, "command": "auth status", "authenticated": false,
-			"requiredAction": "Set MIRAMARKET_SELFHOST_TOKEN to the service's API token (`docker compose exec miramarket miramarket token`)."}, nil
+			"requiredAction": ErrSelfHostedToken.Error()}, nil
 	}
 	if ae != nil {
 		return failed("auth status", ae), nil

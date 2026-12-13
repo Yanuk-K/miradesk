@@ -141,8 +141,8 @@ func TestSelfHostedRefusals(t *testing.T) {
 	if wrong.Connected(ctx) {
 		t.Fatal("a wrong token is not connected")
 	}
-	if _, err := wrong.Strategies(ctx); !errors.Is(err, ErrNotLoggedIn) {
-		t.Fatalf("a wrong token maps to not logged in: %v", err)
+	if _, err := wrong.Strategies(ctx); !errors.Is(err, ErrSelfHostedToken) || !errors.Is(wrong.NotConnected(), ErrSelfHostedToken) {
+		t.Fatalf("a wrong token names the token, not a login: %v", err)
 	}
 }
 

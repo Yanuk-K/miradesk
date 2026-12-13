@@ -87,6 +87,19 @@ var errSelfHostedLogin = errors.New("a self-hosted Miramarket has no login: set 
 
 var ErrNotLoggedIn = errors.New("not connected to Miramarket: run `miramarket-cli login` (or `miradesk miramarket login`), or ask the agent to connect your account")
 
+// ErrSelfHostedToken is ErrNotLoggedIn for a self-hosted service: there is
+// no login, only its API token.
+var ErrSelfHostedToken = errors.New("the self-hosted Miramarket service refused the token: set MIRAMARKET_SELFHOST_TOKEN to its API token (`docker compose exec miramarket miramarket token`) and restart MiraDesk")
+
+// NotConnected is the error for an operation that needs a connected
+// account: ErrNotLoggedIn, or ErrSelfHostedToken on a self-hosted service.
+func (c *CLI) NotConnected() error {
+	if c.self != nil {
+		return ErrSelfHostedToken
+	}
+	return ErrNotLoggedIn
+}
+
 // Available reports whether the CLI binary can be found.
 func (c *CLI) Available() error {
 	if c.self != nil {
@@ -132,7 +145,9 @@ func (e Envelope) Err() error {
 	if msg == "" {
 		msg = "miramarket-cli " + e.Str("command") + " failed"
 	}
-	if code := e.Str("code"); code == "NOT_AUTHENTICATED" {
+	if code := e.Str("code"); code == "SELFHOST_TOKEN_REFUSED" {
+		return ErrSelfHostedToken
+	} else if code == "NOT_AUTHENTICATED" {
 		return fmt.Errorf("%w (%s)", ErrNotLoggedIn, msg)
 	} else if code != "" {
 		return fmt.Errorf("%s [%s]", msg, code)

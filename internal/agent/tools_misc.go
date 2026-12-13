@@ -400,7 +400,7 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 	}
 	mm := c.A.d.Miramarket
 	if !mm.Connected(c.Ctx) {
-		return nil, miramarket.ErrNotLoggedIn
+		return nil, mm.NotConnected()
 	}
 	ss, err := loadStrategy(c, a.StrategyID)
 	if err != nil {
@@ -529,7 +529,7 @@ func miramarketGenerate(c *Call, args json.RawMessage) (any, error) {
 	}
 	mm := c.A.d.Miramarket
 	if !mm.Connected(c.Ctx) {
-		return nil, miramarket.ErrNotLoggedIn
+		return nil, mm.NotConnected()
 	}
 	env, err := mm.Generate(c.Ctx, a.Prompt, a.Choose, a.Selection)
 	if err != nil {
