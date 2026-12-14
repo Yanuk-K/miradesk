@@ -93,7 +93,7 @@ func strategyTools() []*Tool {
 		},
 		{
 			Name: "strategy_get", Label: "Loading strategies",
-			Description: "Without strategy_id: list saved local strategies. With strategy_id: its flow, node ids, raw graph JSON, validation and recent backtests.",
+			Description: "Without strategy_id: list saved local strategies. With strategy_id: its flow, a Mermaid diagram, node ids, raw graph JSON, validation and recent backtests.",
 			Schema:      schema(nil, map[string]string{"strategy_id": "string|Local strategy id", "include_graph": "boolean|Include raw graph JSON (default true)"}),
 			Handler:     strategyGet,
 		},
@@ -652,7 +652,10 @@ func strategyGet(c *Call, args json.RawMessage) (any, error) {
 		return nil, err
 	}
 	out := map[string]any{"id": ss.row.ID, "name": ss.row.Name, "flow": strategy.Describe(ss.s, ss.labels), "nodes": nodeIndex(ss.s),
-		"validation": ss.row.Validation, "miramarket_id": ss.row.MiramarketID, "miramarket_status": ss.row.MiramarketStatus}
+		"validation": ss.row.Validation, "miramarket_id": ss.row.MiramarketID, "miramarket_status": ss.row.MiramarketStatus,
+		// A Mermaid flowchart of the same document: an either/or group and an
+		// AND look alike in JSON, and the owner wants to see the shape.
+		"diagram": ss.s.Mermaid()}
 	if a.IncludeGraph == nil || *a.IncludeGraph {
 		out["graph"] = ss.row.Graph
 	}
