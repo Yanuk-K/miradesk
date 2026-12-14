@@ -69,8 +69,11 @@ func Validate(s *Strategy) Report {
 	if !(s.PrincipalUSD > 0) || math.IsInf(s.PrincipalUSD, 0) {
 		e("initial_principal_usd must be > 0.")
 	}
-	if len(s.Nodes) > 0 && strings.TrimSpace(s.RootNodeID) == "" {
-		e("root_node_id must be a non-empty string when nodes are present.")
+	if len(s.Nodes) > 0 && len(s.Roots()) == 0 {
+		e("root_node_id (or root_node_ids) must name at least one starting node when nodes are present.")
+	}
+	if len(s.RootNodeIDs) > 0 && strings.TrimSpace(s.RootNodeID) != "" {
+		e("Set root_node_id or root_node_ids, not both.")
 	}
 	if len(s.Nodes) > 500 {
 		e("strategy has %d nodes; Miramarket imports at most 500.", len(s.Nodes))
@@ -125,6 +128,38 @@ func Validate(s *Strategy) Report {
 			if n.Condition.Stabilizer != nil {
 				w("Condition %s sets stabilizers; they are dropped at import (no hysteresis/cooldown at runtime).", n.NodeID)
 			}
+		case NodeGate:
+			if n.Gate == nil {
+				e("Gate %s is missing its gate spec.", n.NodeID)
+				continue
+			}
+			op := strings.ToUpper(n.Gate.Op)
+			if op != "AND" && op != "OR" {
+				e("Gate %s has op %q (expected AND or OR).", n.NodeID, n.Gate.Op)
+			}
+			mode := strings.ToUpper(n.Gate.Mode)
+			if mode == "" {
+				mode = "STATE"
+			}
+			if mode != "STATE" && mode != "LATCHED" {
+				e("Gate %s has mode %q (expected STATE or LATCHED).", n.NodeID, n.Gate.Mode)
+			}
+			if mode == "LATCHED" && op == "OR" {
+				e("Gate %s is an OR with mode LATCHED; an OR needs STATE (it fires on the first leg and never looks again).", n.NodeID)
+			}
+			if len(n.Gate.Inputs) == 0 {
+				e("Gate %s names no inputs.", n.NodeID)
+			}
+			for _, in := range n.Gate.Inputs {
+				src := nodes[in]
+				if src == nil {
+					e("Gate %s input %q is not a node in this strategy.", n.NodeID, in)
+					continue
+				}
+				if src.Type != "CONDITION" {
+					e("Gate %s input %q is a %s; a gate joins conditions.", n.NodeID, in, src.Type)
+				}
+			}
 		case "ACTION", "MARKET":
 			if n.Action == nil {
 				e("Action %s is missing its action spec.", n.NodeID)
@@ -132,7 +167,7 @@ func Validate(s *Strategy) Report {
 			}
 			validateAction(n, e, w)
 		default:
-			e("Node %s has unknown type %q (expected CONDITION or ACTION).", n.NodeID, n.Type)
+			e("Node %s has unknown type %q (expected CONDITION, ACTION or GATE).", n.NodeID, n.Type)
 		}
 	}
 
@@ -205,11 +240,22 @@ func Validate(s *Strategy) Report {
 		}
 	}
 	hasCond := false
+	gateInput := map[string]bool{}
+	for _, n := range s.Nodes {
+		if n.Type == NodeGate && n.Gate != nil {
+			for _, in := range n.Gate.Inputs {
+				gateInput[in] = true
+			}
+		}
+	}
 	for _, n := range s.Nodes {
 		if n.Type != "CONDITION" {
 			continue
 		}
 		hasCond = true
+		if gateInput[n.NodeID] {
+			continue // a gate's leg joins through the gate, not a group
+		}
 		switch c := groupCount[n.NodeID]; {
 		case c == 0:
 			e("Condition %s is not in any decision group (it would have no actions).", n.NodeID)
@@ -409,8 +455,8 @@ func validateGroup(g *DecisionGroup, nodes map[string]*Node, e func(string, ...a
 		e("Decision group %s condition node is missing.", g.GroupID)
 		return
 	}
-	if c.Type != "CONDITION" {
-		e("Decision group %s condition node is not CONDITION.", g.GroupID)
+	if c.Type != "CONDITION" && c.Type != NodeGate {
+		e("Decision group %s condition node is not CONDITION or GATE.", g.GroupID)
 	}
 	if c.Level != g.Level {
 		e("Decision group %s level mismatches condition level.", g.GroupID)
@@ -467,6 +513,12 @@ func adjacency(s *Strategy) map[string][]string {
 	for _, g := range s.DecisionGroups {
 		adj[g.ConditionNodeID] = append(adj[g.ConditionNodeID], g.ActionNodeIDs...)
 	}
+	// A gate reaches its legs: they are part of the same entry, not orphans.
+	for _, n := range s.Nodes {
+		if n.Type == NodeGate && n.Gate != nil {
+			adj[n.NodeID] = append(adj[n.NodeID], n.Gate.Inputs...)
+		}
+	}
 	return adj
 }
 
@@ -475,25 +527,34 @@ func topology(s *Strategy, nodes map[string]*Node, e func(string, ...any)) {
 		e("Strategy has no nodes.")
 		return
 	}
-	if nodes[s.RootNodeID] == nil {
-		e("root_node_id %q does not exist.", s.RootNodeID)
+	roots := s.Roots()
+	if len(roots) == 0 {
 		return
 	}
+	for _, root := range roots {
+		if nodes[root] == nil {
+			e("root %q does not exist.", root)
+		}
+	}
 	adj := adjacency(s)
+	isRoot := map[string]bool{}
+	for _, root := range roots {
+		isRoot[root] = true
+	}
 	for _, ed := range s.Edges {
-		if ed.ToNodeID == s.RootNodeID {
-			e("Root node %s must not have incoming edges.", s.RootNodeID)
+		if isRoot[ed.ToNodeID] {
+			e("Root node %s must not have incoming edges.", ed.ToNodeID)
 		}
 	}
 	for _, g := range s.DecisionGroups {
 		for _, a := range g.ActionNodeIDs {
-			if a == s.RootNodeID {
-				e("Root node %s must not be an action of a decision group.", s.RootNodeID)
+			if isRoot[a] {
+				e("Root node %s must not be an action of a decision group.", a)
 			}
 		}
 	}
 	seen := map[string]bool{}
-	stack := []string{s.RootNodeID}
+	stack := append([]string(nil), roots...)
 	for len(stack) > 0 {
 		id := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
