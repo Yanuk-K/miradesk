@@ -53,6 +53,7 @@ var specSchema = `{"type":"object","description":"Compact strategy spec compiled
  "demo":{"type":"boolean","description":"paper-trading strategy"},
  "entry_conditions":{"type":"array","description":"Sequential gates that must ALL trigger, in order, before entering. Omit to enter immediately. Can watch a different venue than the legs (e.g. long ETH when a Polymarket probability crosses 0.7).","items":` + condSpecSchema + `},
  "legs":{"type":"array","items":` + legSchema + `},
+ "entry_join":{"type":"object","description":"Entry as a join: every condition in 'when' must hold (op 'all') or any one (op 'any'). Use instead of entry_conditions when one leg needs two gates together, e.g. 'buy when the Fed market is above 0.6 AND CPI below 0.3'. mode 'latched' (AND only) accepts legs that were each true at some point since arming.","properties":{"op":{"type":"string","enum":["all","any"]},"mode":{"type":"string","enum":["state","latched"]},"when":{"type":"array","items":` + condSpecSchema + `}},"required":["op","when"]},
  "branches":{"type":"array","description":"Either/or entry: each branch's 'when' races; the first to fire buys its legs with the full principal and cancels the others (e.g. Fed-cut odds > 0.6 -> buy X, < 0.3 -> buy hedge Y).","items":{"type":"object","properties":{"when":` + condSpecSchema + `,"legs":{"type":"array","items":` + legSchema + `}},"required":["when","legs"]}}},
  "required":["name","principal_usd"]}`
 
