@@ -25,6 +25,24 @@ type Spec struct {
 	// first to fire buys its own legs with the full principal; the other
 	// branches are cancelled. Mutually exclusive with entry_conditions/legs.
 	Branches []Branch `json:"branches,omitempty"`
+	// EntryJoin is the entry as a join: every leg of `when` must hold (all) or
+	// any one of them (any). It is mutually exclusive with entry_conditions,
+	// branches and both at once. A join of one condition is just that
+	// condition; the compiler says so rather than drawing a gate around it.
+	EntryJoin *JoinSpec `json:"entry_join,omitempty"`
+}
+
+// JoinSpec is a set of conditions the entry waits on together.
+//
+//	op:   "all" (AND) | "any" (OR)
+//	mode: "state" (every leg true on the same tick, the default)
+//	      | "latched" (each leg true at some point since arming; AND only,
+//	        because an OR that latches fires on the first leg and never looks
+//	        again)
+type JoinSpec struct {
+	Op   string     `json:"op"`
+	Mode string     `json:"mode,omitempty"`
+	When []CondSpec `json:"when"`
 }
 
 type Branch struct {
@@ -71,12 +89,12 @@ type LegSpec struct {
 	// at the touch: a LIMIT_PRICE condition at this price, with the BUY under
 	// it. It is a fraction 0-1 on Polymarket (0.42 = 42c) and dollars per
 	// coin on a perp. Zero means market entry.
-	LimitPrice          float64 `json:"limit_price,omitempty"`
-	LimitExpirySeconds  int64   `json:"limit_expiry_seconds,omitempty"`
-	LimitExpiresAtDayEnd bool   `json:"limit_expires_at_day_end,omitempty"`
-	TakeProfits   []ExitSpec  `json:"take_profits,omitempty"`
-	StopLoss      *ExitSpec   `json:"stop_loss,omitempty"`
-	TimeExit      *CondSpec   `json:"time_exit,omitempty"`
+	LimitPrice           float64    `json:"limit_price,omitempty"`
+	LimitExpirySeconds   int64      `json:"limit_expiry_seconds,omitempty"`
+	LimitExpiresAtDayEnd bool       `json:"limit_expires_at_day_end,omitempty"`
+	TakeProfits          []ExitSpec `json:"take_profits,omitempty"`
+	StopLoss             *ExitSpec  `json:"stop_loss,omitempty"`
+	TimeExit             *CondSpec  `json:"time_exit,omitempty"`
 	// ExitWhen are extra exits that close the whole remaining position when
 	// a condition on ANY market fires (e.g. thesis-break: a driver market's
 	// probability crosses a level). They race with the TP/SL at every stage.
@@ -191,6 +209,37 @@ func Compile(ctx context.Context, spec Spec, res Resolver) (*Strategy, map[strin
 	c.s = &Strategy{Version: Version, StrategyID: Slug(spec.Name), PrincipalUSD: spec.PrincipalUSD, IsDemo: spec.Demo,
 		Nodes: []Node{}, Edges: []Edge{}, DecisionGroups: []DecisionGroup{}}
 
+	if spec.EntryJoin != nil {
+		if len(spec.Branches) > 0 || len(spec.EntryConditions) > 0 {
+			return nil, nil, fmt.Errorf("entry_join cannot be combined with branches or entry_conditions")
+		}
+		if len(spec.Legs) == 0 {
+			return nil, nil, fmt.Errorf("entry_join needs at least one leg")
+		}
+		if len(spec.EntryJoin.When) == 0 {
+			return nil, nil, fmt.Errorf("entry_join.when must name at least one condition")
+		}
+		op, mode, err := joinOp(spec.EntryJoin)
+		if err != nil {
+			return nil, nil, err
+		}
+		var inputs []string
+		for wi, when := range spec.EntryJoin.When {
+			cond, err := c.condition(when, 0)
+			if err != nil {
+				return nil, nil, fmt.Errorf("entry_join.when[%d]: %w", wi, err)
+			}
+			inputs = append(inputs, cond)
+		}
+		root := c.gate(op, mode, inputs)
+		c.s.RootNodeID = root
+		ids, err := c.legs(spec.Legs, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		c.group(root, 0, ids)
+		return c.s, c.cache, nil
+	}
 	if len(spec.Branches) > 0 {
 		if len(spec.Legs) > 0 || len(spec.EntryConditions) > 0 {
 			return nil, nil, fmt.Errorf("use either branches or entry_conditions/legs, not both")
@@ -342,6 +391,47 @@ func (c *compiler) group(cond string, level int, actions []string) {
 		mode = "SPLIT_100"
 	}
 	c.s.DecisionGroups = append(c.s.DecisionGroups, DecisionGroup{GroupID: c.id("g"), ConditionNodeID: cond, ActionNodeIDs: actions, Level: level, Mode: mode})
+}
+
+// gate appends a GATE node joining the inputs and returns its id.
+func (c *compiler) gate(op, mode string, inputs []string) string {
+	id := c.id("gate")
+	node := Node{NodeID: id, Type: NodeGate, Level: 0, Gate: &GateSpec{Op: op, Inputs: inputs}}
+	if mode != "" && mode != "STATE" {
+		node.Gate.Mode = mode
+	}
+	c.s.Nodes = append(c.s.Nodes, node)
+	label := "all of " + fmt.Sprint(len(inputs))
+	if op == "OR" {
+		label = "any of " + fmt.Sprint(len(inputs))
+	}
+	c.Labels[id] = label
+	return id
+}
+
+// joinOp normalizes a JoinSpec's op and mode the way the validators will read
+// them, so a typo is refused at compile time instead of at post time.
+func joinOp(j *JoinSpec) (op, mode string, err error) {
+	switch strings.ToLower(strings.TrimSpace(j.Op)) {
+	case "all", "and", "":
+		op = "AND"
+	case "any", "or":
+		op = "OR"
+	default:
+		return "", "", fmt.Errorf("entry_join.op %q: use all (and) or any (or)", j.Op)
+	}
+	switch strings.ToLower(strings.TrimSpace(j.Mode)) {
+	case "", "state":
+		mode = "STATE"
+	case "latched", "latch":
+		mode = "LATCHED"
+	default:
+		return "", "", fmt.Errorf("entry_join.mode %q: use state or latched", j.Mode)
+	}
+	if mode == "LATCHED" && op == "OR" {
+		return "", "", fmt.Errorf("entry_join: an OR cannot latch; it fires on the first leg and never looks again")
+	}
+	return op, mode, nil
 }
 
 func (c *compiler) rawCondition(level int, cond Condition, label string) string {
