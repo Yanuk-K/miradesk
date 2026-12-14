@@ -68,8 +68,11 @@ func (s *Strategy) Mermaid() string {
 		}
 	}
 
-	if s.RootNodeID != "" {
-		fmt.Fprintf(&b, "  classDef root stroke-width:3px\n  class %s root\n", id(s.RootNodeID))
+	if roots := s.Roots(); len(roots) > 0 {
+		b.WriteString("  classDef root stroke-width:3px\n")
+		for _, root := range roots {
+			fmt.Fprintf(&b, "  class %s root\n", id(root))
+		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -94,6 +97,15 @@ func (s *Strategy) hasEdge(from, to string) bool {
 
 func (s *Strategy) mermaidNode(n *Node) string {
 	switch n.Type {
+	case NodeGate:
+		if n.Gate == nil {
+			return fmt.Sprintf("%s{{\"GATE\"}}", id(n.NodeID))
+		}
+		op := strings.ToUpper(n.Gate.Op)
+		if strings.EqualFold(n.Gate.Mode, "LATCHED") {
+			op += " LATCHED"
+		}
+		return fmt.Sprintf("%s{{\"%s\"}}", id(n.NodeID), escape(op))
 	case "CONDITION":
 		return fmt.Sprintf("%s{{\"%s\"}}", id(n.NodeID), escape(conditionLabel(n)))
 	case "ACTION":

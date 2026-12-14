@@ -22,6 +22,13 @@ func Describe(s *Strategy, labels map[string]string) string {
 		seen[id] = true
 		ind := strings.Repeat("  ", depth)
 		switch n.Type {
+		case NodeGate:
+			fmt.Fprintf(&b, "%s%sWHEN %s\n", ind, prefix, gateText(n.Gate, nodes, labels))
+			if g := s.GroupFor(id); g != nil {
+				for _, a := range g.ActionNodeIDs {
+					walk(a, depth+1, "")
+				}
+			}
 		case "CONDITION":
 			fmt.Fprintf(&b, "%s%sWHEN %s\n", ind, prefix, condText(n.Condition, labels))
 			if g := s.GroupFor(id); g != nil {
@@ -41,7 +48,17 @@ func Describe(s *Strategy, labels map[string]string) string {
 			}
 		}
 	}
-	walk(s.RootNodeID, 0, "")
+	roots := s.Roots()
+	if len(roots) == 0 {
+		roots = []string{s.RootNodeID}
+	}
+	for i, root := range roots {
+		prefix := ""
+		if len(roots) > 1 {
+			prefix = fmt.Sprintf("entry %d/%d: ", i+1, len(roots))
+		}
+		walk(root, 0, prefix)
+	}
 	return b.String()
 }
 
@@ -173,4 +190,30 @@ func MarketLabels(resolved map[string]*ResolvedMarket) map[string]string {
 		}
 	}
 	return out
+}
+
+// gateText names a gate's join in one line: the legs, and whether all or any
+// of them have to hold.
+func gateText(g *GateSpec, nodes map[string]*Node, labels map[string]string) string {
+	if g == nil {
+		return "a gate with no spec"
+	}
+	op := strings.ToUpper(g.Op)
+	join := " and "
+	if op == "OR" {
+		join = " or "
+	}
+	var legs []string
+	for _, in := range g.Inputs {
+		if n := nodes[in]; n != nil && n.Condition != nil {
+			legs = append(legs, condText(n.Condition, labels))
+			continue
+		}
+		legs = append(legs, in)
+	}
+	text := strings.Join(legs, join)
+	if strings.EqualFold(g.Mode, "LATCHED") {
+		text += " (each need only have been true once)"
+	}
+	return text
 }

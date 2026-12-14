@@ -22,13 +22,28 @@ func Plain(s *Strategy, labels map[string]string) string {
 		money = "paper money (a demo: no real trades)"
 	}
 	p.line(0, "**Budget:** %s of %s.", USD(s.PrincipalUSD), money)
-	switch root := p.nodes[s.RootNodeID]; {
-	case root == nil:
+	roots := s.Roots()
+	switch {
+	case len(roots) == 0:
 		p.line(0, "It has no starting step, so it never trades.")
-	case root.Type == "CONDITION":
-		p.cond(root.NodeID, 0, true, true)
 	default:
-		p.cashAction(root.NodeID, 0, "Right away", true)
+		for i, key := range roots {
+			root := p.nodes[key]
+			label := "It starts"
+			if len(roots) > 1 {
+				label = fmt.Sprintf("It can start (%d of %d)", i+1, len(roots))
+			}
+			switch {
+			case root == nil:
+				p.line(0, "%s at a step this document does not contain (%s), so it never trades.", label, key)
+			case root.Type == NodeGate:
+				p.line(0, "%s when %s.", label, gateText(root.Gate, p.nodes, nil))
+			case root.Type == "CONDITION":
+				p.cond(root.NodeID, 0, true, true)
+			default:
+				p.cashAction(root.NodeID, 0, "Right away", true)
+			}
+		}
 	}
 	if notes := p.closingNotes(); len(notes) > 0 {
 		p.b.WriteString("\n**Good to know**\n")

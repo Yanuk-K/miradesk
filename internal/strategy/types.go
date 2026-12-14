@@ -33,10 +33,14 @@ const (
 )
 
 type Strategy struct {
-	Version        string          `json:"version"`
-	StrategyID     string          `json:"strategy_id"`
-	PrincipalUSD   float64         `json:"initial_principal_usd"`
-	RootNodeID     string          `json:"root_node_id"`
+	Version      string  `json:"version"`
+	StrategyID   string  `json:"strategy_id"`
+	PrincipalUSD float64 `json:"initial_principal_usd"`
+	RootNodeID   string  `json:"root_node_id"`
+	// RootNodeIDs is the newer form: a strategy may enter through several
+	// roots, and a gate makes that a join instead of two independent runs.
+	// RootNodeID stays for every document written before it existed.
+	RootNodeIDs    []string        `json:"root_node_ids,omitempty"`
 	Nodes          []Node          `json:"nodes"`
 	Edges          []Edge          `json:"edges"`
 	DecisionGroups []DecisionGroup `json:"decision_groups"`
@@ -45,10 +49,37 @@ type Strategy struct {
 
 type Node struct {
 	NodeID    string     `json:"node_id"`
-	Type      string     `json:"type"` // CONDITION | ACTION
+	Type      string     `json:"type"` // CONDITION | ACTION | GATE
 	Level     int        `json:"level"`
 	Condition *Condition `json:"condition,omitempty"`
 	Action    *Action    `json:"action,omitempty"`
+	Gate      *GateSpec  `json:"gate,omitempty"`
+}
+
+// NodeGate is the node type whose only job is to join conditions. It is not a
+// condition and not an action: it has no market, no venue and no allocation.
+const NodeGate = "GATE"
+
+// GateSpec joins conditions. Op is AND or OR; Mode is STATE (the legs must all
+// hold on the same tick) or LATCHED (each leg need only have been true once
+// since arming) and is only meaningful for an AND — an OR that latches is
+// refused, because it would fire on the first leg and never look again.
+type GateSpec struct {
+	Op     string   `json:"op"`
+	Mode   string   `json:"mode,omitempty"`
+	Inputs []string `json:"inputs"`
+}
+
+// Roots is every entry point of the strategy: the newer list when it is
+// present, otherwise the single legacy root, otherwise none.
+func (s *Strategy) Roots() []string {
+	if len(s.RootNodeIDs) > 0 {
+		return s.RootNodeIDs
+	}
+	if s.RootNodeID != "" {
+		return []string{s.RootNodeID}
+	}
+	return nil
 }
 
 type Watch struct {
@@ -65,10 +96,10 @@ type Timing struct {
 }
 
 type Condition struct {
-	Watch      Watch          `json:"watch"`
-	Signal     string         `json:"signal"`
-	Trigger    string         `json:"trigger"` // CROSS_ABOVE | CROSS_BELOW
-	Threshold  float64        `json:"threshold"`
+	Watch     Watch   `json:"watch"`
+	Signal    string  `json:"signal"`
+	Trigger   string  `json:"trigger"` // CROSS_ABOVE | CROSS_BELOW
+	Threshold float64 `json:"threshold"`
 	// Limit is only read for SigLimit: when the resting order is cancelled
 	// unfilled, and whether its price comes from the book instead of Threshold.
 	Limit      *LimitSpec     `json:"limit,omitempty"`
