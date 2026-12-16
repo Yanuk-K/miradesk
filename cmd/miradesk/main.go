@@ -53,6 +53,7 @@ import (
 	"github.com/Yanuk-K/miradesk/internal/venues/basestocks"
 	"github.com/Yanuk-K/miradesk/internal/venues/hyperliquid"
 	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
+	"github.com/Yanuk-K/miradesk/internal/watchsync"
 	"github.com/Yanuk-K/miradesk/internal/widgets"
 )
 
@@ -225,6 +226,10 @@ func (a *app) serve(ctx context.Context) error {
 	go (&scanner.Scanner{Store: a.store, Research: a.res, Scorer: a.scorer, Every: a.cfg.WatchInterval}).Run(ctx)
 	go a.monitor.Run(ctx) // theses: resolution scoring, invalidations, catalysts
 	go a.oppScan.Run(ctx) // opportunity inbox
+	// Keep a self-hosted engine subscribed to the markets the open theses
+	// track: otherwise a desk that is only researching leaves its feeds with
+	// nothing to watch and its tick archive empty.
+	go (&watchsync.Runner{Theses: a.theses, Engine: a.mm, Every: 10 * time.Minute}).Run(ctx)
 	go func() {
 		<-ctx.Done()
 		sh, cancel := context.WithTimeout(context.Background(), 5*time.Second)

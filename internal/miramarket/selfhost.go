@@ -40,6 +40,8 @@ type apiError struct {
 	code, message string
 }
 
+func (e *apiError) Error() string { return e.code + ": " + e.message }
+
 func (s *selfHost) do(ctx context.Context, method, path string, body any) (map[string]any, *apiError, error) {
 	var rd io.Reader
 	if body != nil {
@@ -629,4 +631,16 @@ func (c *CLI) Simulated(ctx context.Context) (*SimulatedBook, error) {
 		return nil, err
 	}
 	return &SimulatedBook{Positions: maps(p["positions"]), Trades: maps(o["trades"])}, nil
+}
+
+// watch asks the self-hosted engine to observe these assets: its feed plugin
+// subscribes them, the tick archive fills, and the router has a price when a
+// strategy later watches one. Returns how many the service is watching.
+func (s *selfHost) watch(ctx context.Context, venue string, assetIDs []string) (int, *apiError, error) {
+	v, ae, err := s.do(ctx, http.MethodPost, "/v1/observations/watch", map[string]any{"venue": venue, "assetIds": assetIDs})
+	if err != nil || ae != nil {
+		return 0, ae, err
+	}
+	n, _ := v["watching"].(float64)
+	return int(n), nil, nil
 }
