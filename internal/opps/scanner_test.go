@@ -52,9 +52,12 @@ func longshotEventsJSON(ids ...string) []byte {
 	return b
 }
 
-// A scan's upserts and expiry pass commit together, then the inbox lists the
-// same rows; a later scan expires the rows it no longer finds and revives
-// nothing it should not.
+// Regression test for the scan's observable semantics while it batches its
+// writes: the inbox lists the rows after a scan, a later scan expires the
+// rows it no longer finds and revives one it finds again, and found_at is
+// kept. It also passed on the per-row implementation, so it guards behaviour,
+// not the single-transaction property (that is argued from
+// SaveOpportunityBatch opening one tx; no SQLite hook exposes commit counts).
 func TestScanWritesRowsAndListReadsThem(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(t.TempDir())
