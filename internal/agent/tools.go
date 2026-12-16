@@ -57,6 +57,7 @@ func allTools() []*Tool {
 	ts = append(ts, kalshiTools()...)
 	ts = append(ts, xvenueTools()...)
 	ts = append(ts, relationTools()...)
+	ts = append(ts, traceTools()...)
 	return ts
 }
 

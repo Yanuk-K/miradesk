@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
@@ -47,6 +48,14 @@ CREATE TABLE IF NOT EXISTS opportunities (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, score REAL NOT NULL, json TEXT NOT NULL,
   found_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS opportunities_status ON opportunities(status, score);
+CREATE TABLE IF NOT EXISTS agent_runs (
+  id TEXT PRIMARY KEY, started_at INTEGER, finished_at INTEGER, model TEXT, system_hash TEXT,
+  steps INTEGER, outcome TEXT, question TEXT);
+CREATE TABLE IF NOT EXISTS trace_spans (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, seq INTEGER, kind TEXT, name TEXT,
+  args_hash TEXT, args_preview TEXT, ok INTEGER, ms INTEGER, detail TEXT);
+CREATE INDEX IF NOT EXISTS trace_run_seq ON trace_spans(run_id, seq);
+CREATE INDEX IF NOT EXISTS agent_runs_started ON agent_runs(started_at);
 `
 
 func Open(dir string) (*Store, error) {
@@ -612,4 +621,142 @@ func (s *Store) ExpireOpportunities(ctx context.Context, kind string, keep []str
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// ---- agent decision traces ----
+
+const (
+	maxTraceQuestion = 300
+	maxTracePreview  = 400
+	maxTraceDetail   = 1000
+)
+
+// AgentRun is one Handle call recorded by the agent loop. StartedAt is when
+// the run began; FinishedAt is zero while the run is still in flight.
+type AgentRun struct {
+	ID         string    `json:"id"`
+	StartedAt  time.Time `json:"started_at"`
+	FinishedAt time.Time `json:"finished_at,omitempty"`
+	Model      string    `json:"model"`
+	SystemHash string    `json:"system_hash"`
+	Steps      int       `json:"steps"`
+	Outcome    string    `json:"outcome"`
+	Question   string    `json:"question"`
+}
+
+// TraceSpan is one event in a run: a tool call, an LLM round-trip, or the
+// final outcome.
+type TraceSpan struct {
+	ID          int64  `json:"id"`
+	RunID       string `json:"run_id"`
+	Seq         int    `json:"seq"`
+	Kind        string `json:"kind"`
+	Name        string `json:"name"`
+	ArgsHash    string `json:"args_hash,omitempty"`
+	ArgsPreview string `json:"args_preview,omitempty"`
+	OK          bool   `json:"ok"`
+	MS          int64  `json:"ms"`
+	Detail      string `json:"detail,omitempty"`
+}
+
+// clipTrace truncates s to at most n bytes without splitting a UTF-8 rune.
+func clipTrace(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	i := n
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
+
+// StartAgentRun inserts a running agent_runs row. It fills ID and StartedAt
+// when empty and clips Question to maxTraceQuestion bytes.
+func (s *Store) StartAgentRun(ctx context.Context, r *AgentRun) error {
+	if r.ID == "" {
+		r.ID = NewID("run")
+	}
+	if r.StartedAt.IsZero() {
+		r.StartedAt = time.Now()
+	}
+	r.Question = clipTrace(r.Question, maxTraceQuestion)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO agent_runs (id,started_at,finished_at,model,system_hash,steps,outcome,question)
+		VALUES (?,?,?,?,?,?,?,?)`,
+		r.ID, r.StartedAt.Unix(), 0, r.Model, r.SystemHash, 0, "", r.Question)
+	return err
+}
+
+// FinishAgentRun closes a run with its final tool-call count and outcome.
+func (s *Store) FinishAgentRun(ctx context.Context, id string, steps int, outcome string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE agent_runs SET finished_at=?, steps=?, outcome=? WHERE id=?`,
+		time.Now().Unix(), steps, outcome, id)
+	return err
+}
+
+// AddTraceSpan appends a span to a run, clipping the preview and detail. It
+// fills sp.ID with the assigned rowid.
+func (s *Store) AddTraceSpan(ctx context.Context, sp *TraceSpan) error {
+	sp.ArgsPreview = clipTrace(sp.ArgsPreview, maxTracePreview)
+	sp.Detail = clipTrace(sp.Detail, maxTraceDetail)
+	ok := 0
+	if sp.OK {
+		ok = 1
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO trace_spans (run_id,seq,kind,name,args_hash,args_preview,ok,ms,detail)
+		VALUES (?,?,?,?,?,?,?,?,?)`,
+		sp.RunID, sp.Seq, sp.Kind, sp.Name, sp.ArgsHash, sp.ArgsPreview, ok, sp.MS, sp.Detail)
+	if err != nil {
+		return err
+	}
+	if sp.ID == 0 {
+		sp.ID, _ = res.LastInsertId()
+	}
+	return nil
+}
+
+// TraceFor returns one run's spans in seq order.
+func (s *Store) TraceFor(ctx context.Context, runID string) ([]TraceSpan, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,run_id,seq,kind,COALESCE(name,''),COALESCE(args_hash,''),COALESCE(args_preview,''),COALESCE(ok,0),COALESCE(ms,0),COALESCE(detail,'')
+		FROM trace_spans WHERE run_id=? ORDER BY seq ASC, id ASC`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TraceSpan
+	for rows.Next() {
+		var sp TraceSpan
+		if err := rows.Scan(&sp.ID, &sp.RunID, &sp.Seq, &sp.Kind, &sp.Name, &sp.ArgsHash, &sp.ArgsPreview, &sp.OK, &sp.MS, &sp.Detail); err != nil {
+			return nil, err
+		}
+		out = append(out, sp)
+	}
+	return out, rows.Err()
+}
+
+// RecentAgentRuns returns the newest runs first.
+func (s *Store) RecentAgentRuns(ctx context.Context, limit int) ([]AgentRun, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,started_at,COALESCE(finished_at,0),COALESCE(model,''),COALESCE(system_hash,''),COALESCE(steps,0),COALESCE(outcome,''),COALESCE(question,'')
+		FROM agent_runs ORDER BY started_at DESC, rowid DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AgentRun
+	for rows.Next() {
+		var r AgentRun
+		var started, finished int64
+		if err := rows.Scan(&r.ID, &started, &finished, &r.Model, &r.SystemHash, &r.Steps, &r.Outcome, &r.Question); err != nil {
+			return nil, err
+		}
+		r.StartedAt = time.Unix(started, 0).UTC()
+		if finished != 0 {
+			r.FinishedAt = time.Unix(finished, 0).UTC()
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
