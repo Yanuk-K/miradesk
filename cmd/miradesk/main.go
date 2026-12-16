@@ -276,6 +276,23 @@ func (a *app) miramarketCmd(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		args = []string{"auth", "status"}
 	}
+	// A self-hosted Miramarket has no `miramarket-cli` binary to hand off
+	// to: the desk's own client is the CLI, so run it here and print the same
+	// JSON envelope the hosted CLI would have printed. Scripts (the research
+	// loop) can then point $C at either product unchanged.
+	if a.mm.SelfHosted() {
+		env, err := a.mm.Run(ctx, args...)
+		if err != nil {
+			return err
+		}
+		if err := printJSON(env); err != nil {
+			return err
+		}
+		if ok, has := env["ok"].(bool); has && !ok {
+			os.Exit(1)
+		}
+		return nil
+	}
 	err := a.mm.Passthrough(ctx, args, os.Stdin, os.Stdout, os.Stderr)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
