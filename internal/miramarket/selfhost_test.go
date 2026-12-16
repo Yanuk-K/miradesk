@@ -156,3 +156,26 @@ func TestSelfHostedGenerateFollowsTheJob(t *testing.T) {
 		t.Fatal("a choice without its selection is refused")
 	}
 }
+
+func TestTokensForWatchReadsEveryTokenTheStrategyNames(t *testing.T) {
+	raw := []byte(`{"nodes":[
+		{"action":{"target":{"venue":"POLYMARKET","token_id":"111"}}},
+		{"condition":{"watch":{"venue":"POLYMARKET","token_id":"111"}}},
+		{"action":{"target":{"venue":"POLYMARKET","token_id":"222"}}},
+		{"action":{"target":{"venue":"HYPERLIQUID","tokenId":"hl:BTC"}}},
+		{"action":{"target":{"venue":"BASE_STOCKS","token_id":"tsla"}}}
+	]}`)
+	got := tokensForWatch(raw)
+	if a := got["polymarket"]; len(a) != 2 || a[0] != "111" || a[1] != "222" {
+		t.Fatalf("polymarket = %v, want [111 222] deduped in order", a)
+	}
+	if a := got["hyperliquid"]; len(a) != 1 || a[0] != "hl:BTC" {
+		t.Fatalf("hyperliquid = %v", a)
+	}
+	if a := got["base_stocks"]; len(a) != 1 || a[0] != "tsla" {
+		t.Fatalf("base_stocks = %v", a)
+	}
+	if got := tokensForWatch([]byte("not json")); got != nil {
+		t.Fatalf("garbage must give no tokens, got %v", got)
+	}
+}

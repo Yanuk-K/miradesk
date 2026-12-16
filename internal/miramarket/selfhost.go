@@ -305,6 +305,14 @@ func (s *selfHost) post(ctx context.Context, path, name string, demo, start bool
 	if !start {
 		return out, nil
 	}
+	// A demo buy fills at the current observed quote of its token. The engine
+	// only watches what it was asked to watch, and a BUY at the root is not a
+	// trigger, so without this the start fails instantly with "Demo buy
+	// requires a current orderbook price for <token>". Watch the strategy's
+	// tokens and wait for a first quote before starting.
+	if waiting := s.warmQuotes(ctx, []byte(raw)); waiting > 0 {
+		out["tokensWithoutQuote"] = waiting
+	}
 	v, ae, err = s.do(ctx, http.MethodPost, "/v1/strategies/"+url.PathEscape(id)+"/start", map[string]any{})
 	if err != nil {
 		return nil, fmt.Errorf("Strategy saved (id=%s) but run failed to start: %w", id, err)
@@ -643,4 +651,84 @@ func (s *selfHost) watch(ctx context.Context, venue string, assetIDs []string) (
 	}
 	n, _ := v["watching"].(float64)
 	return int(n), nil, nil
+}
+
+// tokensForWatch is every token the strategy names, per venue, first-seen
+// order: buy/sell targets and condition watches carry a venue and a token_id.
+// The engine's feeds are asked in lower case ("polymarket", "hyperliquid",
+// "base_stocks"); the strategy spells venues in upper case.
+func tokensForWatch(raw []byte) map[string][]string {
+	var doc any
+	if json.Unmarshal(raw, &doc) != nil {
+		return nil
+	}
+	out := map[string][]string{}
+	seen := map[string]bool{}
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			venue, _ := x["venue"].(string)
+			venue = strings.ToLower(strings.TrimSpace(venue))
+			if venue != "" {
+				for _, key := range []string{"token_id", "tokenId"} {
+					id, _ := x[key].(string)
+					id = strings.TrimSpace(id)
+					if id == "" || seen[venue+"\x00"+id] {
+						continue
+					}
+					seen[venue+"\x00"+id] = true
+					out[venue] = append(out[venue], id)
+				}
+			}
+			for _, sub := range x {
+				walk(sub)
+			}
+		case []any:
+			for _, sub := range x {
+				walk(sub)
+			}
+		}
+	}
+	walk(doc)
+	return out
+}
+
+// warmQuotes asks the engine to watch every token the strategy names and
+// waits (up to quoteWait) for each to have a current quote, so a root BUY can
+// price at start. It reports how many tokens were waiting when it stopped;
+// a missing feed or a slow quote is not an error here — the start itself
+// reports what is still missing.
+func (s *selfHost) warmQuotes(ctx context.Context, raw []byte) (waiting int) {
+	tokens := tokensForWatch(raw)
+	if len(tokens) == 0 {
+		return 0
+	}
+	for venue, ids := range tokens {
+		_, _, _ = s.watch(ctx, venue, ids)
+	}
+	deadline := time.Now().Add(quoteWait)
+	for {
+		waiting = 0
+		for _, ids := range tokens {
+			for _, id := range ids {
+				if !s.observed(ctx, id) {
+					waiting++
+				}
+			}
+		}
+		if waiting == 0 || ctx.Err() != nil || time.Now().After(deadline) {
+			return waiting
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// quoteWait is how long a post waits for a first quote before starting anyway.
+const quoteWait = 15 * time.Second
+
+// observed says whether the engine has at least one quote for the asset.
+func (s *selfHost) observed(ctx context.Context, assetID string) bool {
+	v, ae, err := s.do(ctx, http.MethodGet, "/v1/observations?assetId="+url.QueryEscape(assetID)+"&limit=1", nil)
+	return err == nil && ae == nil && v["latest"] != nil
 }
