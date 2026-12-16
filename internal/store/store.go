@@ -522,6 +522,67 @@ func (s *Store) UpsertOpportunity(ctx context.Context, r *OpportunityRow) error 
 	return err
 }
 
+// OpportunityExpire describes one kind's expiry pass: 'new' hits of Kind whose
+// IDs are not in Keep become expired.
+type OpportunityExpire struct {
+	Kind string
+	Keep []string
+}
+
+// SaveOpportunityBatch applies a whole scanner pass — upserts followed by
+// per-kind expiries — in one SQLite transaction, so a concurrent reader never
+// observes a half-applied scan or waits through one autocommit write per row.
+// Upsert semantics match UpsertOpportunity, and a kind whose upsert fails is
+// not expired (as in the previous per-row loop). It returns the number of
+// rows expired, how many upserts failed per kind, the first upsert error per
+// kind, and any transaction/commit error.
+func (s *Store) SaveOpportunityBatch(ctx context.Context, rows []OpportunityRow, expires []OpportunityExpire) (expired int64, failed map[string]int, saveErrs map[string]error, err error) {
+	failed = map[string]int{}
+	saveErrs = map[string]error{}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, failed, saveErrs, err
+	}
+	defer tx.Rollback()
+	now := time.Now().Unix()
+	for i := range rows {
+		r := &rows[i]
+		if _, e := tx.ExecContext(ctx, `INSERT INTO opportunities(id,kind,status,score,json,found_at,updated_at) VALUES(?,?,?,?,?,?,?)
+			ON CONFLICT(id) DO UPDATE SET score=excluded.score, json=excluded.json, updated_at=excluded.updated_at,
+			status=CASE WHEN opportunities.status='expired' THEN 'new' ELSE opportunities.status END`,
+			r.ID, r.Kind, r.Status, r.Score, string(r.JSON), now, now); e != nil {
+			failed[r.Kind]++
+			if _, ok := saveErrs[r.Kind]; !ok {
+				saveErrs[r.Kind] = e
+			}
+		}
+	}
+	for _, ex := range expires {
+		if saveErrs[ex.Kind] != nil {
+			continue
+		}
+		q := `UPDATE opportunities SET status='expired', updated_at=? WHERE kind=? AND status='new'`
+		args := []any{now, ex.Kind}
+		if len(ex.Keep) > 0 {
+			q += ` AND id NOT IN (` + strings.TrimSuffix(strings.Repeat("?,", len(ex.Keep)), ",") + `)`
+			for _, k := range ex.Keep {
+				args = append(args, k)
+			}
+		}
+		res, e := tx.ExecContext(ctx, q, args...)
+		if e != nil {
+			// Expire errors were non-fatal in the scanner's per-row loop.
+			continue
+		}
+		n, _ := res.RowsAffected()
+		expired += n
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, failed, saveErrs, err
+	}
+	return expired, failed, saveErrs, nil
+}
+
 const oppCols = `id,kind,status,score,json,found_at,updated_at`
 
 func scanOpp(sc interface{ Scan(...any) error }) (*OpportunityRow, error) {

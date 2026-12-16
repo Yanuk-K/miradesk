@@ -17,6 +17,7 @@ import (
 	"github.com/Yanuk-K/miradesk/internal/markets"
 	"github.com/Yanuk-K/miradesk/internal/quant"
 	"github.com/Yanuk-K/miradesk/internal/research"
+	"github.com/Yanuk-K/miradesk/internal/store"
 	"github.com/Yanuk-K/miradesk/internal/venues/hyperliquid"
 	"github.com/Yanuk-K/miradesk/internal/venues/kalshi"
 	"github.com/Yanuk-K/miradesk/internal/venues/polymarket"
@@ -247,19 +248,25 @@ func (s *Scanner) Scan(ctx context.Context, kinds []string) (Summary, error) {
 	}
 	wg.Wait()
 
+	var batchRows []store.OpportunityRow
+	var expires []store.OpportunityExpire
+	prepFailed := map[string]bool{}
 	for kind, os := range results {
 		var keep []string
 		for i := range os {
-			if err := s.Repo.Save(ctx, &os[i]); err != nil {
+			row, err := s.Repo.rowForSave(ctx, &os[i])
+			if err != nil {
 				sum.Errors[kind] = err.Error()
+				prepFailed[kind] = true
 				continue
 			}
+			batchRows = append(batchRows, *row)
 			keep = append(keep, os[i].ID)
 		}
 		sum.Found[kind] = len(keep)
 		// A partial scan must not expire leads it could not look for: a
 		// calendar source error keeps the kind's previous rows alive.
-		partial := false
+		partial := prepFailed[kind]
 		for k := range sum.Errors {
 			if k == kind || strings.HasPrefix(k, kind+":") {
 				partial = true
@@ -267,10 +274,23 @@ func (s *Scanner) Scan(ctx context.Context, kinds []string) (Summary, error) {
 			}
 		}
 		if !partial {
-			if n, err := s.Repo.Store.ExpireOpportunities(ctx, kind, keep); err == nil {
-				sum.Expired += n
-			}
+			expires = append(expires, store.OpportunityExpire{Kind: kind, Keep: keep})
 		}
+	}
+	expired, failed, saveErrs, err := s.Repo.Store.SaveOpportunityBatch(ctx, batchRows, expires)
+	if err != nil {
+		for kind := range results {
+			sum.Errors[kind] = err.Error()
+			sum.Found[kind] = 0
+		}
+	} else {
+		for kind, n := range failed {
+			sum.Found[kind] -= n
+		}
+		for kind, e := range saveErrs {
+			sum.Errors[kind] = e.Error()
+		}
+		sum.Expired += expired
 	}
 	if len(sum.Errors) == 0 {
 		sum.Errors = nil

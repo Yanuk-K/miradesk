@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"sort"
@@ -130,10 +131,17 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	if endErr == nil {
 		t.DaysLeft = round(end.Sub(now).Hours()/24, 1)
 	}
+	var frameMS, gatherMS, sampleMS, redMS int64
+	defer func() {
+		slog.Info("thesis forecast", "question", m.Question,
+			"frame_ms", frameMS, "gather_ms", gatherMS, "sample_ms", sampleMS, "red_ms", redMS)
+	}()
 
 	// 1. Framing: resolution, status quo, reference class, queries.
 	p.status("Framing the question (price withheld)")
+	frameStart := time.Now()
 	fr, err := p.frame(ctx, m, now)
+	frameMS = time.Since(frameStart).Milliseconds()
 	if err != nil {
 		return nil, fmt.Errorf("framing: %w", err)
 	}
@@ -144,11 +152,15 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 
 	// 2. Evidence.
 	p.status(fmt.Sprintf("Gathering evidence (%d queries)", len(fr.Queries)+1))
+	gatherStart := time.Now()
 	t.Evidence = p.gather(ctx, m, fr, o.Days)
+	gatherMS = time.Since(gatherStart).Milliseconds()
 
 	// 3. Blind samples.
 	p.status(fmt.Sprintf("Forecasting blind: %d models × outside/inside view", len(p.Models)))
+	sampleStart := time.Now()
 	t.Samples = p.sample(ctx, t, o, now)
+	sampleMS = time.Since(sampleStart).Milliseconds()
 	med, iqr, ext, n := Aggregate(t.Samples)
 	if n == 0 {
 		return nil, fmt.Errorf("no forecast sample succeeded: %s", firstErr(t.Samples))
@@ -254,10 +266,16 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 		}
 	}
 
-	// 5. Red team: invalidations and catalysts (never re-votes p).
-	p.status("Red-teaming the thesis")
-	if err := p.redTeam(ctx, t, m); err != nil {
-		t.Flags = append(t.Flags, "red team failed: "+err.Error())
+	// 5. Red team: invalidations and catalysts (never re-votes p). A rejected
+	// thesis (PASS or sized $0) has no trade to protect, so skip the extra
+	// model call; its narrative fields are not needed for storage or scoring.
+	if t.Side != "PASS" && t.SizeUSD > 0 {
+		p.status("Red-teaming the thesis")
+		redStart := time.Now()
+		if err := p.redTeam(ctx, t, m); err != nil {
+			t.Flags = append(t.Flags, "red team failed: "+err.Error())
+		}
+		redMS = time.Since(redStart).Milliseconds()
 	}
 	// No postable size means no postable strategy: a spec carrying $0 would be
 	// rejected by the validator, and one carrying a size the sizing declined
@@ -373,6 +391,10 @@ func (p *Pipeline) frame(ctx context.Context, m *polymarket.Market, now time.Tim
 
 const maxEvidence = 16
 
+// gatherJobTimeout caps each concurrent search job so one hanging provider
+// cannot hold the whole forecast. Tests shorten it.
+var gatherJobTimeout = 10 * time.Second
+
 func (p *Pipeline) gather(ctx context.Context, m *polymarket.Market, fr *framing, days int) []Evidence {
 	if p.Search == nil {
 		return nil
@@ -395,18 +417,20 @@ func (p *Pipeline) gather(ctx context.Context, m *polymarket.Market, fr *framing
 	}
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
-	run := func(f func()) {
+	run := func(f func(context.Context)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			f()
+			jctx, cancel := context.WithTimeout(ctx, gatherJobTimeout)
+			defer cancel()
+			f(jctx)
 		}()
 	}
 	for _, q := range queries {
-		run(func() {
-			items, _ := p.Search.News(ctx, q, research.NewsOptions{Days: days, Limit: 12})
+		run(func(jctx context.Context) {
+			items, _ := p.Search.News(jctx, q, research.NewsOptions{Days: days, Limit: 12})
 			mu.Lock()
 			defer mu.Unlock()
 			for _, it := range items {
@@ -415,8 +439,8 @@ func (p *Pipeline) gather(ctx context.Context, m *polymarket.Market, fr *framing
 		})
 	}
 	for _, q := range fr.Queries[:min(2, len(fr.Queries))] {
-		run(func() {
-			rs, _, _ := p.Search.WebSearch(ctx, q, 6, "news", days)
+		run(func(jctx context.Context) {
+			rs, _, _ := p.Search.WebSearch(jctx, q, 6, "news", days)
 			mu.Lock()
 			defer mu.Unlock()
 			for _, r := range rs {
@@ -426,8 +450,8 @@ func (p *Pipeline) gather(ctx context.Context, m *polymarket.Market, fr *framing
 	}
 	var base []Evidence
 	if fr.BaseRateQuery != "" {
-		run(func() {
-			rs, _, _ := p.Search.WebSearch(ctx, fr.BaseRateQuery, 4, "", 0)
+		run(func(jctx context.Context) {
+			rs, _, _ := p.Search.WebSearch(jctx, fr.BaseRateQuery, 4, "", 0)
 			mu.Lock()
 			defer mu.Unlock()
 			for _, r := range rs {
