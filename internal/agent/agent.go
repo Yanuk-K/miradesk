@@ -142,6 +142,7 @@ type suspended struct {
 	steps    int
 	cites    []protocol.Citation
 	toolName string
+	sysHash  string
 	in       *Input
 }
 
@@ -156,6 +157,7 @@ type Run struct {
 	names     map[string]int
 	suspend   *suspendRequest
 	data      *dataSession
+	trace     *runTrace
 }
 
 type suspendRequest struct {
@@ -254,6 +256,7 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 
 	var msgs []llm.Message
 	steps := 0
+	var systemHash string
 	if in.ResumeID != "" {
 		v, ok := a.resumes.LoadAndDelete(in.ResumeID)
 		if !ok {
@@ -262,6 +265,7 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 		} else {
 			s := v.(*suspended)
 			msgs, model, steps = s.messages, s.model, s.steps
+			systemHash = s.sysHash
 			run.citations = s.cites
 			// Re-POSTs may omit first-turn fields (timezone, dashboard); keep
 			// the original turn's view.
@@ -274,7 +278,9 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 		}
 	}
 	if msgs == nil {
-		msgs = append([]llm.Message{{Role: "system", Content: a.systemPrompt(in)}}, in.Messages...)
+		sys := a.systemPrompt(in)
+		systemHash = sha256Hex(sys)
+		msgs = append([]llm.Message{{Role: "system", Content: sys}}, in.Messages...)
 		if in.Context != "" && len(msgs) > 1 {
 			last := &msgs[len(msgs)-1]
 			last.Content = last.Content + "\n\n<dashboard_context>\n" + clip(in.Context, 30000) + "\n</dashboard_context>"
@@ -284,6 +290,31 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 			last.Content += "\n\n<datasets>\nResults from earlier in this chat, usable as chart sources:\n" + cat + "</datasets>"
 		}
 	}
+
+	// Trace the run before the first model call. Tracing is best-effort: a
+	// missing or failing store never changes the turn's behaviour.
+	var trace *runTrace
+	if a.d.Store != nil {
+		trace = newRunTrace(a.d.Store, store.NewID("run"))
+		run.trace = trace
+		trace.start(&store.AgentRun{
+			StartedAt:  time.Now(),
+			Model:      model,
+			SystemHash: systemHash,
+			Question:   lastUserQuestion(in),
+		})
+	}
+	var outcome string
+	defer func() {
+		if trace == nil {
+			return
+		}
+		if outcome == "" {
+			outcome = "answered"
+		}
+		trace.span("outcome", "", "", "", true, 0, outcome)
+		trace.finish(int(trace.toolCalls.Load()), outcome)
+	}()
 
 	defs := make([]llm.Tool, 0, len(a.tools))
 	for _, t := range a.tools {
@@ -306,6 +337,7 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 		} else if steps > 0 && steps == a.d.MaxSteps-3 {
 			msgs = append(msgs, llm.Message{Role: "user", Content: "(system) Two tool steps left before you must answer. Use them for what the user asked for (e.g. save a requested report with report_save now) and skip optional extras."})
 		}
+		modelStart := time.Now()
 		resp, err := a.d.LLM.Chat(ctx, llm.Request{Model: model, Messages: msgs, Tools: defs, NoTools: final && steps > 0, MaxTokens: a.d.MaxTokens, SessionID: session},
 			func(d llm.Delta) {
 				if d.Text != "" {
@@ -317,10 +349,23 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 					_ = out.Status("INFO", "Thinking…")
 				}
 			})
+		if trace != nil {
+			if err != nil {
+				trace.span("model", model, "", "", false, time.Since(modelStart).Milliseconds(), err.Error())
+			} else {
+				detail := ""
+				if resp != nil && (resp.Usage.InputTokens != 0 || resp.Usage.OutputTokens != 0) {
+					detail = fmt.Sprintf("tokens in=%d out=%d", resp.Usage.InputTokens, resp.Usage.OutputTokens)
+				}
+				trace.span("model", model, "", "", true, time.Since(modelStart).Milliseconds(), detail)
+			}
+		}
 		if err != nil {
 			if ctx.Err() != nil {
+				outcome = "error: " + ctx.Err().Error()
 				return ctx.Err()
 			}
+			outcome = "error: " + err.Error()
 			slog.Error("llm call failed", "model", model, "err", err)
 			_ = out.Status("ERROR", "LLM request failed", map[string]any{"error": clip(err.Error(), 400)})
 			_ = out.Chunk(fmt.Sprintf("\n\nThe model request failed: `%s`", clip(err.Error(), 300)))
@@ -357,13 +402,16 @@ func (a *Agent) Handle(ctx context.Context, in *Input, out Emitter) error {
 			saved := *in
 			saved.ResumeID, saved.ResumeData = "", ""
 			a.resumes.Store(id, &suspended{messages: msgs, callID: run.suspend.callID, toolName: run.suspend.toolName, model: model, deep: in.Deep,
+				sysHash: systemHash,
 				widgets: in.Widgets, at: time.Now(), steps: steps + 1, cites: run.citations, in: &saved})
+			outcome = "suspended"
 			return out.FunctionCall(run.suspend.function, run.suspend.input, map[string]any{"mmr_resume": id})
 		}
 		for i, tc := range resp.ToolCalls {
 			msgs = append(msgs, llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Name, Content: results[i]})
 		}
 	}
+	outcome = "answered"
 	_ = out.Citations(dedupeCitations(run.citations))
 	if len(suggestions) > 0 {
 		_ = out.Suggestions(suggestions)
@@ -391,15 +439,36 @@ func (a *Agent) execTools(run *Run, calls []llm.ToolCall) []string {
 }
 
 func (a *Agent) callTool(run *Run, tc llm.ToolCall) (result string) {
+	start := time.Now()
+	if run.trace != nil {
+		run.trace.toolCalls.Add(1)
+	}
+	var failErr error
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("tool panic", "tool", tc.Name, "panic", p)
+			failErr = fmt.Errorf("internal error in %s", tc.Name)
+			result = jsonErr(failErr)
+		}
+		if run.trace != nil {
+			detail := ""
+			if failErr != nil {
+				detail = failErr.Error()
+			}
+			run.trace.span("tool", tc.Name, traceArgsHash(tc.Arguments), tc.Arguments, failErr == nil, time.Since(start).Milliseconds(), detail)
+		}
+	}()
 	t := a.byName[tc.Name]
 	if t == nil || (t.ClientOnly && !run.In.Client) {
-		return jsonErr(fmt.Errorf("unknown tool %q", tc.Name))
+		failErr = fmt.Errorf("unknown tool %q", tc.Name)
+		return jsonErr(failErr)
 	}
 	args := json.RawMessage(tc.Arguments)
 	if !json.Valid(args) {
 		args = json.RawMessage(repairJSON(tc.Arguments))
 		if !json.Valid(args) {
-			return jsonErr(fmt.Errorf("arguments were not valid JSON: %s", clip(tc.Arguments, 200)))
+			failErr = fmt.Errorf("arguments were not valid JSON: %s", clip(tc.Arguments, 200))
+			return jsonErr(failErr)
 		}
 	}
 	label := t.Label
@@ -407,22 +476,16 @@ func (a *Agent) callTool(run *Run, tc llm.ToolCall) (result string) {
 		label = t.Name
 	}
 	run.Status(label, argDetails(args))
-	defer func() {
-		if p := recover(); p != nil {
-			slog.Error("tool panic", "tool", tc.Name, "panic", p)
-			result = jsonErr(fmt.Errorf("internal error in %s", tc.Name))
-		}
-	}()
 	ctx, cancel := context.WithTimeout(run.Ctx, t.timeout())
 	defer cancel()
 	capture := &captureEmitter{Emitter: run.Out, sess: run.data}
 	call := &Call{Ctx: ctx, Run: run, Out: capture, ID: tc.ID, tool: tc.Name}
-	start := time.Now()
 	v, err := t.Handler(call, args)
 	if errors.Is(err, errSuspend) {
 		return ""
 	}
 	if err != nil {
+		failErr = err
 		slog.Warn("tool error", "tool", tc.Name, "err", err, "dur", time.Since(start))
 		_ = run.Out.Status("WARNING", fmt.Sprintf("%s failed: %s", label, clip(err.Error(), 200)))
 		return jsonErr(err)
@@ -430,12 +493,22 @@ func (a *Agent) callTool(run *Run, tc llm.ToolCall) (result string) {
 	slog.Debug("tool ok", "tool", tc.Name, "dur", time.Since(start))
 	b, err := json.Marshal(v)
 	if err != nil {
+		failErr = err
 		return jsonErr(err)
 	}
 	if !run.In.Client { // only the MiraDesk chat can chart datasets
 		return clip(string(b), t.maxChars())
 	}
 	return withDatasets(clip(string(b), t.maxChars()), capture.added)
+}
+
+func lastUserQuestion(in *Input) string {
+	for i := len(in.Messages) - 1; i >= 0; i-- {
+		if in.Messages[i].Role == "user" {
+			return in.Messages[i].Content
+		}
+	}
+	return ""
 }
 
 func jsonErr(err error) string {
