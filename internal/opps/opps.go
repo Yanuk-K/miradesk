@@ -139,6 +139,14 @@ func oppID(kind string, keys ...string) string {
 type Repo struct{ Store *store.Store }
 
 func (r *Repo) Save(ctx context.Context, o *Opportunity) error {
+	row, err := r.rowForSave(ctx, o)
+	if err != nil {
+		return err
+	}
+	return r.Store.UpsertOpportunity(ctx, row)
+}
+
+func (r *Repo) rowForSave(ctx context.Context, o *Opportunity) (*store.OpportunityRow, error) {
 	if o.Status == "" {
 		o.Status = StatusNew
 	}
@@ -157,9 +165,9 @@ func (r *Repo) Save(ctx context.Context, o *Opportunity) error {
 	o.ensureUnderlying()
 	js, err := json.Marshal(o)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return r.Store.UpsertOpportunity(ctx, &store.OpportunityRow{ID: o.ID, Kind: o.Kind, Status: o.Status, Score: o.Score, JSON: js})
+	return &store.OpportunityRow{ID: o.ID, Kind: o.Kind, Status: o.Status, Score: o.Score, JSON: js}, nil
 }
 
 func fromRow(row store.OpportunityRow) (*Opportunity, error) {
