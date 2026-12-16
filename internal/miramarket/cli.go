@@ -779,3 +779,20 @@ func (c *CLI) Passthrough(ctx context.Context, args []string, stdin io.Reader, s
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	return cmd.Run()
 }
+
+// Watch asks a self-hosted Miramarket to observe these assets, so its feeds
+// subscribe them and its archive records their ticks. The hosted product
+// watches only what a strategy arms, so there this is a no-op that reports 0.
+func (c *CLI) Watch(ctx context.Context, venue string, assetIDs []string) (int, error) {
+	if c.self == nil || len(assetIDs) == 0 {
+		return 0, nil
+	}
+	n, ae, err := c.self.watch(ctx, venue, assetIDs)
+	if err != nil {
+		return 0, err
+	}
+	if ae != nil {
+		return 0, ae
+	}
+	return n, nil
+}
