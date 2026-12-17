@@ -34,6 +34,7 @@ type Config struct {
 	TavilyKey      string
 	ExaKey         string
 	BraveKey       string
+	DeepSeekWebKey string // DeepSeek Search API (/v1/tools/search)
 	FinnhubKey     string
 	CryptoPanicKey string
 	XBearerToken   string // X API v2 recent search
@@ -97,6 +98,7 @@ func Load() Config {
 		TavilyKey:      env("TAVILY_API_KEY", ""),
 		ExaKey:         env("EXA_API_KEY", ""),
 		BraveKey:       env("BRAVE_API_KEY", ""),
+		DeepSeekWebKey: env("DEEPSEEK_WEB_API_KEY", ""),
 		FinnhubKey:     env("FINNHUB_API_KEY", ""),
 		CryptoPanicKey: env("CRYPTOPANIC_API_KEY", ""),
 		XBearerToken:   env("X_BEARER_TOKEN", ""),
