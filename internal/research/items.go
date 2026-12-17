@@ -48,6 +48,7 @@ type Hub struct {
 	RedditID       string
 	RedditSecret   string
 	TavilyKey      string
+	DeepSeekWebKey string
 	ExaKey         string
 	BraveKey       string
 	redditTok      tokenCache

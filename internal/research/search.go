@@ -29,6 +29,8 @@ func (h *Hub) SearchProvider() string {
 		return "exa"
 	case h.BraveKey != "":
 		return "brave"
+	case h.DeepSeekWebKey != "":
+		return "deepseek"
 	}
 	return "duckduckgo"
 }
@@ -50,6 +52,8 @@ func (h *Hub) WebSearch(ctx context.Context, query string, limit int, topic stri
 		res, err = h.exa(ctx, query, limit, topic, days)
 	case "brave":
 		res, err = h.brave(ctx, query, limit, topic, days)
+	case "deepseek":
+		res, err = h.deepseek(ctx, query, limit, topic, days)
 	}
 	if provider == "duckduckgo" || err != nil || len(res) == 0 {
 		var derr error
@@ -64,6 +68,51 @@ func (h *Hub) WebSearch(ctx context.Context, query string, limit int, topic stri
 		}
 	}
 	return res, provider, nil
+}
+
+// deepseekSearchURL is a var so a test can point it at a stand-in server.
+var deepseekSearchURL = "https://api.deepseek.com/v1/tools/search"
+
+// deepseek queries DeepSeek's Search API (POST /v1/tools/search, the same
+// endpoint the self-hosted engine's generate crate uses). Recency is an
+// `after:YYYY-MM-DD` operator on the query, which is what the API reads.
+func (h *Hub) deepseek(ctx context.Context, query string, limit int, topic string, days int) ([]WebResult, error) {
+	q := query
+	if days > 0 {
+		q += " after:" + time.Now().AddDate(0, 0, -days).UTC().Format("2006-01-02")
+	}
+	body := map[string]any{"query": q, "count": min(max(limit, 1), 50)}
+	var raw struct {
+		Results []struct {
+			Title    string `json:"title"`
+			URL      string `json:"url"`
+			Date     string `json:"date"`
+			SiteName string `json:"site_name"`
+			Summary  string `json:"summary"`
+			Snippet  string `json:"snippet"`
+		} `json:"results"`
+	}
+	err := h.H.JSON(ctx, httpx.Req{Method: "POST", URL: deepseekSearchURL, Body: body, TTL: 10 * time.Minute,
+		Header: map[string]string{"Authorization": "Bearer " + h.DeepSeekWebKey}}, &raw)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]WebResult, 0, len(raw.Results))
+	for _, r := range raw.Results {
+		if strings.TrimSpace(r.Title) == "" || strings.TrimSpace(r.URL) == "" {
+			continue // the engine's deepseek_search drops these too
+		}
+		sn := r.Summary
+		if sn == "" {
+			sn = r.Snippet
+		}
+		pub := r.Date
+		if len(pub) >= 10 {
+			pub = pub[:10]
+		}
+		out = append(out, WebResult{Title: r.Title, URL: r.URL, Snippet: truncate(sn, 600), Published: pub, Provider: "deepseek"})
+	}
+	return out, nil
 }
 
 func (h *Hub) tavily(ctx context.Context, query string, limit int, topic string, days int) ([]WebResult, error) {

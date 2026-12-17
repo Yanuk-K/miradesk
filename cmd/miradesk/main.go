@@ -99,7 +99,7 @@ func build(cfg config.Config) (*app, error) {
 	rh := research.NewHub(h)
 	rh.FinnhubKey, rh.CryptoPanicKey, rh.XBearer = cfg.FinnhubKey, cfg.CryptoPanicKey, cfg.XBearerToken
 	rh.RedditID, rh.RedditSecret = cfg.RedditClientID, cfg.RedditSecret
-	rh.TavilyKey, rh.ExaKey, rh.BraveKey = cfg.TavilyKey, cfg.ExaKey, cfg.BraveKey
+	rh.TavilyKey, rh.ExaKey, rh.BraveKey, rh.DeepSeekWebKey = cfg.TavilyKey, cfg.ExaKey, cfg.BraveKey, cfg.DeepSeekWebKey
 	scorer := &research.Scorer{LLM: lc, Model: cfg.LLMFastModel, Jev: jev}
 	mm := miramarket.New(miramarket.Config{Command: cfg.MiramarketCLI, ConfigDir: cfg.MiramarketConfigDir,
 		WorkDir: filepath.Join(cfg.DataDir, "miramarket"), WebURL: cfg.MiramarketAppURL,
