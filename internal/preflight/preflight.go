@@ -118,6 +118,11 @@ type Inputs struct {
 	Markets *markets.Hub
 	Fees    FeeFunc // optional
 	Now     time.Time
+	// EnforceShape makes a single-leg bet a blocking failure: one BUY at the
+	// market with only same-market TP/stop/time exits is a limit-order bracket,
+	// not a strategy (owner, 2026-12-18). The agent-facing preflight sets it;
+	// library callers and unit tests keep the old verdict unless they ask.
+	EnforceShape bool
 }
 
 // prices gathered once per report.
@@ -575,6 +580,14 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 	// ---- portfolio-level ----
 	if len(rep.Legs) == 0 {
 		add(Warn, "no_buys", "", "No BUY actions", "This strategy never opens a position.")
+	}
+	if in.EnforceShape {
+		if sh := strategy.ClassifyStrategy(s); sh.String() == "single-leg bet" {
+			add(Fail, "shape", "", "Shape: single-leg bet — a bracket, not a strategy",
+				"One BUY at the market with only its own take-profit/stop/time exits: a limit-order bracket. "+
+					"Add a second leg (hedge or basket) or an exit that watches another market (a thesis break); "+
+					"a thesis whose only expression is \"enter now, exit at TP/stop\" is a bet — do not post it.")
+		}
 	}
 	if s.PrincipalUSD > 0 {
 		rep.CostPct = round(rep.CostUSD/s.PrincipalUSD*100, 2)
