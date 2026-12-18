@@ -273,7 +273,18 @@ func (s *selfHost) validate(ctx context.Context, path string) (Envelope, error) 
 	if errs == nil {
 		errs = []any{}
 	}
-	return Envelope{"ok": valid, "command": "validate", "strategyPath": path, "valid": valid, "errors": errs, "warnings": []any{}}, nil
+	out := Envelope{"ok": valid, "command": "validate", "strategyPath": path, "valid": valid, "errors": errs, "warnings": []any{}}
+	// The engine names the graph's shape ("single-leg bet", "single-leg with a
+	// thesis break", "hedged(N legs)", "basket(N legs)") and warns on a
+	// bracket. Pass both through: hiding them is how a book of limit-order
+	// brackets passed for a book of strategies.
+	if shape, ok := v["shape"].(string); ok && shape != "" {
+		out["shape"] = shape
+	}
+	if ws, ok := v["warnings"].([]any); ok {
+		out["warnings"] = ws
+	}
+	return out, nil
 }
 
 func (s *selfHost) post(ctx context.Context, path, name string, demo, start bool) (Envelope, error) {
@@ -302,6 +313,12 @@ func (s *selfHost) post(ctx context.Context, path, name string, demo, start bool
 	}
 	id, _ := v["strategyId"].(string)
 	out := Envelope{"ok": true, "command": "post", "posted": true, "strategyId": id, "started": false, "demo": simulated, "name": name}
+	if shape, ok := v["shape"].(string); ok && shape != "" {
+		out["shape"] = shape
+	}
+	if ws, ok := v["warnings"].([]any); ok && len(ws) > 0 {
+		out["warnings"] = ws
+	}
 	if !start {
 		return out, nil
 	}
