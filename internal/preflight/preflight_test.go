@@ -421,3 +421,31 @@ func TestNoTakeProfitExemptsCompiledNoHeadroom(t *testing.T) {
 		t.Fatalf("a graph compiled at 0.92 has no headroom and must be exempt, got %q", got)
 	}
 }
+
+// A single leg whose only exits are its own TP/stop/time is a limit-order
+// bracket. The agent-facing preflight (EnforceShape) blocks it; a thesis
+// break — a condition watching another market — satisfies the gate.
+func TestShapeGateFailsSingleLegBetButNotThesisBreak(t *testing.T) {
+	in := Inputs{Markets: &markets.Hub{}, EnforceShape: true}
+	rep := Run(t.Context(), pmBuyGraph(true), "s", nil, in)
+	if got := codesOf(rep)["shape"]; got != Fail {
+		t.Fatalf("single-leg bracket shape gate = %q, want fail; checks %+v", got, rep.Checks)
+	}
+	if rep.Verdict != Fail {
+		t.Fatalf("verdict = %q, want fail", rep.Verdict)
+	}
+	s := pmBuyGraph(true)
+	s.Nodes = append(s.Nodes, strategy.Node{NodeID: "brk", Type: "CONDITION", Level: 1,
+		Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, MarketID: "2", OutcomeToken: "YES", TokenID: "t2"},
+			Signal: strategy.SigProbability, Trigger: "CROSS_BELOW", Threshold: 0.2}})
+	s.Edges = append(s.Edges, strategy.Edge{EdgeID: "e2", FromNodeID: "buy", ToNodeID: "brk"})
+	s.DecisionGroups = append(s.DecisionGroups, strategy.DecisionGroup{GroupID: "g2", ConditionNodeID: "brk", ActionNodeIDs: []string{"exit"}, Level: 1, Mode: "SINGLE"})
+	rep = Run(t.Context(), s, "s", nil, in)
+	if got := codesOf(rep)["shape"]; got != "" {
+		t.Fatalf("a thesis break must pass the shape gate, got %q: %+v", got, rep.Checks)
+	}
+	// Without the agent-facing enforcement the library verdict is unchanged.
+	if got := codesOf(Run(t.Context(), pmBuyGraph(true), "s", nil, Inputs{Markets: &markets.Hub{}}))["shape"]; got != "" {
+		t.Fatalf("EnforceShape=false must not fail shape, got %q", got)
+	}
+}

@@ -51,7 +51,7 @@ func preflightFor(c *Call, id string) (*preflight.Report, error) {
 		}
 		name, labels = env.Str("name"), graphLabels(c, s)
 	}
-	return preflight.Run(c.Ctx, s, name, labels, preflight.Inputs{Markets: c.A.d.Markets, Fees: c.feeFunc()}), nil
+	return preflight.Run(c.Ctx, s, name, labels, preflight.Inputs{Markets: c.A.d.Markets, Fees: c.feeFunc(), EnforceShape: true}), nil
 }
 
 func (c *Call) feeFunc() preflight.FeeFunc {
