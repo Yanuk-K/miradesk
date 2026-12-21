@@ -18,6 +18,9 @@ type Sizing struct {
 	Kelly        float64 `json:"kelly"`               // full-Kelly fraction before the divisor
 	KellyDivisor float64 `json:"kelly_divisor"`       // 4 = quarter Kelly
 	Shrink       float64 `json:"shrink"`              // how far p was pulled toward the market
+	FeeRate      float64 `json:"fee_rate,omitempty"`  // per-side fee fraction charged in the edge
+	Spread       float64 `json:"spread,omitempty"`    // YES bid-ask spread charged half per share
+	NetEdge      float64 `json:"net_edge,omitempty"`  // p_used minus effective cost per share
 	CappedBy     string  `json:"capped_by,omitempty"` // bankroll_cap | liquidity_cap | none
 	Skipped      bool    `json:"skipped"`
 	Reason       string  `json:"reason,omitempty"` // why it is 0 or clipped
@@ -59,9 +62,10 @@ const (
 	// MinHyperliquidUSD is Hyperliquid's perp notional minimum.
 	MinHyperliquidUSD = 10.0
 
-	CappedNone      = "none"
-	CappedBankroll  = "bankroll_cap"
-	CappedLiquidity = "liquidity_cap"
+	CappedNone         = "none"
+	CappedBankroll     = "bankroll_cap"
+	CappedLiquidity    = "liquidity_cap"
+	CappedUncalibrated = "uncalibrated_cap"
 )
 
 const (
@@ -85,6 +89,9 @@ func Recommend(t *Thesis, bankrollUSD float64) Sizing {
 	}
 	if bankrollUSD <= 0 || math.IsNaN(bankrollUSD) || math.IsInf(bankrollUSD, 0) {
 		return skip(sz, ReasonNoBankroll)
+	}
+	if t.SizingBlocked != "" {
+		return skip(sz, t.SizingBlocked)
 	}
 	if t.Side != "YES" && t.Side != "NO" {
 		return skip(sz, ReasonNoSide)
@@ -117,10 +124,26 @@ func Recommend(t *Thesis, bankrollUSD float64) Sizing {
 		return skip(sz, ReasonBadPrice)
 	}
 
+	// Effective cost per share: the ask, the side's fee on the spend, and
+	// half the bid-ask spread as the adverse-fill/slippage haircut. The
+	// quarter-Kelly edge must clear all three; raw (pSide - price)/(1 - price)
+	// ignored fees and spread and turned a thin gross edge into a large bet.
+	fee := t.sideFee(t.Side)
+	spread := t.impliedSpread()
+	if math.IsNaN(spread) || math.IsInf(spread, 0) || spread < 0 {
+		spread = 0
+	}
+	halfSpread := spread / 2
+	cost := price*(1+fee) + halfSpread
+	sz.FeeRate, sz.Spread = fee, spread
+	sz.NetEdge = pSide - cost
+	if cost >= 1 {
+		return skip(sz, ReasonNoEdge)
+	}
 	// Kelly for a contract that pays $1 if the side wins and costs s:
 	// f = (pSide - s) / (1 - s). A non-positive f means there is no edge on
 	// the side the pipeline chose; never round it up to a minimum bet.
-	sz.Kelly = (pSide - price) / (1 - price)
+	sz.Kelly = sz.NetEdge / (1 - cost)
 	if sz.Kelly <= 0 {
 		return skip(sz, ReasonNoEdge)
 	}
@@ -150,6 +173,14 @@ func Recommend(t *Thesis, bankrollUSD float64) Sizing {
 		notes = append(notes, ReasonNoLiquidity)
 	}
 
+	// Clamp 3: while the desk is uncalibrated, one paper stake is capped at
+	// UncalibratedStakeCapUSD however large the quarter-Kelly size would be.
+	if t.ResolvedTheses < CalibratedResolvedThreshold && size > UncalibratedStakeCapUSD {
+		size = UncalibratedStakeCapUSD
+		sz.CappedBy = CappedUncalibrated
+		notes = append(notes, fmt.Sprintf("capped at $%.0f while uncalibrated (%d of %d resolved theses)", UncalibratedStakeCapUSD, t.ResolvedTheses, CalibratedResolvedThreshold))
+	}
+
 	// Floor: below the venue minimum the edge does not justify the smallest
 	// order the venue accepts. Skip; do not round up to the minimum.
 	venue, minUSD := venueMinimum(t, sz.SidePrice)
@@ -165,6 +196,26 @@ func Recommend(t *Thesis, bankrollUSD float64) Sizing {
 	sz.USD = math.Round(size)
 	sz.Reason = strings.Join(notes, "; ")
 	return sz
+}
+
+// sideFee is the chosen side's per-side fee as a fraction of notional: its own
+// schedule when the forecast recorded one, else the side-agnostic field, else
+// the observed rate. Zero means no fee data (fee-free fixtures stay fee-free).
+func (t *Thesis) sideFee(side string) float64 {
+	f := t.FeeYes
+	if side == "NO" {
+		f = t.FeeNo
+	}
+	if f == 0 {
+		f = t.FeeSide
+	}
+	if f == 0 {
+		f = t.FeeRate
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+		return 0
+	}
+	return f
 }
 
 func skip(sz Sizing, reason string) Sizing {

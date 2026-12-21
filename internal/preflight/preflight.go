@@ -119,9 +119,12 @@ type Inputs struct {
 	Fees    FeeFunc // optional
 	Now     time.Time
 	// EnforceShape makes a single-leg bet a blocking failure: one BUY at the
-	// market with only same-market TP/stop/time exits is a limit-order bracket,
-	// not a strategy (owner, 2026-12-18). The agent-facing preflight sets it;
-	// library callers and unit tests keep the old verdict unless they ask.
+	// market with only same-market TP/stop/time exits is a plain directional
+	// bracket, and an already-true root entry gate fires immediately instead of
+	// waiting for a condition. A genuine conditional single leg (entry gate,
+	// GATE join, branches, or limit_price maker entry) passes. The agent-facing
+	// preflight sets it; library callers and unit tests keep the old verdict
+	// unless they ask.
 	EnforceShape bool
 }
 
@@ -243,6 +246,34 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 			}
 		}
 	}
+	// Entry gates directly at the root: the root condition itself, or the
+	// conditions of either/or branches racing under a root HOLD. A root GATE is
+	// evaluated as a whole below.
+	directEntryGate := map[string]bool{}
+	var gateRoot *strategy.Node
+	for _, rid := range s.Roots() {
+		root := nodes[rid]
+		if root == nil {
+			continue
+		}
+		switch {
+		case root.Type == "CONDITION":
+			// The compiler's synthetic "start immediately" condition (a cross
+			// above ~0) is not a real gate and must not be failed for already
+			// being true.
+			if root.Condition != nil && !startsAtOnce(root.Condition) {
+				directEntryGate[root.NodeID] = true
+			}
+		case root.Type == strategy.NodeGate:
+			gateRoot = root
+		case root.Type == "ACTION" && root.Action != nil && strings.EqualFold(root.Action.ActionType, strategy.ActHold):
+			for _, cid := range s.Next(root.NodeID) {
+				if c := nodes[cid]; c != nil && c.Type == "CONDITION" {
+					directEntryGate[cid] = true
+				}
+			}
+		}
+	}
 
 	// Market end per Polymarket market id.
 	endOf := func(marketID string) (time.Time, bool) {
@@ -280,7 +311,12 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 					}
 					what := fmt.Sprintf("%s is %s now (%.4g vs threshold %.4g).", label(cc.Watch.Venue, cc.Watch.MarketID), op, cur, cc.Threshold)
 					if armedAtStart[n.NodeID] {
-						add(Warn, "already_true", n.NodeID, "Trigger is already true: it fires the moment the strategy starts", what+" CROSS_* conditions fire immediately when they arm already true.")
+						if in.EnforceShape && directEntryGate[n.NodeID] {
+							add(Fail, "already_true", n.NodeID, "Root entry gate is already true: it fires the moment the strategy starts",
+								what+" A root entry gate that already holds is not a conditional entry, so pre-flight refuses it.")
+						} else {
+							add(Warn, "already_true", n.NodeID, "Trigger is already true: it fires the moment the strategy starts", what+" CROSS_* conditions fire immediately when they arm already true.")
+						}
 					} else {
 						add(Info, "already_true_later", n.NodeID, "Trigger would already be true if it armed now", what)
 					}
@@ -308,6 +344,12 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 					}
 				}
 			}
+		}
+	}
+	if in.EnforceShape && gateRoot != nil && gateRoot.Gate != nil {
+		if truth, known := gateHolds(gateRoot.Gate, nodes, current); known && truth {
+			add(Fail, "already_true", gateRoot.NodeID, "Root entry gate is already true: it fires the moment the strategy starts",
+				"Every input to this GATE holds at today's quotes, so the joined entry fires immediately instead of waiting for a condition to change.")
 		}
 	}
 
@@ -582,17 +624,16 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 		add(Warn, "no_buys", "", "No BUY actions", "This strategy never opens a position.")
 	}
 	if in.EnforceShape {
-		// A strategy opens at least two positions. A single leg with an exit
-		// watching a sibling rung (the "thesis break" label) is still one
-		// position and one directional bet: after the loop dressed three more
-		// single legs that way the owner refused the label outright
-		// (2026-12-20). Only hedged(N legs) / basket(N legs) pass.
-		if sh := strategy.ClassifyStrategy(s); sh.Legs < 2 {
-			add(Fail, "shape", "", fmt.Sprintf("Shape: %s — one leg is a bet, not a strategy", sh),
-				"A strategy must open at least two legs (hedged or basket). A single BUY with its own "+
-					"take-profit/stop/time exits is a limit-order bracket, and a cross-market exit on a sibling "+
-					"rung still leaves one leg and one directional bet. Buy the hedge, the other rung, the "+
-					"related market, or a basket leg — or do not post.")
+		// A plain single-leg bracket (one BUY with only its own same-market
+		// exits, or a cross-market thesis-break exit) is still one directional
+		// bet. Conditional single legs — a real root entry gate, GATE join,
+		// branches, or limit_price maker entry — pass; multi-leg shapes pass
+		// under their honest labels (see strategy.ClassifyStrategy).
+		if sh := strategy.ClassifyStrategy(s); sh.Class == strategy.ShapeDirectionalBracket {
+			add(Fail, "shape", "", fmt.Sprintf("Shape: %s — a plain directional bracket is not a conditional strategy", sh),
+				"A single BUY with only its own take-profit/stop/time exits (even with a cross-market thesis-break exit) is a limit-order "+
+					"bracket. Add a real entry gate (entry conditions or a GATE join), branches, a limit_price maker entry, or a second "+
+					"leg that genuinely hedges or forms a payoff-bounded basket — or do not post.")
 		}
 	}
 	if s.PrincipalUSD > 0 {
@@ -1180,6 +1221,88 @@ func dedupe(xs []string) []string {
 		}
 	}
 	return out
+}
+
+// conditionHolds evaluates a probability/price condition at today's quotes.
+// known is false when the quote or signal cannot be evaluated (for example a
+// time/limit condition), so callers do not mistake "unknown" for "false".
+func conditionHolds(c *strategy.Condition, current func(strategy.Watch) (float64, bool)) (holds, known bool) {
+	if c == nil {
+		return false, false
+	}
+	test := func(cc *strategy.Condition) (bool, bool) {
+		switch cc.Signal {
+		case strategy.SigProbability, strategy.SigPriceUSD:
+			cur, ok := current(cc.Watch)
+			if !ok {
+				return false, false
+			}
+			above := cc.Trigger == "CROSS_ABOVE"
+			return (above && cur > cc.Threshold) || (!above && cur < cc.Threshold), true
+		}
+		return false, false
+	}
+	holds, known = test(c)
+	if !known {
+		return false, false
+	}
+	for i := range c.Conjuncts {
+		h, k := test(&c.Conjuncts[i])
+		if !k {
+			return false, false
+		}
+		holds = holds && h
+	}
+	return holds, true
+}
+
+// startsAtOnce mirrors the compiler's synthetic "start immediately" gate: a
+// cross above a level the market is always over. It is not a real entry gate.
+func startsAtOnce(c *strategy.Condition) bool {
+	if c == nil || c.Trigger != "CROSS_ABOVE" || len(c.Conjuncts) > 0 {
+		return false
+	}
+	return (c.Signal == strategy.SigProbability && c.Threshold <= 0.001) ||
+		(c.Signal == strategy.SigPriceUSD && c.Threshold <= 0.000001)
+}
+
+// gateHolds evaluates a GATE at today's quotes. It returns known=true only
+// when the gate's op can be decided from the inputs that have quotes.
+func gateHolds(g *strategy.GateSpec, nodes map[string]*strategy.Node, current func(strategy.Watch) (float64, bool)) (holds, known bool) {
+	if g == nil || len(g.Inputs) == 0 {
+		return false, false
+	}
+	truth := make([]bool, len(g.Inputs))
+	have := make([]bool, len(g.Inputs))
+	for i, id := range g.Inputs {
+		n := nodes[id]
+		if n == nil || n.Type != "CONDITION" || n.Condition == nil {
+			continue
+		}
+		truth[i], have[i] = conditionHolds(n.Condition, current)
+	}
+	if strings.EqualFold(g.Op, "OR") {
+		allKnown := true
+		for i := range truth {
+			if have[i] && truth[i] {
+				return true, true
+			}
+			if !have[i] {
+				allKnown = false
+			}
+		}
+		return false, allKnown
+	}
+	allKnown := true
+	for i := range truth {
+		if have[i] && !truth[i] {
+			return false, true
+		}
+		if !have[i] {
+			allKnown = false
+		}
+	}
+	return allKnown, allKnown
 }
 
 // gather loads every market, book and quote the strategy touches, in

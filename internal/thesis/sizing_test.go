@@ -115,13 +115,14 @@ func TestSizing(t *testing.T) {
 		{
 			// The model says 0.65 against a 0.55 ask (raw edge 0.10), but the
 			// wide market mid is 0.425 and shrinking pulls p to 0.5375, below
-			// the ask. Without the shrink this would have been sized, so the
-			// skip proves the shrink is applied.
+			// the ask before fees; the 5c spread (half charged) and the ask
+			// leave a negative net edge. Without the shrink/spread charges
+			// this would have been sized, so the skip proves both apply.
 			name: "shrink removes an edge the spread already ate",
 			thesis: Thesis{MarketID: "100", Side: "YES", PBlend: 0.65, PMarket: 0.425,
 				AskYes: 0.55, AskNo: 0.50, Liquidity: 100_000},
 			bankroll: 100_000, wantUSD: 0, wantSkip: true, wantPUsed: 0.5375,
-			wantPrice: 0.55, wantKelly: (0.5375 - 0.55) / 0.45,
+			wantPrice: 0.55, wantKelly: (0.5375 - 0.575) / 0.425,
 			wantReason: "zero or negative",
 		},
 		{
@@ -232,5 +233,127 @@ func TestSizingNeverRoundsUpToMinimum(t *testing.T) {
 	// a flat $25 floor used to forbid sizes the desk can actually afford.
 	if bigger := Recommend(&th, 100); bigger.Skipped || bigger.USD <= 0 {
 		t.Fatalf("a $100 book should post this edge: %+v", bigger)
+	}
+}
+
+// The quarter-Kelly edge is net of the chosen side's fee and half the spread.
+// A gross edge that does not survive those costs is skipped, not sized.
+func TestSizingFeeNetKellyAndSpread(t *testing.T) {
+	// pYes 0.50, ask 0.40, 2% fee per side and a 2c spread: effective cost
+	// 0.40*1.02 + 0.01 = 0.418, net edge 0.082, Kelly 0.082/0.582.
+	th := Thesis{MarketID: "100", Side: "YES", PBlend: 0.60, PMarket: 0.40,
+		AskYes: 0.40, AskNo: 0.60, FeeYes: 0.02, Spread: 0.02, Liquidity: 100_000}
+	got := Recommend(&th, 1000)
+	wantCost := 0.40*1.02 + 0.01
+	wantKelly := (0.50 - wantCost) / (1 - wantCost)
+	if got.Skipped || !near(got.Kelly, wantKelly, 1e-9) || !near(got.NetEdge, 0.50-wantCost, 1e-9) {
+		t.Fatalf("fee/spread Kelly = %+v, want kelly %v net edge %v", got, wantKelly, 0.50-wantCost)
+	}
+	if got.FeeRate != 0.02 || got.Spread != 0.02 {
+		t.Fatalf("fee/spread accounting not reported: %+v", got)
+	}
+	// The NO side reads FeeNo, not the YES side's rate.
+	no := Thesis{MarketID: "100", Side: "NO", PBlend: 0.40, PMarket: 0.60,
+		AskYes: 0.60, AskNo: 0.40, FeeYes: 0.20, FeeNo: 0.01, Spread: 0.02, Liquidity: 100_000}
+	noGot := Recommend(&no, 1000)
+	if noGot.FeeRate != 0.01 || noGot.Skipped {
+		t.Fatalf("NO side must use its own fee: %+v", noGot)
+	}
+
+	// Gross edge 7.5c, but a 15% fee and 4c spread turn it negative at the ask.
+	thin := Thesis{MarketID: "100", Side: "YES", PBlend: 0.55, PMarket: 0.40,
+		AskYes: 0.40, AskNo: 0.60, FeeYes: 0.15, Spread: 0.04, Liquidity: 100_000}
+	if got := Recommend(&thin, 1000); !got.Skipped || got.USD != 0 || got.Reason != ReasonNoEdge {
+		t.Fatalf("a gross edge eaten by fee + spread must skip: %+v", got)
+	}
+	// Without the fee and spread the same thesis has a positive Kelly.
+	noCosts := thin
+	noCosts.FeeYes, noCosts.Spread = 0, 0
+	if got := Recommend(&noCosts, 1000); got.Skipped {
+		t.Fatalf("the control without costs should size: %+v", got)
+	}
+}
+
+// While the desk has fewer than 20 resolved theses, one paper stake is capped
+// at $100; from 20 resolved onward the ordinary bankroll cap applies.
+func TestSizingUncalibratedCapBoundary(t *testing.T) {
+	th := Thesis{MarketID: "100", Side: "YES", PBlend: 0.90, PMarket: 0.20,
+		AskYes: 0.20, AskNo: 0.80, Liquidity: 100_000, ResolvedTheses: 19}
+	// $10,000 bankroll, quarter-Kelly 0.4375/4 = 10.9% would be $1,093.75.
+	got := Recommend(&th, 10_000)
+	if got.USD != UncalibratedStakeCapUSD || got.CappedBy != CappedUncalibrated {
+		t.Fatalf("19 resolved must cap at $%.0f: %+v", UncalibratedStakeCapUSD, got)
+	}
+	if !strings.Contains(got.Reason, "uncalibrated") || !strings.Contains(got.Reason, "19 of 20") {
+		t.Fatalf("cap reason should name the calibration count: %q", got.Reason)
+	}
+	th.ResolvedTheses = 20
+	got = Recommend(&th, 10_000)
+	if got.USD != 1000 || got.CappedBy != CappedBankroll {
+		t.Fatalf("20 resolved must use the bankroll cap, not the uncalibrated one: %+v", got)
+	}
+	// A smaller bankroll's 10% cap still binds before the $100 cap.
+	th.ResolvedTheses = 19
+	small := Recommend(&th, 500)
+	if small.USD != 50 || small.CappedBy != CappedBankroll {
+		t.Fatalf("a $500 bankroll is capped at $50 by the 10%% bankroll rule: %+v", small)
+	}
+}
+
+func TestSizingStabilityBlockIsReported(t *testing.T) {
+	th := Thesis{MarketID: "100", Side: "YES", PBlend: 0.60, PMarket: 0.40,
+		AskYes: 0.40, AskNo: 0.60, Liquidity: 100_000, SizingBlocked: "sizing blocked: forecast IQR 0.30 exceeds 0.15"}
+	got := Recommend(&th, 1000)
+	if !got.Skipped || got.USD != 0 || got.Reason != th.SizingBlocked {
+		t.Fatalf("stability block must skip with its reason: %+v", got)
+	}
+}
+
+// Replay the Huang and Anthropic failure-case forecasts from the 2026-12-20
+// review logs. Both old sizings ($116/$102 and $388/$397) exceeded $100 while
+// the desk was uncalibrated; the capped, fee/spread-aware sizing must return
+// $0 or at most $100 for each.
+func TestSizingReplaysHuangAnthropicFailureCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		thesis  Thesis
+		oldSize float64
+	}{
+		{
+			name: "Anthropic $2.25T r300 NO (old $116)",
+			thesis: Thesis{MarketID: "6072056", Side: "NO", PBlend: 0.4131, PMarket: 0.4585,
+				AskYes: 0.46, AskNo: 0.543, FeeNo: 0.028, Spread: 0.003, Liquidity: 1_000_000},
+			oldSize: 116,
+		},
+		{
+			name: "Anthropic $2.25T r310 YES (old $102)",
+			thesis: Thesis{MarketID: "6072056", Side: "YES", PBlend: 0.437, PMarket: 0.385,
+				AskYes: 0.386, AskNo: 0.616, FeeYes: 0.0317, Spread: 0.002, Liquidity: 1_000_000},
+			oldSize: 102,
+		},
+		{
+			name: "Huang 4-affairs YES 13290 (old $388)",
+			thesis: Thesis{MarketID: "6999516", Side: "YES", PBlend: 0.624, PMarket: 0.43,
+				AskYes: 0.44, AskNo: 0.58, FeeYes: 0.0066, Spread: 0.02, Liquidity: 1_000_000},
+			oldSize: 388,
+		},
+		{
+			name: "Huang 5-affairs NO 23367 (old $397)",
+			thesis: Thesis{MarketID: "6999517", Side: "NO", PBlend: 0.3063, PMarket: 0.4725,
+				AskYes: 0.48, AskNo: 0.537, FeeNo: 0.0056, Spread: 0.02, Liquidity: 1_000_000},
+			oldSize: 397,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := Recommend(&c.thesis, 10_000)
+			if got.USD > UncalibratedStakeCapUSD+1e-9 {
+				t.Fatalf("sizing.usd = $%.2f exceeds the $%.0f uncalibrated cap (old was $%.0f): %+v",
+					got.USD, UncalibratedStakeCapUSD, c.oldSize, got)
+			}
+			if got.Skipped && got.USD != 0 {
+				t.Fatalf("a skipped sizing must be $0: %+v", got)
+			}
+		})
 	}
 }

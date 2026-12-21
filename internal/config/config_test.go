@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -27,5 +28,29 @@ func TestDotEnvAndDataDirResolveAgainstHome(t *testing.T) {
 	}
 	if got := under("/srv/miradesk", "./data"); got != "/srv/miradesk/data" {
 		t.Fatalf("relative path not anchored: %q", got)
+	}
+}
+
+func TestForecastModelsDefaultDistinctAndOverride(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, k := range []string{"LLM_MODEL", "LLM_MODELS", "LLM_FORECAST_MODELS"} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+	c := Load()
+	var distinct []string
+	for _, m := range c.ForecastModels {
+		if m != "" && !slices.Contains(distinct, m) {
+			distinct = append(distinct, m)
+		}
+	}
+	if len(distinct) < 2 {
+		t.Fatalf("default ForecastModels must give thesis_forecast two distinct models: %v", c.ForecastModels)
+	}
+
+	t.Setenv("LLM_FORECAST_MODELS", "alpha,beta,alpha")
+	c = Load()
+	if len(c.ForecastModels) != 2 || c.ForecastModels[0] != "alpha" || c.ForecastModels[1] != "beta" {
+		t.Fatalf("LLM_FORECAST_MODELS override = %v, want deduped [alpha beta]", c.ForecastModels)
 	}
 }

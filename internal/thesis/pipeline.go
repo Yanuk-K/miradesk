@@ -70,7 +70,11 @@ type Options struct {
 	Bankroll         float64
 	Weight           float64  // blend weight override (0 = by liquidity)
 	Lessons          []string // from earlier resolved theses on related markets
-	Resolved         int      // resolved theses so far (calibration flag)
+	Resolved         int      // resolved theses so far (calibration flag + blend/size caps)
+	// PriorPBlind is the previous blind median when this forecast overwrites
+	// an open thesis on the same market. The swing |PBlind - PriorPBlind| is
+	// recorded and blocks sizing when it exceeds MaxReforecastSwing.
+	PriorPBlind *float64
 	// PremiumSeries is recent daily YES-premium closes (oldest first) when the
 	// caller has them. A non-barrier thesis needs it (or its own
 	// PremiumVolDaily) for VolStop; without one it holds to resolution.
@@ -116,6 +120,10 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	if m.Closed {
 		return nil, fmt.Errorf("%q is closed", m.Question)
 	}
+	p.Models = dedupe(p.Models)
+	if len(p.Models) < 2 {
+		return nil, fmt.Errorf("thesis_forecast needs at least two distinct forecast models (configure LLM_MODELS or LLM_FORECAST_MODELS); got %v", p.Models)
+	}
 	if o.Days <= 0 {
 		o.Days = 14
 	}
@@ -126,7 +134,8 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	now := p.now().UTC()
 	t := &Thesis{Status: StatusForecast, Claim: strings.TrimSpace(o.Claim), MarketID: m.ID, Question: m.Question, EventID: m.EventID,
 		EventTitle: m.EventTitle, URL: m.URL, Outcomes: m.Outcomes, TokenIDs: m.TokenIDs, EndDate: m.EndDate, FeeRate: o.FeeRate,
-		ForecastAt: now.Format("2006-01-02 15:04"), Lessons: o.Lessons, Models: p.Models, Anchor: "none", PremiumSeries: o.PremiumSeries}
+		ForecastAt: now.Format("2006-01-02 15:04"), Lessons: o.Lessons, Models: p.Models, Anchor: "none", PremiumSeries: o.PremiumSeries,
+		ResolvedTheses: o.Resolved}
 	end, endErr := time.Parse(time.RFC3339, m.EndDate)
 	if endErr == nil {
 		t.DaysLeft = round(end.Sub(now).Hours()/24, 1)
@@ -183,6 +192,10 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 			t.PBlind, t.Clamped = anchorBlind(t.PLLMRaw, v.P)
 		}
 	}
+	if o.PriorPBlind != nil && *o.PriorPBlind > 0 && *o.PriorPBlind < 1 {
+		t.PriorPBlind = round(*o.PriorPBlind, 4)
+		t.PBlindSwing = round(math.Abs(t.PBlind-*o.PriorPBlind), 4)
+	}
 
 	// 4. Pricing in code.
 	yes := m.Prices[0]
@@ -206,7 +219,7 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	t.Liquidity, t.Volume24h = m.Liquidity, m.Volume24h
 	t.BlendWeight = o.Weight
 	if t.BlendWeight <= 0 || t.BlendWeight > 1 {
-		t.BlendWeight = BlendWeight(m.Liquidity, t.PMarket)
+		t.BlendWeight = BlendWeightWithCalibration(m.Liquidity, t.PMarket, o.Resolved)
 	}
 	t.PBlend = round(t.BlendWeight*t.PBlind+(1-t.BlendWeight)*t.PMarket, 4)
 	// Per-side cost of a Polymarket fill as a fraction of notional: the
@@ -242,7 +255,21 @@ func (p *Pipeline) Forecast(ctx context.Context, m *polymarket.Market, o Options
 	t.MinEdgeCents, t.MinEdgeROI = gate.MinEdgeCents, gate.MinEdgeROI
 	t.ReturnPct, t.AnnualizedPct, t.Kelly = round(pr.ReturnPct, 2), round(pr.AnnualizedPct, 1), round(pr.Kelly, 4)
 	t.BankrollUSD = o.Bankroll
+	// Stability gate: a dispersed forecast or a re-forecast that moved too far
+	// is not a trading signal. Block sizing rather than only warning.
+	switch {
+	case t.IQR > MaxForecastIQR:
+		t.SizingBlocked = fmt.Sprintf("sizing blocked: forecast IQR %.2f exceeds %.2f", t.IQR, MaxForecastIQR)
+	case t.PBlindSwing > MaxReforecastSwing:
+		t.SizingBlocked = fmt.Sprintf("sizing blocked: re-forecast blind swing %.2f exceeds %.2f (prior %.2f)", t.PBlindSwing, MaxReforecastSwing, t.PriorPBlind)
+	}
+	if t.SizingBlocked != "" {
+		t.Side, t.Kelly = "PASS", 0
+	}
 	t.Flags = Flags(t, o.Resolved)
+	if t.SizingBlocked != "" {
+		t.Flags = append(t.Flags, t.SizingBlocked)
+	}
 	if pr.GateNote != "" {
 		t.Flags = append(t.Flags, pr.GateNote)
 	}

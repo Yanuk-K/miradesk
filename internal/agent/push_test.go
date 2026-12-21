@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,7 +77,12 @@ const (
 
 func push(t *testing.T, a *Agent, st *store.Store, graph string, live bool) (map[string]any, *store.StrategyRow) {
 	t.Helper()
-	row := &store.StrategyRow{Name: "n", Graph: json.RawMessage(graph)}
+	return pushGraph(t, a, st, graph, nil, live)
+}
+
+func pushGraph(t *testing.T, a *Agent, st *store.Store, graph string, labels json.RawMessage, live bool) (map[string]any, *store.StrategyRow) {
+	t.Helper()
+	row := &store.StrategyRow{Name: "n", Graph: json.RawMessage(graph), Labels: labels}
 	if err := st.SaveStrategy(t.Context(), row); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +97,98 @@ func push(t *testing.T, a *Agent, st *store.Store, graph string, live bool) (map
 		t.Fatal(err)
 	}
 	return out, saved
+}
+
+// fakeSelfHostService stands in for a self-hosted Miramarket and counts the
+// POST /v1/strategies calls so a refused post can be proven never to reach it.
+type fakeSelfHostService struct {
+	server *httptest.Server
+	base   string
+	posts  atomic.Int32
+	starts atomic.Int32
+}
+
+func newFakeSelfHostService(t *testing.T) *fakeSelfHostService {
+	t.Helper()
+	f := &fakeSelfHostService{}
+	reply := func(w http.ResponseWriter, status int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	authed := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer tok" {
+				reply(w, 401, map[string]any{"error": map[string]any{"code": "unauthorized", "message": "present the API token"}})
+				return
+			}
+			h(w, r)
+		}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/status", authed(func(w http.ResponseWriter, r *http.Request) {
+		reply(w, 200, map[string]any{"mode": "simulate", "wallet": nil, "killSwitch": map[string]any{"engaged": false},
+			"limits": map[string]any{"marketAllowlist": []any{"polymarket:*"}}})
+	}))
+	mux.HandleFunc("POST /v1/strategies", authed(func(w http.ResponseWriter, r *http.Request) {
+		f.posts.Add(1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if raw, _ := body["rawJson"].(string); raw == "" || !strings.Contains(raw, "root_node_id") {
+			t.Errorf("create body: %v", body)
+		}
+		reply(w, 201, map[string]any{"strategyId": "strategies:1"})
+	}))
+	mux.HandleFunc("POST /v1/strategies/{id}/start", authed(func(w http.ResponseWriter, r *http.Request) {
+		f.starts.Add(1)
+		reply(w, 200, map[string]any{"runId": "strategyRuns:1"})
+	}))
+	mux.HandleFunc("POST /v1/observations/watch", authed(func(w http.ResponseWriter, r *http.Request) {
+		reply(w, 200, map[string]any{"watching": 1})
+	}))
+	mux.HandleFunc("GET /v1/observations", authed(func(w http.ResponseWriter, r *http.Request) {
+		reply(w, 200, map[string]any{"latest": map[string]any{"price": "0.5"}})
+	}))
+	f.server = httptest.NewServer(mux)
+	t.Cleanup(f.server.Close)
+	f.base = f.server.URL
+	return f
+}
+
+func pushSelfHostAgent(t *testing.T, hub *markets.Hub, f *fakeSelfHostService) (*Agent, *store.Store) {
+	t.Helper()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	a := New(Deps{LLM: llm.New("http://127.0.0.1:1", "k", "test", 0), Model: "m", Markets: hub,
+		Research: research.NewHub(httpx.New()), Scorer: &research.Scorer{}, Store: st,
+		Miramarket: miramarket.New(miramarket.Config{SelfHostURL: f.base, SelfHostToken: "tok", WorkDir: filepath.Join(t.TempDir(), "work")})})
+	return a, st
+}
+
+func touchMarketHub(t *testing.T) *markets.Hub {
+	t.Helper()
+	end := time.Now().Add(5 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/markets"):
+			fmt.Fprintf(w, `[{"id":"777","question":"Will ETH dip to $3,000 by Friday?","conditionId":"0xabc",`+
+				`"outcomes":"[\"Yes\",\"No\"]","outcomePrices":"[\"0.25\",\"0.75\"]","clobTokenIds":"[\"yes777\",\"no777\"]",`+
+				`"endDate":%q,"active":true,"closed":false,"negRisk":false,"liquidity":"10000","volume":"10000",`+
+				`"bestBid":"0.24","bestAsk":"0.26"}]`, end)
+		case strings.HasSuffix(r.URL.Path, "/book"):
+			fmt.Fprint(w, `{"bids":[{"price":"0.24","size":"1000"}],"asks":[{"price":"0.26","size":"1000"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+	h := httpx.New()
+	h.HTTP().Transport = testRedirect{u}
+	return &markets.Hub{PM: polymarket.New(h)}
 }
 
 func lastPost(t *testing.T, log string) string {
@@ -290,5 +388,107 @@ func TestPushRefusedByClassCalibration(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(log); strings.Contains(string(b), "post ") {
 		t.Fatalf("a refused post must not reach the CLI: %s", b)
+	}
+}
+
+// The same push gates apply when Miramarket is a self-hosted service: the
+// refused post must never reach POST /v1/strategies.
+func TestPushSelfHostRefusedByClassCalibration(t *testing.T) {
+	f := newFakeSelfHostService(t)
+	a, st := pushSelfHostAgent(t, touchMarketHub(t), f)
+	for _, tc := range []struct {
+		name  string
+		graph string
+	}{
+		{"draft", pmTouchBuy},
+		{"demo", pmTouchDemo},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, row := push(t, a, st, tc.graph, false)
+			if out["posted"] != false || out["allowed"] != false || out["gate"] != "class_calibration" {
+				t.Fatalf("a paused-class leg must be refused by the class gate before POST: %v / %s", out, row.MiramarketStatus)
+			}
+			pol, ok := out["policy"].(map[string]any)
+			if !ok || pol["class"] != string("polymarket_short_touch_longshot") {
+				t.Fatalf("refusal must carry the class policy: %v", out)
+			}
+		})
+	}
+	if got := f.posts.Load(); got != 0 {
+		t.Fatalf("refused self-host post reached POST /v1/strategies %d time(s)", got)
+	}
+}
+
+func TestPushSelfHostRefusedByUnderlyingCap(t *testing.T) {
+	f := newFakeSelfHostService(t)
+	a, st := pushSelfHostAgent(t, &markets.Hub{}, f)
+	labels := json.RawMessage(`{"POLYMARKET|6507384":"Will Bitcoin dip to $60,000 in November?","POLYMARKET|6507386":"Will Bitcoin dip to $62,500 in November?","POLYMARKET|6507388":"Will Bitcoin dip to $65,000 in November?"}`)
+	out, _ := pushGraph(t, a, st, threeBTCLegs, labels, false)
+	if out["posted"] != false || out["allowed"] != false || !strings.Contains(out["reason"].(string), "underlying BTC already at 2 open legs") {
+		t.Fatalf("duplicate-underlying self-host post must be refused: %v", out)
+	}
+	if got := f.posts.Load(); got != 0 {
+		t.Fatalf("refused self-host post reached POST /v1/strategies %d time(s)", got)
+	}
+}
+
+func TestPushSelfHostPostsDraftWhenGatesPass(t *testing.T) {
+	f := newFakeSelfHostService(t)
+	a, st := pushSelfHostAgent(t, &markets.Hub{}, f)
+	out, row := push(t, a, st, cashOnly, false)
+	if out["posted"] != true || out["miramarket_strategy_id"] != "strategies:1" || row.MiramarketStatus != "draft" {
+		t.Fatalf("an allowed self-host push must post a draft: %v / %+v", out, row)
+	}
+	if got := f.posts.Load(); got != 1 {
+		t.Fatalf("POST /v1/strategies calls = %d, want 1", got)
+	}
+}
+
+// The raw self-host `post` path (used by miramarket-cli-selfhost) shares the
+// same gates through Agent.PostGated, so it cannot bypass them either.
+func TestPostGatedSelfHostRefusesBeforeCreate(t *testing.T) {
+	f := newFakeSelfHostService(t)
+	a, st := pushSelfHostAgent(t, touchMarketHub(t), f)
+	_ = st
+	env, err := a.PostGated(t.Context(), []byte(pmTouchDemo), "touch-demo", nil, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["ok"] != false || env["posted"] != false || env["gate"] != "class_calibration" {
+		t.Fatalf("raw self-host post must be refused by the class gate: %v", env)
+	}
+	if got := f.posts.Load(); got != 0 {
+		t.Fatalf("refused raw self-host post reached POST /v1/strategies %d time(s)", got)
+	}
+
+	// A second agent with no live Gamma data: labels supply the underlyings, so
+	// the exposure gate sees three BTC legs and refuses before the take-profit
+	// check or any HTTP POST.
+	a2, _ := pushSelfHostAgent(t, &markets.Hub{}, f)
+	labels := map[string]string{
+		"POLYMARKET|6507384": "Will Bitcoin dip to $60,000 in November?",
+		"POLYMARKET|6507386": "Will Bitcoin dip to $62,500 in November?",
+		"POLYMARKET|6507388": "Will Bitcoin dip to $65,000 in November?",
+	}
+	env, err = a2.PostGated(t.Context(), []byte(threeBTCLegs), "three-btc", labels, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["ok"] != false || env["posted"] != false || !strings.Contains(fmt.Sprint(env["reason"]), "underlying BTC already at 2 open legs") {
+		t.Fatalf("raw self-host duplicate-underlying post must be refused: %v", env)
+	}
+	if got := f.posts.Load(); got != 0 {
+		t.Fatalf("refused raw self-host post reached POST /v1/strategies %d time(s)", got)
+	}
+
+	env, err = a2.PostGated(t.Context(), []byte(cashOnly), "cash", map[string]string{}, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["ok"] != true || env["posted"] != true || env["strategyId"] != "strategies:1" {
+		t.Fatalf("an allowed raw self-host post should create the strategy: %v", env)
+	}
+	if got := f.posts.Load(); got != 1 {
+		t.Fatalf("POST /v1/strategies calls = %d, want 1", got)
 	}
 }

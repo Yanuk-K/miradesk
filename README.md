@@ -352,10 +352,11 @@ MIRAMARKET_SELFHOST_TOKEN=$(docker compose exec miramarket miramarket token)
 ```
 
 - **The service decides what a run is.** In simulate mode, its default, every run is simulated on live prices and no funds move, whatever the strategy or the Live switch says; a push reports it as a demo run. In live mode, a demo (paper) run is refused rather than started live.
+- **Posting stays gated.** `miradesk miramarket post <file> --name <name> [--demo] [--json]` (the command behind `miramarket-cli-selfhost`) runs the same desk gates as `miramarket_push` — underlying/expiry exposure, mandatory take-profit, and class calibration — before calling `POST /v1/strategies`. A refused post returns `ok:false, posted:false` with the gate and reason and is never sent to the service.
 - **Validation and pull** use the service's own checks (`POST /v1/strategies/validate`, `GET /v1/strategies/{id}/pull`).
 - **Account and Runs.** In simulate mode, the Account tab shows the service's simulated positions and trades, and the Runs tab analyses its runs. In live mode, holdings are read from the service's wallet, as for the hosted product.
 - **Readiness** reports the service's mode, its market allowlist per venue, and the kill switch, which only the operator can release.
-- **Not available:** device login (the token replaces it), `miradesk miramarket <args>` (there is no CLI to run), and `preview`. Text to strategy (`miramarket_generate`) works once the service has `DEEPSEEK_API_KEY`. Strategy links point at the service's API.
+- **Not available:** device login (the token replaces it) and `preview`. Other `miradesk miramarket` commands are answered by the service's API (posting through the gates above); text to strategy (`miramarket_generate`) works once the service has `DEEPSEEK_API_KEY`. Strategy links point at the service's API.
 
 ## Configuration
 
@@ -363,7 +364,7 @@ Everything is set through environment variables or `.env`. See [`.env.example`](
 
 | Area | Variables | Notes |
 |---|---|---|
-| LLM | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_FAST_MODEL`, `LLM_MODELS`, `LLM_MAX_TOKENS`, `AGENT_MAX_STEPS` | Defaults to OpenCode Go (`deepseek-v4.1-flash`). Any OpenAI-compatible API works. Models that OpenCode serves via `/messages` (Qwen, MiniMax, Claude) are detected automatically. `LLM_MODELS` fills the model picker. |
+| LLM | `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_FAST_MODEL`, `LLM_MODELS`, `LLM_FORECAST_MODELS`, `LLM_MAX_TOKENS`, `AGENT_MAX_STEPS` | Defaults to OpenCode Go (`deepseek-v4.1-flash`). Any OpenAI-compatible API works. Models that OpenCode serves via `/messages` (Qwen, MiniMax, Claude) are detected automatically. `LLM_MODELS` fills the model picker; `LLM_FORECAST_MODELS` lists the distinct models `thesis_forecast` samples (at least two models × outside/inside views, defaults to `LLM_MODELS`). |
 | Jev | `TYPESAFE_API_KEY`, `TYPESAFE_MODEL` | Enables Jev sentiment, market ranking, `polymarket_judge`, `market_drivers` and the strategy critic. |
 | Web search | `TAVILY_API_KEY`, `EXA_API_KEY`, `BRAVE_API_KEY` | The first one configured is used. DuckDuckGo is the fallback. |
 | News & social | `FINNHUB_API_KEY`, `CRYPTOPANIC_API_KEY`, `X_BEARER_TOKEN`, `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` | All optional. |
@@ -372,7 +373,7 @@ Everything is set through environment variables or `.env`. See [`.env.example`](
 | Self-hosted Miramarket | `MIRAMARKET_SELFHOST_URL`, `MIRAMARKET_SELFHOST_TOKEN` | Both set: account and strategy operations go to a self-hosted service's API instead of the CLI (see [Self-hosted Miramarket](#self-hosted-miramarket)). |
 | Server | `MMR_ADDR`, `MMR_PUBLIC_URL`, `MMR_API_KEYS`, `MMR_CORS_ORIGINS`, `MMR_DATA_DIR`, `MMR_ENV_FILE`, `MMR_LOG_LEVEL` | Binds `127.0.0.1:7070` by default. Set `MMR_API_KEYS` before binding beyond loopback. A relative `MMR_DATA_DIR` resolves against the `.env` folder. |
 | Background jobs | `MMR_WATCH_INTERVAL_MINUTES` (default 60), `MMR_OPPS_INTERVAL_MINUTES` (default 15) | Sentiment watchlist and opportunity scanner intervals. `0` turns a job off. |
-| Position sizing | `MMR_BANKROLL_USD` (default 250) | Bankroll the forecast sizes from when neither `thesis_forecast`'s `bankroll_usd` nor a connected Miramarket account supplies one. `sizing.usd` is quarter Kelly on a probability shrunk halfway to the market, capped at 10% of this book and 10% of the market's liquidity; below the venue minimum it skips instead of rounding up. |
+| Position sizing | `MMR_BANKROLL_USD` (default 250) | Bankroll the forecast sizes from when neither `thesis_forecast`'s `bankroll_usd` nor a connected Miramarket account supplies one. `sizing.usd` is quarter Kelly on a probability shrunk halfway to the market, net of the side's fee and half the spread, capped at 10% of this book, 10% of the market's liquidity, and $100 while fewer than 20 theses have resolved; below the venue minimum it skips instead of rounding up. |
 
 ## Agent protocol & API
 

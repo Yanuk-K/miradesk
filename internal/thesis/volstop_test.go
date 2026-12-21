@@ -368,7 +368,7 @@ func TestForecastNonBarrierUsesSuppliedPremiumSeries(t *testing.T) {
 	m := &polymarket.Market{ID: "np", Question: "Will X happen?", Outcomes: []string{"Yes", "No"},
 		Prices: []float64{0.20, 0.80}, TokenIDs: []string{"y", "n"}, BestBid: 0.20, BestAsk: 0.21,
 		Liquidity: 100_000, EndDate: now.AddDate(0, 0, 10).Format(time.RFC3339)}
-	p := &Pipeline{LLM: fixedSampleLLM{p: 0.35}, Models: []string{"m"}, Now: func() time.Time { return now }}
+	p := &Pipeline{LLM: fixedSampleLLM{p: 0.35}, Models: []string{"m1", "m2"}, Now: func() time.Time { return now }}
 	th, err := p.Forecast(context.Background(), m, Options{Bankroll: 1000, PremiumSeries: []float64{0.20, 0.21, 0.19, 0.22, 0.20}})
 	if err != nil {
 		t.Fatal(err)

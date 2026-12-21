@@ -130,7 +130,7 @@ func build(cfg config.Config) (*app, error) {
 			}
 			return 0
 		}}
-	ag := agent.New(agent.Deps{LLM: lc, Model: cfg.LLMModel, FastModel: cfg.LLMFastModel, MaxSteps: cfg.AgentMaxSteps, MaxTokens: cfg.LLMMaxTokens,
+	ag := agent.New(agent.Deps{LLM: lc, Model: cfg.LLMModel, FastModel: cfg.LLMFastModel, ForecastModels: cfg.ForecastModels, MaxSteps: cfg.AgentMaxSteps, MaxTokens: cfg.LLMMaxTokens,
 		Markets: mk, Research: rh, Scorer: scorer, Store: st, Miramarket: mm, Runs: book, Account: acct, Theses: theses, ThesisMonitor: monitor, Opps: oppRepo, OppScanner: oppScan, Calendar: cal, Kalshi: kc, Links: labeler, Jev: jev, PublicURL: cfg.PublicURL,
 		FRED: fc, SEC: sc, BankrollUSD: cfg.BankrollUSD, Relations: relSvc,
 		Widgets: agent.WidgetInfos((&widgets.Server{}).Catalog(), func(e widgets.CatalogEntry) agent.WidgetInfo {
@@ -281,7 +281,13 @@ func (a *app) miramarketCmd(ctx context.Context, args []string) error {
 	// JSON envelope the hosted CLI would have printed. Scripts (the research
 	// loop) can then point $C at either product unchanged.
 	if a.mm.SelfHosted() {
-		env, err := a.mm.Run(ctx, args...)
+		var env map[string]any
+		var err error
+		if len(args) > 0 && args[0] == "post" {
+			env, err = a.selfHostPost(ctx, args)
+		} else {
+			env, err = a.mm.Run(ctx, args...)
+		}
 		if err != nil {
 			return err
 		}
@@ -299,6 +305,66 @@ func (a *app) miramarketCmd(ctx context.Context, args []string) error {
 		os.Exit(exit.ExitCode()) // the CLI already printed its own error
 	}
 	return err
+}
+
+// selfHostPost is the self-host `miradesk miramarket post` path used by the
+// research loop. It parses the CLI's post arguments, then routes the strategy
+// through the agent's shared posting gates (exposure, take-profit, class
+// calibration) before the self-host client can call POST /v1/strategies.
+func (a *app) selfHostPost(ctx context.Context, args []string) (map[string]any, error) {
+	path, name, demo, start, err := parsePostArgs(args)
+	if err != nil {
+		return map[string]any{"ok": false, "command": "post", "code": "INPUT_ERROR", "error": err.Error()}, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return map[string]any{"ok": false, "command": "post", "code": "INPUT_ERROR", "error": err.Error()}, nil
+	}
+	env, err := a.agent.PostGated(ctx, raw, name, nil, demo, start)
+	if err != nil {
+		return map[string]any{"ok": false, "command": "post", "error": err.Error()}, nil
+	}
+	return env, nil
+}
+
+// parsePostArgs reads the flags the self-host CLI wrapper passes to `post`:
+// <strategy.json> --name <name> [--demo] [--no-start] [--idempotency-key k]
+// [--json]. Unknown flags are ignored, matching the CLI's forward-compatible
+// argument handling.
+func parsePostArgs(args []string) (path, name string, demo, start bool, err error) {
+	start = true
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--demo":
+			demo = true
+		case a == "--no-start":
+			start = false
+		case a == "--name":
+			if i+1 >= len(args) {
+				return "", "", false, false, errors.New("--name needs a value")
+			}
+			i++
+			name = args[i]
+		case strings.HasPrefix(a, "--name="):
+			name = strings.TrimPrefix(a, "--name=")
+		case a == "--idempotency-key", a == "--json", a == "--verbose":
+			if a == "--idempotency-key" && i+1 < len(args) {
+				i++
+			}
+		case strings.HasPrefix(a, "--idempotency-key="):
+		case strings.HasPrefix(a, "-"):
+			// Unknown flag: keep forward compatibility with the CLI wrapper.
+		default:
+			if path == "" {
+				path = a
+			}
+		}
+	}
+	if path == "" {
+		return "", "", false, false, errors.New("a strategy JSON file is required")
+	}
+	return path, name, demo, start, nil
 }
 
 // relationsCmd measures one link or lists the persisted measurements. It is
