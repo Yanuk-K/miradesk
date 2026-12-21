@@ -422,27 +422,32 @@ func TestNoTakeProfitExemptsCompiledNoHeadroom(t *testing.T) {
 	}
 }
 
-// A single leg whose only exits are its own TP/stop/time is a limit-order
-// bracket. The agent-facing preflight (EnforceShape) blocks it; a thesis
-// break — a condition watching another market — satisfies the gate.
-func TestShapeGateFailsSingleLegBetButNotThesisBreak(t *testing.T) {
+// Under EnforceShape only a real multi-leg shape passes: a single leg with
+// its own TP/stop is a bracket, and a single leg whose exit watches a sibling
+// rung ("thesis break") is still one position and one directional bet.
+func TestShapeGateFailsEverySingleLegAndPassesTwoLegs(t *testing.T) {
 	in := Inputs{Markets: &markets.Hub{}, EnforceShape: true}
 	rep := Run(t.Context(), pmBuyGraph(true), "s", nil, in)
-	if got := codesOf(rep)["shape"]; got != Fail {
-		t.Fatalf("single-leg bracket shape gate = %q, want fail; checks %+v", got, rep.Checks)
+	if got := codesOf(rep)["shape"]; got != Fail || rep.Verdict != Fail {
+		t.Fatalf("bracket shape = %q verdict %q, want fail", got, rep.Verdict)
 	}
-	if rep.Verdict != Fail {
-		t.Fatalf("verdict = %q, want fail", rep.Verdict)
-	}
-	s := pmBuyGraph(true)
-	s.Nodes = append(s.Nodes, strategy.Node{NodeID: "brk", Type: "CONDITION", Level: 1,
+	// thesis break: an exit condition watching another market's probability.
+	brk := pmBuyGraph(true)
+	brk.Nodes = append(brk.Nodes, strategy.Node{NodeID: "brk", Type: "CONDITION", Level: 1,
 		Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, MarketID: "2", OutcomeToken: "YES", TokenID: "t2"},
 			Signal: strategy.SigProbability, Trigger: "CROSS_BELOW", Threshold: 0.2}})
-	s.Edges = append(s.Edges, strategy.Edge{EdgeID: "e2", FromNodeID: "buy", ToNodeID: "brk"})
-	s.DecisionGroups = append(s.DecisionGroups, strategy.DecisionGroup{GroupID: "g2", ConditionNodeID: "brk", ActionNodeIDs: []string{"exit"}, Level: 1, Mode: "SINGLE"})
-	rep = Run(t.Context(), s, "s", nil, in)
-	if got := codesOf(rep)["shape"]; got != "" {
-		t.Fatalf("a thesis break must pass the shape gate, got %q: %+v", got, rep.Checks)
+	brk.Edges = append(brk.Edges, strategy.Edge{EdgeID: "e2", FromNodeID: "buy", ToNodeID: "brk"})
+	brk.DecisionGroups = append(brk.DecisionGroups, strategy.DecisionGroup{GroupID: "g2", ConditionNodeID: "brk", ActionNodeIDs: []string{"exit"}, Level: 1, Mode: "SINGLE"})
+	if got := codesOf(Run(t.Context(), brk, "s", nil, in))["shape"]; got != Fail {
+		t.Fatalf("single-leg thesis break shape = %q, want fail", got)
+	}
+	// A second leg on another market (a hedge) passes the shape gate.
+	hedged := pmBuyGraph(true)
+	hedged.Nodes = append(hedged.Nodes, strategy.Node{NodeID: "buy2", Type: "ACTION", Level: 0,
+		Action: &strategy.Action{ActionType: "BUY_MARKET_OUTCOME", Target: strategy.Target{Venue: strategy.VenuePolymarket,
+			Market: &strategy.MarketRef{MarketID: "512346", OutcomeToken: "YES", TokenID: "t2"}}}})
+	if got := codesOf(Run(t.Context(), hedged, "s", nil, in))["shape"]; got != "" {
+		t.Fatalf("two-leg hedge must pass the shape gate, got %q", got)
 	}
 	// Without the agent-facing enforcement the library verdict is unchanged.
 	if got := codesOf(Run(t.Context(), pmBuyGraph(true), "s", nil, Inputs{Markets: &markets.Hub{}}))["shape"]; got != "" {
