@@ -718,12 +718,8 @@ func calibrate(c *Call, p *backtest.Params, a btArgs) []string {
 // that opens more than one position or names what would break its thesis: those
 // already have something to be wrong about.
 func shapeNote(sh strategy.Shape) string {
-	switch {
-	case sh.Legs >= 2:
+	if sh.Legs >= 2 {
 		return ""
-	case sh.ThesisBreak:
-		return "One position, with an exit that watches another market. That is the minimum for a thesis rather than a price bet."
-	default:
-		return "One position and a price exit. This is a bet with a stop, not a strategy: add a leg (a related market, the other outcome, or the same ticker's perp) or exit_when on the market that would break the thesis."
 	}
+	return "One position: this is a bet, not a strategy. A strategy opens at least two legs (a hedge or a basket — the other outcome, a related market, the same ticker's perp). A cross-market exit (thesis break) alone does not change that: it is still one leg and one directional bet, and preflight refuses it."
 }

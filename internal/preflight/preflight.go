@@ -582,11 +582,17 @@ func Run(ctx context.Context, s *strategy.Strategy, name string, labels map[stri
 		add(Warn, "no_buys", "", "No BUY actions", "This strategy never opens a position.")
 	}
 	if in.EnforceShape {
-		if sh := strategy.ClassifyStrategy(s); sh.String() == "single-leg bet" {
-			add(Fail, "shape", "", "Shape: single-leg bet — a bracket, not a strategy",
-				"One BUY at the market with only its own take-profit/stop/time exits: a limit-order bracket. "+
-					"Add a second leg (hedge or basket) or an exit that watches another market (a thesis break); "+
-					"a thesis whose only expression is \"enter now, exit at TP/stop\" is a bet — do not post it.")
+		// A strategy opens at least two positions. A single leg with an exit
+		// watching a sibling rung (the "thesis break" label) is still one
+		// position and one directional bet: after the loop dressed three more
+		// single legs that way the owner refused the label outright
+		// (2026-12-20). Only hedged(N legs) / basket(N legs) pass.
+		if sh := strategy.ClassifyStrategy(s); sh.Legs < 2 {
+			add(Fail, "shape", "", fmt.Sprintf("Shape: %s — one leg is a bet, not a strategy", sh),
+				"A strategy must open at least two legs (hedged or basket). A single BUY with its own "+
+					"take-profit/stop/time exits is a limit-order bracket, and a cross-market exit on a sibling "+
+					"rung still leaves one leg and one directional bet. Buy the hedge, the other rung, the "+
+					"related market, or a basket leg — or do not post.")
 		}
 	}
 	if s.PrincipalUSD > 0 {
