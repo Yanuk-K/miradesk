@@ -51,8 +51,12 @@ func thesisTools() []*Tool {
 }
 
 func (a *Agent) thesisPipeline(c *Call) *thesis.Pipeline {
+	var candidates []string
+	candidates = append(candidates, c.In.Model, a.d.Model)
+	candidates = append(candidates, a.d.ForecastModels...)
+	candidates = append(candidates, a.d.FastModel)
 	models := []string{}
-	for _, m := range []string{c.In.Model, a.d.Model, a.d.FastModel} {
+	for _, m := range candidates {
 		if m != "" && !slices.Contains(models, m) {
 			models = append(models, m)
 		}
@@ -160,6 +164,10 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 	o := thesis.Options{Claim: a.Claim, Days: a.Days, Rounds: a.Rounds, FeeRate: fee, MinEdge: a.MinEdge,
 		MinEdgeCents: a.MinEdgeCents, MinEdgeROI: a.MinEdgeROI, Bankroll: bankroll,
 		Lessons: d.Theses.Lessons(c.Ctx, m.EventID, 5), Resolved: d.Theses.ResolvedCount(c.Ctx)}
+	if prev != nil && prev.PBlind > 0 && prev.PBlind < 1 {
+		prior := prev.PBlind
+		o.PriorPBlind = &prior
+	}
 	if o.Claim == "" && prev != nil && prev.Claim != prev.Question {
 		o.Claim = prev.Claim
 	}
@@ -172,8 +180,8 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 		if prev.Status == thesis.StatusDrafted || prev.Status == thesis.StatusLive {
 			t.Status = prev.Status
 		}
-		t.AddNote(fmt.Sprintf("Re-forecast: blind %.2f → %.2f, market %.2f → %.2f, blend %.2f → %.2f, side %s → %s.",
-			prev.PBlind, t.PBlind, prev.PMarket, t.PMarket, prev.PBlend, t.PBlend, prev.Side, t.Side))
+		t.AddNote(fmt.Sprintf("Re-forecast: blind %.2f → %.2f (swing %.2f), market %.2f → %.2f, blend %.2f → %.2f, side %s → %s.",
+			prev.PBlind, t.PBlind, t.PBlindSwing, prev.PMarket, t.PMarket, prev.PBlend, t.PBlend, prev.Side, t.Side))
 	}
 	if a.OppID != "" {
 		t.AddNote("From scanner opportunity " + a.OppID)
@@ -203,6 +211,12 @@ func thesisForecast(c *Call, args json.RawMessage) (any, error) {
 		"return_to_resolution_pct": t.ReturnPct, "annualized_pct": t.AnnualizedPct, "days_left": t.DaysLeft,
 		"quarter_kelly_fraction": t.Kelly, "size_usd": t.SizeUSD, "flags": t.Flags, "risks": t.Risks, "kill_criteria": t.KillCriteria,
 		"invalidations": t.Invalidations, "catalysts": t.Catalysts, "samples": sampleRows(t), "evidence_items": len(t.Evidence)}
+	if t.PriorPBlind > 0 {
+		out["prior_p_blind"], out["p_blind_swing"] = t.PriorPBlind, t.PBlindSwing
+	}
+	if t.SizingBlocked != "" {
+		out["sizing_blocked"] = t.SizingBlocked
+	}
 	if conflict {
 		out["conflict"] = conflictNote
 		out["warning"] = "The deterministic barrier model and the blended forecast point to opposite sides. Do not present this as a trade until the disagreement is resolved."

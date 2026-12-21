@@ -2,11 +2,16 @@ package preflight
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Yanuk-K/miradesk/internal/httpx"
 	"github.com/Yanuk-K/miradesk/internal/markets"
 	"github.com/Yanuk-K/miradesk/internal/strategy"
 	"github.com/Yanuk-K/miradesk/internal/venues/hyperliquid"
@@ -422,16 +427,76 @@ func TestNoTakeProfitExemptsCompiledNoHeadroom(t *testing.T) {
 	}
 }
 
-// Under EnforceShape only a real multi-leg shape passes: a single leg with
-// its own TP/stop is a bracket, and a single leg whose exit watches a sibling
-// rung ("thesis break") is still one position and one directional bet.
-func TestShapeGateFailsEverySingleLegAndPassesTwoLegs(t *testing.T) {
-	in := Inputs{Markets: &markets.Hub{}, EnforceShape: true}
-	rep := Run(t.Context(), pmBuyGraph(true), "s", nil, in)
-	if got := codesOf(rep)["shape"]; got != Fail || rep.Verdict != Fail {
-		t.Fatalf("bracket shape = %q verdict %q, want fail", got, rep.Verdict)
+func compilePreflight(t *testing.T, spec strategy.Spec) *strategy.Strategy {
+	t.Helper()
+	s, _, err := strategy.Compile(t.Context(), spec, fixedPrice{0.25})
+	if err != nil {
+		t.Fatalf("compile %q: %v", spec.Name, err)
 	}
-	// thesis break: an exit condition watching another market's probability.
+	return s
+}
+
+// EnforceShape refuses a plain directional bracket (including a single leg
+// with a cross-market thesis-break exit) but allows genuine single-leg
+// conditional strategies: entry gate, GATE join, branches, limit_price maker.
+func TestShapeGateTable(t *testing.T) {
+	cond := strategy.CondSpec{Venue: "polymarket", Market: "gate", Outcome: "YES", Signal: "probability", Op: "above", Threshold: 0.55}
+	cases := []struct {
+		name     string
+		spec     strategy.Spec
+		wantFail bool
+	}{
+		{
+			name: "plain bracket is rejected",
+			spec: strategy.Spec{Name: "bracket", PrincipalUSD: 100, Legs: []strategy.LegSpec{
+				{Venue: "polymarket", Market: "1", Outcome: "YES"}}},
+			wantFail: true,
+		},
+		{
+			name: "single-leg entry condition passes",
+			spec: strategy.Spec{Name: "entry-cond", PrincipalUSD: 100, EntryConditions: []strategy.CondSpec{cond},
+				Legs: []strategy.LegSpec{{Venue: "polymarket", Market: "1", Outcome: "YES"}}},
+		},
+		{
+			name: "single-leg GATE entry_join passes",
+			spec: strategy.Spec{Name: "gate", PrincipalUSD: 100,
+				EntryJoin: &strategy.JoinSpec{Op: "all", When: []strategy.CondSpec{cond,
+					{Venue: "polymarket", Market: "gate2", Outcome: "YES", Signal: "probability", Op: "above", Threshold: 0.6}}},
+				Legs: []strategy.LegSpec{{Venue: "polymarket", Market: "1", Outcome: "YES"}}},
+		},
+		{
+			name: "single-leg branches pass",
+			spec: strategy.Spec{Name: "branches", PrincipalUSD: 100, Branches: []strategy.Branch{
+				{When: cond, Legs: []strategy.LegSpec{{Venue: "polymarket", Market: "1", Outcome: "YES"}}}}},
+		},
+		{
+			name: "single-leg limit_price maker passes",
+			spec: strategy.Spec{Name: "limit", PrincipalUSD: 100, Legs: []strategy.LegSpec{
+				{Venue: "polymarket", Market: "1", Outcome: "YES", LimitPrice: 0.22}}},
+		},
+	}
+	in := Inputs{Markets: &markets.Hub{}, EnforceShape: true}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := compilePreflight(t, c.spec)
+			rep := Run(t.Context(), s, c.spec.Name, nil, in)
+			got := codesOf(rep)["shape"]
+			if c.wantFail {
+				if got != Fail || rep.Verdict != Fail {
+					t.Fatalf("plain bracket shape = %q verdict %q, want fail; checks %+v", got, rep.Verdict, rep.Checks)
+				}
+				return
+			}
+			if got == Fail {
+				t.Fatalf("genuine single-leg conditional strategy must pass the shape gate: %+v", rep.Checks)
+			}
+			if rep.Verdict == Fail {
+				t.Fatalf("conditional strategy should not fail pre-flight: %+v", rep.Checks)
+			}
+		})
+	}
+
+	// A single leg with a cross-market thesis-break exit is still a bracket.
 	brk := pmBuyGraph(true)
 	brk.Nodes = append(brk.Nodes, strategy.Node{NodeID: "brk", Type: "CONDITION", Level: 1,
 		Condition: &strategy.Condition{Watch: strategy.Watch{Venue: strategy.VenuePolymarket, MarketID: "2", OutcomeToken: "YES", TokenID: "t2"},
@@ -441,16 +506,82 @@ func TestShapeGateFailsEverySingleLegAndPassesTwoLegs(t *testing.T) {
 	if got := codesOf(Run(t.Context(), brk, "s", nil, in))["shape"]; got != Fail {
 		t.Fatalf("single-leg thesis break shape = %q, want fail", got)
 	}
-	// A second leg on another market (a hedge) passes the shape gate.
-	hedged := pmBuyGraph(true)
-	hedged.Nodes = append(hedged.Nodes, strategy.Node{NodeID: "buy2", Type: "ACTION", Level: 0,
+	// A second leg on another market (multi-rung) passes the shape gate.
+	twoLeg := pmBuyGraph(true)
+	twoLeg.Nodes = append(twoLeg.Nodes, strategy.Node{NodeID: "buy2", Type: "ACTION", Level: 0,
 		Action: &strategy.Action{ActionType: "BUY_MARKET_OUTCOME", Target: strategy.Target{Venue: strategy.VenuePolymarket,
 			Market: &strategy.MarketRef{MarketID: "512346", OutcomeToken: "YES", TokenID: "t2"}}}})
-	if got := codesOf(Run(t.Context(), hedged, "s", nil, in))["shape"]; got != "" {
-		t.Fatalf("two-leg hedge must pass the shape gate, got %q", got)
+	if got := codesOf(Run(t.Context(), twoLeg, "s", nil, in))["shape"]; got != "" {
+		t.Fatalf("two-leg strategy must pass the shape gate, got %q", got)
 	}
 	// Without the agent-facing enforcement the library verdict is unchanged.
 	if got := codesOf(Run(t.Context(), pmBuyGraph(true), "s", nil, Inputs{Markets: &markets.Hub{}}))["shape"]; got != "" {
 		t.Fatalf("EnforceShape=false must not fail shape, got %q", got)
+	}
+}
+
+type preflightRedirect struct{ target *url.URL }
+
+func (r preflightRedirect) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.URL.Scheme, req.URL.Host = r.target.Scheme, r.target.Host
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// An already-true root entry gate fires the moment the strategy starts, so
+// under EnforceShape it is a blocking failure; the same graph with the shape
+// gate off keeps the advisory warning.
+func TestEnforceShapeFailsAlreadyTrueRootEntryGate(t *testing.T) {
+	end := time.Now().Add(15 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/markets"):
+			fmt.Fprintf(w, `[{"id":"777","question":"Will ETH touch $4,000?","conditionId":"0xabc",`+
+				`"outcomes":"[\"Yes\",\"No\"]","outcomePrices":"[\"0.80\",\"0.20\"]","clobTokenIds":"[\"yes777\",\"no777\"]",`+
+				`"endDate":%q,"active":true,"closed":false,"negRisk":false,"liquidity":"10000","volume":"10000",`+
+				`"bestBid":"0.79","bestAsk":"0.81"}]`, end)
+		case strings.HasSuffix(r.URL.Path, "/book"):
+			fmt.Fprint(w, `{"bids":[{"price":"0.79","size":"1000"}],"asks":[{"price":"0.81","size":"1000"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	h := httpx.New()
+	h.HTTP().Transport = preflightRedirect{u}
+
+	s := &strategy.Strategy{Version: strategy.Version, StrategyID: "gate", PrincipalUSD: 100, RootNodeID: "gate",
+		Nodes: []strategy.Node{
+			{NodeID: "gate", Type: "CONDITION", Level: 0, Condition: &strategy.Condition{
+				Watch:  strategy.Watch{Venue: strategy.VenuePolymarket, MarketID: "777", OutcomeToken: "YES", TokenID: "yes777"},
+				Signal: strategy.SigProbability, Trigger: "CROSS_ABOVE", Threshold: 0.60}},
+			{NodeID: "buy", Type: "ACTION", Level: 0, Action: &strategy.Action{ActionType: strategy.ActBuy, AllocationPct: alloc(100),
+				Target: strategy.Target{Venue: strategy.VenuePolymarket,
+					Market: &strategy.MarketRef{MarketID: "777", OutcomeToken: "YES", TokenID: "yes777", CurrentPrice: 0.80}}}},
+			{NodeID: "tp", Type: "CONDITION", Level: 1, Condition: &strategy.Condition{
+				Watch:  strategy.Watch{Venue: strategy.VenuePolymarket, MarketID: "777", OutcomeToken: "YES", TokenID: "yes777"},
+				Signal: strategy.SigROI, Trigger: "CROSS_ABOVE", Threshold: 25}},
+			{NodeID: "exit", Type: "ACTION", Level: 1, Action: &strategy.Action{ActionType: strategy.ActToWallet, AllocationPct: alloc(100)}},
+		},
+		Edges: []strategy.Edge{{EdgeID: "e1", FromNodeID: "buy", ToNodeID: "tp"}},
+		DecisionGroups: []strategy.DecisionGroup{
+			{GroupID: "g1", ConditionNodeID: "gate", ActionNodeIDs: []string{"buy"}, Level: 0, Mode: "SINGLE"},
+			{GroupID: "g2", ConditionNodeID: "tp", ActionNodeIDs: []string{"exit"}, Level: 1, Mode: "SINGLE"},
+		}}
+	hub := &markets.Hub{PM: polymarket.New(h)}
+	rep := Run(t.Context(), s, "already-true-gate", nil, Inputs{Markets: hub, EnforceShape: true})
+	if got := codesOf(rep)["already_true"]; got != Fail {
+		t.Fatalf("already-true root entry gate = %q, want fail; checks %+v", got, rep.Checks)
+	}
+	if got := codesOf(rep)["shape"]; got == Fail {
+		t.Fatalf("a single-leg conditional strategy must not also fail shape: %+v", rep.Checks)
+	}
+	if rep.Verdict != Fail {
+		t.Fatalf("verdict = %q, want fail", rep.Verdict)
+	}
+	advisory := Run(t.Context(), s, "already-true-gate", nil, Inputs{Markets: hub})
+	if got := codesOf(advisory)["already_true"]; got != Warn {
+		t.Fatalf("EnforceShape=false keeps already_true as a warning, got %q", got)
 	}
 }

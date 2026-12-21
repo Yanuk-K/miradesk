@@ -52,31 +52,32 @@ type Emitter interface {
 }
 
 type Deps struct {
-	LLM           *llm.Client
-	Model         string
-	FastModel     string
-	Widgets       []WidgetInfo // this backend's widget catalog (for dashboard apps)
-	MaxSteps      int
-	MaxTokens     int
-	Markets       *markets.Hub
-	Research      *research.Hub
-	Scorer        *research.Scorer
-	Store         *store.Store
-	Miramarket    *miramarket.CLI
-	Runs          *runs.Book    // run history of the Miramarket account
-	Account       *account.Book // holdings across the account's wallets
-	Theses        *thesis.Repo  // tracked theses (research → forecast → strategy)
-	ThesisMonitor *thesis.Monitor
-	Opps          *opps.Repo // opportunity inbox
-	OppScanner    *opps.Scanner
-	Calendar      *calendar.Calendar
-	Kalshi        *kalshi.Client   // public Kalshi quotes (cross-venue checks)
-	Links         *links.Labeler   // cached LLM labels of how two questions relate
-	Jev           *typesafe.Client // optional TypeSafe System One client
-	FRED          *fred.Client
-	SEC           *sec.Client
-	Relations     *relations.Service // lead/lag measurements + data/relations.json
-	PublicURL     string
+	LLM            *llm.Client
+	Model          string
+	FastModel      string
+	ForecastModels []string     // distinct models thesis_forecast samples (>=2)
+	Widgets        []WidgetInfo // this backend's widget catalog (for dashboard apps)
+	MaxSteps       int
+	MaxTokens      int
+	Markets        *markets.Hub
+	Research       *research.Hub
+	Scorer         *research.Scorer
+	Store          *store.Store
+	Miramarket     *miramarket.CLI
+	Runs           *runs.Book    // run history of the Miramarket account
+	Account        *account.Book // holdings across the account's wallets
+	Theses         *thesis.Repo  // tracked theses (research → forecast → strategy)
+	ThesisMonitor  *thesis.Monitor
+	Opps           *opps.Repo // opportunity inbox
+	OppScanner     *opps.Scanner
+	Calendar       *calendar.Calendar
+	Kalshi         *kalshi.Client   // public Kalshi quotes (cross-venue checks)
+	Links          *links.Labeler   // cached LLM labels of how two questions relate
+	Jev            *typesafe.Client // optional TypeSafe System One client
+	FRED           *fred.Client
+	SEC            *sec.Client
+	Relations      *relations.Service // lead/lag measurements + data/relations.json
+	PublicURL      string
 	// BankrollUSD is the desk's own book for position sizing when the caller
 	// gives none and no live Miramarket cash is available (config default 250).
 	BankrollUSD float64

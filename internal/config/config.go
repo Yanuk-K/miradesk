@@ -20,15 +20,18 @@ type Config struct {
 	APIKeys       []string // optional bearer/X-API-KEY tokens required on /v1/* and widget routes
 
 	// LLM (OpenAI-compatible; defaults target OpenCode Go)
-	LLMBaseURL    string
-	LLMAPIKey     string
-	LLMModel      string // main agent model
-	LLMFastModel  string // cheap model for sentiment scoring / summarization
-	LLMModels     []string
-	LLMUserAgent  string
-	LLMMaxTokens  int
-	LLMTimeout    time.Duration
-	AgentMaxSteps int
+	LLMBaseURL   string
+	LLMAPIKey    string
+	LLMModel     string // main agent model
+	LLMFastModel string // cheap model for sentiment scoring / summarization
+	LLMModels    []string
+	// ForecastModels are the distinct models thesis_forecast samples (two
+	// models x two views minimum). Empty/one model falls back to LLMModels.
+	ForecastModels []string
+	LLMUserAgent   string
+	LLMMaxTokens   int
+	LLMTimeout     time.Duration
+	AgentMaxSteps  int
 
 	// Optional research providers
 	TavilyKey      string
@@ -85,15 +88,16 @@ func Load() Config {
 		AllowedOrigin: list(env("MMR_CORS_ORIGINS", "")),
 		APIKeys:       list(env("MMR_API_KEYS", "")),
 
-		LLMBaseURL:    strings.TrimRight(env("LLM_BASE_URL", "https://opencode.ai/zen/go/v1"), "/"),
-		LLMAPIKey:     env("LLM_API_KEY", env("OPENCODE_API_KEY", "")),
-		LLMModel:      env("LLM_MODEL", "deepseek-v4.1-flash"),
-		LLMFastModel:  env("LLM_FAST_MODEL", "deepseek-v4.1-flash"),
-		LLMModels:     list(env("LLM_MODELS", "deepseek-v4.1-flash,kimi-k3,glm-5.3,deepseek-v4-pro,mimo-v2.6-pro")),
-		LLMUserAgent:  env("LLM_USER_AGENT", "miramarket-research/0.1"),
-		LLMMaxTokens:  envInt("LLM_MAX_TOKENS", 8192),
-		LLMTimeout:    time.Duration(envInt("LLM_TIMEOUT_SECONDS", 180)) * time.Second,
-		AgentMaxSteps: envInt("AGENT_MAX_STEPS", 16),
+		LLMBaseURL:     strings.TrimRight(env("LLM_BASE_URL", "https://opencode.ai/zen/go/v1"), "/"),
+		LLMAPIKey:      env("LLM_API_KEY", env("OPENCODE_API_KEY", "")),
+		LLMModel:       env("LLM_MODEL", "deepseek-v4.1-flash"),
+		LLMFastModel:   env("LLM_FAST_MODEL", "deepseek-v4.1-flash"),
+		LLMModels:      list(env("LLM_MODELS", "deepseek-v4.1-flash,kimi-k3,glm-5.3,deepseek-v4-pro,mimo-v2.6-pro")),
+		ForecastModels: list(env("LLM_FORECAST_MODELS", "")),
+		LLMUserAgent:   env("LLM_USER_AGENT", "miramarket-research/0.1"),
+		LLMMaxTokens:   envInt("LLM_MAX_TOKENS", 8192),
+		LLMTimeout:     time.Duration(envInt("LLM_TIMEOUT_SECONDS", 180)) * time.Second,
+		AgentMaxSteps:  envInt("AGENT_MAX_STEPS", 16),
 
 		TavilyKey:      env("TAVILY_API_KEY", ""),
 		ExaKey:         env("EXA_API_KEY", ""),
@@ -128,7 +132,21 @@ func Load() Config {
 	if !slices.Contains(c.LLMModels, c.LLMModel) {
 		c.LLMModels = append([]string{c.LLMModel}, c.LLMModels...)
 	}
+	if len(c.ForecastModels) == 0 {
+		c.ForecastModels = append([]string{}, c.LLMModels...)
+	}
+	c.ForecastModels = dedupeList(c.ForecastModels)
 	return c
+}
+
+func dedupeList(xs []string) []string {
+	var out []string
+	for _, x := range xs {
+		if x != "" && !slices.Contains(out, x) {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 func env(k, def string) string {

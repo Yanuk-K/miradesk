@@ -268,6 +268,9 @@ func mustJSON(v any) json.RawMessage {
 // graphLabels resolves human labels for a hand-built graph (best effort).
 func graphLabels(c *Call, s *strategy.Strategy) map[string]string {
 	labels := map[string]string{}
+	if c.A.d.Markets == nil {
+		return labels
+	}
 	for _, n := range s.Nodes {
 		var venue, market string
 		if n.Condition != nil {
@@ -714,12 +717,19 @@ func calibrate(c *Call, p *backtest.Params, a btArgs) []string {
 	return notes
 }
 
-// shapeNote is the one sentence a draft's shape earns. Empty for a strategy
-// that opens more than one position or names what would break its thesis: those
-// already have something to be wrong about.
+// shapeNote is the one sentence a draft's shape earns.
 func shapeNote(sh strategy.Shape) string {
-	if sh.Legs >= 2 {
-		return ""
+	switch sh.Class {
+	case strategy.ShapeDirectionalBracket:
+		return "Plain directional bracket: one BUY with only its own exits (even with a cross-market thesis-break exit). Preflight rejects it; add a real entry gate, branches, a limit_price maker entry, or a genuinely hedging/basket leg."
+	case strategy.ShapeConditionalStrategy:
+		return "Conditional strategy: it waits on a real entry gate, branches, or a limit_price maker entry before buying."
+	case strategy.ShapeHedgedPair:
+		return "Hedged pair: opposing exposure on one market or a cross-venue pair."
+	case strategy.ShapeArbBasket:
+		return "Arbitrage basket: payoff-bounded legs carried to resolution."
+	case strategy.ShapeDirectionalMultiRung:
+		return "Directional multi-rung: same-direction legs, not a hedge. Treat it as a directional bet, not a hedged strategy."
 	}
-	return "One position: this is a bet, not a strategy. A strategy opens at least two legs (a hedge or a basket — the other outcome, a related market, the same ticker's perp). A cross-market exit (thesis break) alone does not change that: it is still one leg and one directional bet, and preflight refuses it."
+	return ""
 }

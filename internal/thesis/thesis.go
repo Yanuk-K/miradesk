@@ -178,6 +178,17 @@ type Thesis struct {
 	BlendWeight float64 `json:"blend_weight"` // weight on the model
 	PBlend      float64 `json:"p_blend"`
 	FeeRate     float64 `json:"fee_rate"` // per side, as a fraction of notional
+	// ResolvedTheses is the calibration sample size known when the forecast
+	// was made. Fewer than CalibratedResolvedThreshold theses keeps the blend
+	// weight down and caps the paper stake.
+	ResolvedTheses int `json:"resolved_theses,omitempty"`
+	// PriorPBlind and PBlindSwing record the overwritten forecast on a
+	// re-forecast: the previous blind median and |new - previous|.
+	PriorPBlind float64 `json:"prior_p_blind,omitempty"`
+	PBlindSwing float64 `json:"p_blind_swing,omitempty"`
+	// SizingBlocked names the stability gate that refused sizing (an unstable
+	// IQR or a re-forecast swing). Empty means sizing was allowed.
+	SizingBlocked string `json:"sizing_blocked,omitempty"`
 
 	Side          string   `json:"side"` // YES | NO | PASS
 	EdgeYes       float64  `json:"edge_yes"`
@@ -267,6 +278,20 @@ func Extremize(p, d float64) float64 {
 	return 1 / (1 + math.Exp(-d*math.Log(p/(1-p))))
 }
 
+const (
+	// CalibratedResolvedThreshold is the resolved-thesis count at which the
+	// blend may use its liquidity-based weight. Below it the desk is still
+	// uncalibrated and caps the model's weight and the paper stake.
+	CalibratedResolvedThreshold = 20
+	// UncalibratedBlendWeight is the model weight ceiling while uncalibrated.
+	UncalibratedBlendWeight = 0.2
+	// MaxForecastIQR and MaxReforecastSwing are the stability limits: a
+	// disagreement or re-forecast move above either blocks sizing.
+	MaxForecastIQR          = 0.15
+	MaxReforecastSwing      = 0.15
+	UncalibratedStakeCapUSD = 100.0
+)
+
 // BlendWeight is the weight on the model: about a third on liquid markets
 // (where the crowd beats the model alone), more on thin ones, less at the
 // extremes where LLM forecasters are weakest.
@@ -280,6 +305,17 @@ func BlendWeight(liquidity, pMarket float64) float64 {
 	}
 	if pMarket < 0.05 || pMarket > 0.95 {
 		w = math.Min(w, 0.2)
+	}
+	return w
+}
+
+// BlendWeightWithCalibration caps BlendWeight while the desk has fewer than
+// CalibratedResolvedThreshold resolved theses: the calibration record (6
+// resolved, 5 wrong on 2026-12-20) does not justify a 0.3-0.5 model weight.
+func BlendWeightWithCalibration(liquidity, pMarket float64, resolvedTheses int) float64 {
+	w := BlendWeight(liquidity, pMarket)
+	if resolvedTheses < CalibratedResolvedThreshold {
+		w = math.Min(w, UncalibratedBlendWeight)
 	}
 	return w
 }
@@ -672,8 +708,11 @@ func Flags(t *Thesis, resolvedTheses int) []string {
 	if t.PMarket < 0.05 || t.PMarket > 0.95 {
 		f = append(f, "extreme market price: LLM forecasts are least reliable below 5% and above 95%")
 	}
-	if t.IQR > 0.15 {
+	if t.IQR > MaxForecastIQR {
 		f = append(f, fmt.Sprintf("forecasts disagree (IQR %.2f): consider one targeted search on the disputed point", t.IQR))
+	}
+	if t.PBlindSwing > MaxReforecastSwing {
+		f = append(f, fmt.Sprintf("re-forecast swing %.2f (blind %.2f → %.2f): the forecast moved too far to size", t.PBlindSwing, t.PriorPBlind, t.PBlind))
 	}
 	if t.Clamped {
 		lo, hi := math.Max(t.PDet*0.5, 0.005), math.Min(t.PDet*2, 0.995)

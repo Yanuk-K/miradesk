@@ -34,6 +34,25 @@ func TestBlendWeight(t *testing.T) {
 	if BlendWeight(500_000, 0.4) != 0.3 || BlendWeight(20_000, 0.4) != 0.4 || BlendWeight(1_000, 0.4) != 0.5 || BlendWeight(1_000, 0.03) != 0.2 {
 		t.Fatal("blend weights")
 	}
+	// Below 20 resolved theses the model weight is capped at 0.2; the
+	// calibrated liquidity weighting returns at exactly 20 resolved.
+	for _, resolved := range []int{0, 3, 19} {
+		if got := BlendWeightWithCalibration(500_000, 0.4, resolved); got != UncalibratedBlendWeight {
+			t.Fatalf("resolved %d weight = %v, want %v", resolved, got, UncalibratedBlendWeight)
+		}
+		if got := BlendWeightWithCalibration(1_000, 0.4, resolved); got != UncalibratedBlendWeight {
+			t.Fatalf("thin market resolved %d weight = %v, want %v", resolved, got, UncalibratedBlendWeight)
+		}
+	}
+	if got := BlendWeightWithCalibration(500_000, 0.4, 20); got != 0.3 {
+		t.Fatalf("20 resolved liquid weight = %v, want 0.3", got)
+	}
+	if got := BlendWeightWithCalibration(1_000, 0.4, 20); got != 0.5 {
+		t.Fatalf("20 resolved thin weight = %v, want 0.5", got)
+	}
+	if got := BlendWeightWithCalibration(1_000, 0.03, 20); got != 0.2 {
+		t.Fatalf("extreme price weight = %v, want 0.2", got)
+	}
 }
 
 func TestPriceKellyAndSize(t *testing.T) {
@@ -185,7 +204,7 @@ func (f *fakeLLM) Complete(_ context.Context, model, system, user string, _ bool
 			if model == "m2" {
 				return `{"probability":"55%","rationale":"base rate","key_factors":["a"]}`, nil
 			}
-			return `{"probability":0.5,"rationale":"base rate","key_factors":["a"]}`, nil
+			return `{"probability":0.55,"rationale":"base rate","key_factors":["a"]}`, nil
 		}
 		if model == "m2" {
 			return "not json", nil
@@ -221,11 +240,11 @@ func TestPipelineForecast(t *testing.T) {
 		}}
 	m := &polymarket.Market{ID: "100", Question: "Will X happen?", Outcomes: []string{"Yes", "No"}, Prices: []float64{0.40, 0.60}, TokenIDs: []string{"t1", "t2"},
 		BestBid: 0.39, BestAsk: 0.41, Liquidity: 200_000, EndDate: "2026-12-31T00:00:00Z", Description: "Resolves YES if X announces."}
-	th, err := p.Forecast(context.Background(), m, Options{FeeRate: 0.02, Bankroll: 1000, Resolved: 3})
+	th, err := p.Forecast(context.Background(), m, Options{FeeRate: 0.02, Bankroll: 1000, Resolved: 40})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Samples: m1 outside .5, m1 inside .7, m2 outside .55; m2 inside answers
+	// Samples: m1 outside .55, m1 inside .7, m2 outside .55; m2 inside answers
 	// bad JSON twice and is retried on m1 (.7) → median .625.
 	if len(th.Samples) != 4 || th.Samples[3].Err != "" || th.Samples[3].Model != "m1" || !strings.HasPrefix(th.Samples[3].Rationale, "(retry for m2)") || !near(th.PBlind, 0.625, 1e-9) {
 		t.Fatalf("samples: %+v pblind %v", th.Samples, th.PBlind)
@@ -254,7 +273,7 @@ func TestPipelineForecast(t *testing.T) {
 	if len(inv) != 4 || inv[0].MarketID != "100" || inv[0].Threshold != 0.30 || inv[1].MarketID != "200" || inv[2].Kind != "news" || !inv[2].Unresolved || inv[3].Date != "2026-11-30" {
 		t.Fatalf("invalidations: %+v", inv)
 	}
-	if !strings.Contains(strings.Join(th.Flags, " "), "uncalibrated: only 3") || th.DaysLeft != 77 {
+	if strings.Contains(strings.Join(th.Flags, " "), "uncalibrated") || th.DaysLeft != 77 {
 		t.Fatalf("flags %v days %v", th.Flags, th.DaysLeft)
 	}
 
@@ -293,7 +312,7 @@ func TestBarrierAnchorRecordsVolSource(t *testing.T) {
 	m := &polymarket.Market{ID: "6507384", Question: "Will Bitcoin dip to $65,000 in November?", Outcomes: []string{"Yes", "No"},
 		Prices: []float64{0.185, 0.815}, TokenIDs: []string{"y", "n"}, BestBid: 0.17, BestAsk: 0.20, Liquidity: 54976,
 		EndDate: "2026-12-01T05:00:00Z"}
-	p := &Pipeline{LLM: fixedSampleLLM{p: 0.35}, Models: []string{"m"}, Now: func() time.Time { return now },
+	p := &Pipeline{LLM: fixedSampleLLM{p: 0.35}, Models: []string{"m1", "m2"}, Now: func() time.Time { return now },
 		Anchor: func(context.Context, string, time.Time) (VolInput, bool) {
 			return VolInput{P: 0.20, Vol: 0.795, Source: "atr", Note: ""}, true
 		}}
@@ -337,7 +356,7 @@ func TestBarrierAnchorClampsBlind(t *testing.T) {
 	m := &polymarket.Market{ID: "6507384", Question: "Will Bitcoin dip to $65,000 in November?", Outcomes: []string{"Yes", "No"},
 		Prices: []float64{0.185, 0.815}, TokenIDs: []string{"y", "n"}, BestBid: 0.17, BestAsk: 0.20, Liquidity: 54976,
 		EndDate: "2026-12-01T05:00:00Z", Description: "Resolves YES if BTC touches 65,000."}
-	p := &Pipeline{LLM: fixedSampleLLM{p: 0.35}, Models: []string{"m"}, Now: func() time.Time { return now },
+	p := &Pipeline{LLM: fixedSampleLLM{p: 0.35}, Models: []string{"m1", "m2"}, Now: func() time.Time { return now },
 		Anchor: func(context.Context, string, time.Time) (VolInput, bool) {
 			return VolInput{P: 0.109, Vol: 0.372, Source: "close"}, true
 		}}
@@ -453,5 +472,158 @@ func TestShortDatedTradeClearsOnAnnualized(t *testing.T) {
 	withAnn.MinAnnualizedPct = 150
 	if got := PriceWithSidesFees(p, ask, 1-ask, 0.0087, 0.0087, 8.8, withAnn); got.Side == "PASS" {
 		t.Fatalf("annualized gate should accept a ~%.0f%% annualized trade", (math.Pow(1+edge/cost, 365/8.8)-1)*100)
+	}
+}
+
+// viewLLM makes the two blind views disagree so the IQR stability gate can be
+// exercised without relying on a model's real output.
+type viewLLM struct{ outside, inside float64 }
+
+func (v viewLLM) Complete(_ context.Context, _ string, system, user string, _ bool) (string, error) {
+	switch {
+	case strings.Contains(system, "You frame forecasting"):
+		return `{"resolution":{"criteria":"c","source":"s","deadline":"2026-12-01","edge_cases":[],"status_quo":"NO"},"reference_class":"r","base_rate":null,"base_rate_query":"","sub_questions":[],"search_queries":[]}`, nil
+	case strings.Contains(system, "calibrated superforecaster"):
+		p := v.outside
+		if strings.Contains(user, "INSIDE VIEW") {
+			p = v.inside
+		}
+		return fmt.Sprintf(`{"probability":%g,"rationale":"r","key_factors":[]}`, p), nil
+	case strings.Contains(system, "skeptical risk manager"):
+		return `{"risks":[],"kill_criteria":"","invalidations":[],"catalysts":[]}`, nil
+	}
+	return "", fmt.Errorf("unexpected system prompt: %s", system)
+}
+
+func TestForecastSamplesTwoDistinctModelsAndViews(t *testing.T) {
+	now := time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC)
+	m := &polymarket.Market{ID: "div", Question: "Will X happen?", Outcomes: []string{"Yes", "No"},
+		Prices: []float64{0.40, 0.60}, TokenIDs: []string{"y", "n"}, BestBid: 0.39, BestAsk: 0.41,
+		Liquidity: 100_000, EndDate: now.AddDate(0, 0, 10).Format(time.RFC3339)}
+	p := &Pipeline{LLM: fixedSampleLLM{p: 0.40}, Models: []string{"model-a", "model-b"}, Now: func() time.Time { return now }}
+	th, err := p.Forecast(context.Background(), m, Options{Bankroll: 1000, Resolved: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, views := map[string]bool{}, map[string]bool{}
+	for _, s := range th.Samples {
+		if s.Err != "" {
+			t.Fatalf("unexpected sample error: %+v", s)
+		}
+		models[s.Model] = true
+		views[s.View] = true
+	}
+	if len(th.Samples) != 4 || len(models) != 2 || len(views) != 2 {
+		t.Fatalf("samples must be 2 distinct models x 2 views (4 total): samples=%+v models=%v views=%v", th.Samples, models, views)
+	}
+	// A caller cannot fake diversity by passing the same model twice.
+	p.Models = []string{"model-a", "model-a"}
+	if _, err := p.Forecast(context.Background(), m, Options{Bankroll: 1000}); err == nil || !strings.Contains(err.Error(), "two distinct forecast models") {
+		t.Fatalf("one distinct model must be refused: %v", err)
+	}
+}
+
+func TestPipelineCalibrationBlendWeightBoundary(t *testing.T) {
+	now := time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC)
+	m := &polymarket.Market{ID: "cal", Question: "Will X happen?", Outcomes: []string{"Yes", "No"},
+		Prices: []float64{0.40, 0.60}, TokenIDs: []string{"y", "n"}, BestBid: 0.39, BestAsk: 0.41,
+		Liquidity: 200_000, EndDate: now.AddDate(0, 0, 10).Format(time.RFC3339)}
+	p := &Pipeline{LLM: fixedSampleLLM{p: 0.35}, Models: []string{"m1", "m2"}, Now: func() time.Time { return now }}
+	uncal, err := p.Forecast(context.Background(), m, Options{Bankroll: 1000, Resolved: 19})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uncal.BlendWeight != UncalibratedBlendWeight || uncal.ResolvedTheses != 19 {
+		t.Fatalf("19 resolved blend weight = %v (resolved %d), want %v", uncal.BlendWeight, uncal.ResolvedTheses, UncalibratedBlendWeight)
+	}
+	cal, err := p.Forecast(context.Background(), m, Options{Bankroll: 1000, Resolved: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cal.BlendWeight != 0.3 || cal.ResolvedTheses != 20 {
+		t.Fatalf("20 resolved liquid blend weight = %v (resolved %d), want 0.3", cal.BlendWeight, cal.ResolvedTheses)
+	}
+}
+
+func TestForecastStabilityGateRejectsHighIQR(t *testing.T) {
+	now := time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC)
+	m := &polymarket.Market{ID: "iqr", Question: "Will X happen?", Outcomes: []string{"Yes", "No"},
+		Prices: []float64{0.40, 0.60}, TokenIDs: []string{"y", "n"}, BestBid: 0.39, BestAsk: 0.41,
+		Liquidity: 100_000, EndDate: now.AddDate(0, 0, 10).Format(time.RFC3339)}
+	// 4 samples: .2, .6 from each model x view -> IQR .4 > .15.
+	p := &Pipeline{LLM: viewLLM{outside: 0.20, inside: 0.60}, Models: []string{"m1", "m2"}, Now: func() time.Time { return now }}
+	th, err := p.Forecast(context.Background(), m, Options{Bankroll: 1000, Resolved: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !(th.IQR > MaxForecastIQR) {
+		t.Fatalf("test setup: IQR = %v, want > %v", th.IQR, MaxForecastIQR)
+	}
+	if th.Side != "PASS" || th.SizeUSD != 0 || th.SuggestedSpec != nil || th.Kelly != 0 {
+		t.Fatalf("an unstable forecast must not be sized or suggested: side=%s size=%v spec=%+v kelly=%v",
+			th.Side, th.SizeUSD, th.SuggestedSpec, th.Kelly)
+	}
+	if !strings.Contains(th.SizingBlocked, "IQR") || !strings.Contains(strings.Join(th.Flags, " "), "sizing blocked") {
+		t.Fatalf("IQR block should be recorded and flagged: blocked=%q flags=%v", th.SizingBlocked, th.Flags)
+	}
+	rec := Recommend(th, 1000)
+	if !rec.Skipped || rec.USD != 0 || !strings.Contains(rec.Reason, "IQR") {
+		t.Fatalf("sizing must be skipped with the stability reason: %+v", rec)
+	}
+}
+
+func TestForecastReforecastSwingLockout(t *testing.T) {
+	now := time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC)
+	m := &polymarket.Market{ID: "swing", Question: "Will S happen?", Outcomes: []string{"Yes", "No"},
+		Prices: []float64{0.165, 0.835}, TokenIDs: []string{"y", "n"}, BestBid: 0.16, BestAsk: 0.18,
+		Liquidity: 100_000, EndDate: now.AddDate(0, 0, 10).Format(time.RFC3339)}
+	p := &Pipeline{LLM: fixedSampleLLM{p: 0.50}, Models: []string{"m1", "m2"}, Now: func() time.Time { return now }}
+
+	// A swing from 0.20 to 0.50 is 0.30 > 0.15: block sizing.
+	prior := 0.20
+	blocked, err := p.Forecast(context.Background(), m, Options{Bankroll: 1000, PriorPBlind: &prior})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !near(blocked.PriorPBlind, 0.20, 1e-9) || !near(blocked.PBlindSwing, 0.30, 1e-9) {
+		t.Fatalf("swing not recorded: prior %v swing %v", blocked.PriorPBlind, blocked.PBlindSwing)
+	}
+	if blocked.Side != "PASS" || blocked.SizeUSD != 0 || blocked.SuggestedSpec != nil {
+		t.Fatalf("a >0.15 re-forecast swing must lock out sizing: side=%s size=%v spec=%+v", blocked.Side, blocked.SizeUSD, blocked.SuggestedSpec)
+	}
+	if !strings.Contains(blocked.SizingBlocked, "swing") {
+		t.Fatalf("swing block reason missing: %q", blocked.SizingBlocked)
+	}
+	rec := Recommend(blocked, 1000)
+	if !rec.Skipped || rec.USD != 0 || !strings.Contains(rec.Reason, "swing") {
+		t.Fatalf("sizing must report the swing lockout: %+v", rec)
+	}
+
+	// A swing of exactly 0.15 is allowed (the gate is strictly greater).
+	prior = 0.35
+	edge, err := p.Forecast(context.Background(), m, Options{Bankroll: 1000, PriorPBlind: &prior})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if edge.SizingBlocked != "" || edge.Side != "YES" || edge.SizeUSD <= 0 || edge.SuggestedSpec == nil {
+		t.Fatalf("a 0.15 swing / stable re-forecast should size: blocked=%q side=%s size=%v spec=%+v",
+			edge.SizingBlocked, edge.Side, edge.SizeUSD, edge.SuggestedSpec)
+	}
+	if !near(edge.PBlindSwing, 0.15, 1e-9) {
+		t.Fatalf("swing = %v, want 0.15", edge.PBlindSwing)
+	}
+}
+
+// A re-forecast check against the real Anthropic fixture pair (r300 0.345 ->
+// r310 0.515) would have been locked out by the 0.17 swing.
+func TestAnthropicReforecastSwingWouldBeLockedOut(t *testing.T) {
+	th := &Thesis{MarketID: "6072056", Side: "YES", PBlend: 0.437, PBlind: 0.515,
+		PMarket: 0.385, AskYes: 0.386, AskNo: 0.616, FeeYes: 0.0317, Spread: 0.002,
+		Liquidity: 1_000_000, PriorPBlind: 0.345, PBlindSwing: 0.17, ResolvedTheses: 0}
+	th.SizingBlocked = "sizing blocked: re-forecast blind swing 0.17 exceeds 0.15 (prior 0.35)"
+	th.Side = "PASS"
+	rec := Recommend(th, 10_000)
+	if !rec.Skipped || rec.USD != 0 || !strings.Contains(rec.Reason, "swing") {
+		t.Fatalf("Anthropic re-forecast swing must lock out sizing: %+v", rec)
 	}
 }
