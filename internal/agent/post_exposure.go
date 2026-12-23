@@ -171,24 +171,131 @@ func postLegs(c *Call, s *strategy.Strategy, labels map[string]string) []account
 		}
 		out = append(out, leg)
 	}
+	markExposureUnits(out, s)
 	return out
 }
 
-// exposureLegs collapses repeated BUY nodes on one market for the exposure
-// cap: buying YES and NO on the same binary market is one underlying
-// exposure, not two. The class gate still sees every leg, because a cheap NO
-// that raced an expensive YES on the same market must not disappear before it
-// is classified.
+// markExposureUnits tags the legs of a verified complete-set basket or hedged
+// pair so the exposure cap counts the whole position once per event instead of
+// once per leg. A plain directional multi-rung (take-profits on each rung) is
+// deliberately left untouched and still trips the cap.
+func markExposureUnits(legs []account.PostLeg, s *strategy.Strategy) {
+	if len(legs) < 2 {
+		return
+	}
+	sh := strategy.ClassifyStrategy(s)
+	if sh.Class != strategy.ShapeArbBasket && sh.Class != strategy.ShapeHedgedPair {
+		return
+	}
+	shared := func(get func(account.PostLeg) string) string {
+		v := strings.TrimSpace(get(legs[0]))
+		if v == "" {
+			return ""
+		}
+		for _, l := range legs[1:] {
+			if !strings.EqualFold(strings.TrimSpace(get(l)), v) {
+				return ""
+			}
+		}
+		return v
+	}
+	unitFor := func(l account.PostLeg) string {
+		if sh.Class == strategy.ShapeArbBasket {
+			if ev := strings.TrimSpace(l.EventID); ev != "" {
+				return "polymarket|event:" + ev
+			}
+			if g := strings.TrimSpace(l.GroupID); g != "" {
+				return "basket|group:" + g
+			}
+		}
+		if u := strings.TrimSpace(l.Underlying); u != "" {
+			return "pair|underlying:" + strings.ToLower(u)
+		}
+		if ev := strings.TrimSpace(l.EventID); ev != "" {
+			return "polymarket|event:" + ev
+		}
+		if g := strings.TrimSpace(l.GroupID); g != "" {
+			return "basket|group:" + g
+		}
+		if id := strings.TrimSpace(l.MarketID); id != "" {
+			return "pair|market:" + id
+		}
+		return ""
+	}
+	if sh.Class == strategy.ShapeHedgedPair {
+		if u := shared(func(l account.PostLeg) string { return l.Underlying }); u != "" {
+			for i := range legs {
+				legs[i].ExposureUnit = "pair|underlying:" + strings.ToLower(u)
+			}
+			return
+		}
+		if ev := shared(func(l account.PostLeg) string { return l.EventID }); ev != "" {
+			for i := range legs {
+				legs[i].ExposureUnit = "polymarket|event:" + ev
+			}
+			return
+		}
+		if m := shared(func(l account.PostLeg) string { return l.MarketID }); m != "" {
+			for i := range legs {
+				legs[i].ExposureUnit = "pair|market:" + m
+			}
+			return
+		}
+	}
+	// A macro ladder's question ("Will US CPI YoY be 3.0%?") may name no
+	// crypto, commodity or equity ticker. A verified complete-set basket is
+	// still one unit per event, so give its legs a deterministic event/group
+	// underlying rather than refusing them as unclassifiable.
+	if sh.Class == strategy.ShapeArbBasket {
+		for i := range legs {
+			if strings.TrimSpace(legs[i].Underlying) != "" {
+				continue
+			}
+			switch {
+			case strings.TrimSpace(legs[i].EventID) != "":
+				legs[i].Underlying = "EVENT:" + strings.TrimSpace(legs[i].EventID)
+			case strings.TrimSpace(legs[i].GroupID) != "":
+				legs[i].Underlying = "BASKET:" + strings.TrimSpace(legs[i].GroupID)
+			case strings.TrimSpace(legs[i].MarketID) != "":
+				legs[i].Underlying = "BASKET:" + strings.TrimSpace(legs[i].MarketID)
+			}
+		}
+	} else if sh.Class == strategy.ShapeHedgedPair {
+		var sharedFallback string
+		switch {
+		case shared(func(l account.PostLeg) string { return l.EventID }) != "":
+			sharedFallback = "EVENT:" + shared(func(l account.PostLeg) string { return l.EventID })
+		case shared(func(l account.PostLeg) string { return l.GroupID }) != "":
+			sharedFallback = "BASKET:" + shared(func(l account.PostLeg) string { return l.GroupID })
+		}
+		if sharedFallback != "" {
+			for i := range legs {
+				if strings.TrimSpace(legs[i].Underlying) == "" {
+					legs[i].Underlying = sharedFallback
+				}
+			}
+		}
+	}
+	for i := range legs {
+		if u := unitFor(legs[i]); u != "" {
+			legs[i].ExposureUnit = u
+		}
+	}
+}
+
+// exposureLegs collapses legs that are one exposure unit for the cap: repeated
+// BUY nodes on one market (YES and NO on a binary market are one underlying
+// exposure), and every leg of a verified complete-set basket or hedged pair
+// per event. The class gate still sees every leg, because a cheap NO that
+// raced an expensive YES on the same market must not disappear before it is
+// classified.
 func exposureLegs(legs []account.PostLeg) []account.PostLeg {
+	keys := account.ExposureUnits(legs)
 	seen := map[string]bool{}
 	out := make([]account.PostLeg, 0, len(legs))
-	for _, l := range legs {
-		id := strings.TrimSpace(l.MarketID)
-		if id == "" {
-			id = strings.TrimSpace(l.TokenID)
-		}
-		if id != "" {
-			key := l.Venue + "|" + id
+	for i, l := range legs {
+		key := keys[i]
+		if key != "" {
 			if seen[key] {
 				continue
 			}

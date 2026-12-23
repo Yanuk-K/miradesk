@@ -76,6 +76,11 @@ func Open(dir string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// DB exposes the underlying SQLite handle so packages that keep their own
+// tables in the same file (the edge ledger) can migrate and query them. The
+// caller must not close it; Close closes the store.
+func (s *Store) DB() *sql.DB { return s.db }
+
 func NewID(prefix string) string {
 	return prefix + "_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 }

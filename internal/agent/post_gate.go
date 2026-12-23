@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/Yanuk-K/miradesk/internal/account"
@@ -31,7 +32,7 @@ func (g *PostGateResult) Refusal() map[string]any {
 	switch g.Gate {
 	case "exposure":
 		out["exposure"] = g.Exposure
-	case "take_profit_required":
+	case "take_profit_required", "preflight_failed":
 		out["preflight"] = preflightBrief(g.Preflight)
 	default:
 		if g.Policy != nil {
@@ -49,9 +50,16 @@ func (a *Agent) gateCall(ctx context.Context) *Call {
 }
 
 // CheckPostGates runs the hard desk gates in the same order as
-// miramarket_push: exposure, pre-flight's mandatory take-profit check, then
-// the class-calibration policy. A failure is a refusal before POST.
-func (a *Agent) CheckPostGates(ctx context.Context, s *strategy.Strategy, labels map[string]string, name string) *PostGateResult {
+// miramarket_push: exposure, pre-flight's mandatory take-profit check, the
+// class-calibration policy, and (for demo posts) any remaining pre-flight
+// failure. A failure is a refusal before POST.
+//
+// Demo posts pass EnforceShape to pre-flight and block on ANY preflight.Fail
+// (shape, cost, minimum, already_true, closed market, ...), not only a missing
+// take-profit. Non-demo posts keep the existing live-draft behaviour: only a
+// missing take-profit refuses outright, while other pre-flight failures let
+// miramarket_push import a draft instead of starting a live run.
+func (a *Agent) CheckPostGates(ctx context.Context, s *strategy.Strategy, labels map[string]string, name string, demo ...bool) *PostGateResult {
 	c := a.gateCall(ctx)
 	exp, legs := postExposure(c, s, labels)
 	g := &PostGateResult{Exposure: exp}
@@ -62,20 +70,27 @@ func (a *Agent) CheckPostGates(ctx context.Context, s *strategy.Strategy, labels
 	if name == "" {
 		name = s.StrategyID
 	}
-	pre := preflight.Run(ctx, s, name, labels, preflight.Inputs{Markets: a.d.Markets, Fees: c.feeFunc()})
+	isDemo := s.IsDemo || len(demo) > 0 && demo[0]
+	pre := preflight.Run(ctx, s, name, labels, preflight.Inputs{Markets: a.d.Markets, Fees: c.feeFunc(), EnforceShape: isDemo})
 	g.Preflight = pre
 	legName := map[string]string{}
 	for _, l := range pre.Legs {
 		legName[l.Node] = l.Label
 	}
+	var otherFails []preflight.Check
 	for _, chk := range pre.Checks {
-		if chk.Level == preflight.Fail && chk.Code == "no_take_profit" {
+		if chk.Level != preflight.Fail {
+			continue
+		}
+		if chk.Code == "no_take_profit" {
 			n := legName[chk.Node]
 			if n == "" {
 				n = chk.Node
 			}
 			g.MissingTakeProfit = append(g.MissingTakeProfit, n)
+			continue
 		}
+		otherFails = append(otherFails, chk)
 	}
 	if len(g.MissingTakeProfit) > 0 {
 		g.Allowed, g.Gate = false, "take_profit_required"
@@ -87,6 +102,26 @@ func (a *Agent) CheckPostGates(ctx context.Context, s *strategy.Strategy, labels
 	g.Policy = &pol
 	if !pol.Allowed {
 		g.Allowed, g.Gate, g.Reason = false, pol.Gate, pol.Reason
+		return g
+	}
+	if isDemo && len(otherFails) > 0 {
+		parts := make([]string, 0, len(otherFails))
+		for _, chk := range otherFails {
+			n := legName[chk.Node]
+			if n == "" {
+				n = chk.Node
+			}
+			part := chk.Code + ": " + chk.Title
+			if n != "" {
+				part = n + " — " + part
+			}
+			if strings.TrimSpace(chk.Detail) != "" {
+				part += " (" + strings.TrimSpace(chk.Detail) + ")"
+			}
+			parts = append(parts, part)
+		}
+		g.Allowed, g.Gate = false, "preflight_failed"
+		g.Reason = fmt.Sprintf("Pre-flight failed with %d blocking issue(s): %s", len(otherFails), strings.Join(parts, "; "))
 		return g
 	}
 	g.Allowed = true
@@ -113,7 +148,7 @@ func (a *Agent) PostGated(ctx context.Context, raw []byte, name string, labels m
 	if labels == nil {
 		labels = a.StrategyLabels(ctx, s)
 	}
-	g := a.CheckPostGates(ctx, s, labels, name)
+	g := a.CheckPostGates(ctx, s, labels, name, demo || s.IsDemo)
 	if !g.Allowed {
 		out := miramarket.Envelope{"ok": false, "command": "post"}
 		for k, v := range g.Refusal() {

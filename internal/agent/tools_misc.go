@@ -411,9 +411,9 @@ func miramarketPush(c *Call, args json.RawMessage) (any, error) {
 	// no unclassifiable underlying), the mandatory take-profit check, and the
 	// class-calibration policy. A refusal is structured so the caller can
 	// journal why, and it never becomes a generic error or a silent skip.
-	gate := c.A.CheckPostGates(c.Ctx, ss.s, ss.labels, ss.row.Name)
+	gate := c.A.CheckPostGates(c.Ctx, ss.s, ss.labels, ss.row.Name, ss.s.IsDemo)
 	if !gate.Allowed {
-		if gate.Gate == "take_profit_required" {
+		if gate.Gate == "take_profit_required" || gate.Gate == "preflight_failed" {
 			emitPreflight(c, gate.Preflight)
 		}
 		return gate.Refusal(), nil

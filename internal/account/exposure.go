@@ -131,6 +131,12 @@ type PostLeg struct {
 	UMAStatus        string `json:"uma_status,omitempty"`
 	UMAProposedIndex int    `json:"uma_proposed_index"`
 
+	// ExposureUnit marks legs that are one exposure unit together: a verified
+	// complete-set basket or hedged pair counts once per event, not once per
+	// leg. CheckPost and the agent's exposureLegs use it to collapse a 6-rung
+	// ladder instead of refusing it at the >2-leg cap.
+	ExposureUnit string `json:"exposure_unit,omitempty"`
+
 	// MetaErr is a lookup failure the policy must treat as "class check
 	// unavailable", never as "not short-dated".
 	MetaErr string `json:"meta_error,omitempty"`
@@ -159,6 +165,94 @@ type PostDecision struct {
 	Legs         []PostLegDecision `json:"legs,omitempty"`
 }
 
+// ExposureUnits returns the exposure-unit key of each leg. Legs sharing a
+// non-empty key are one position for the exposure cap: a verified complete-set
+// basket (all legs held to resolution in one event/group) or a hedged pair is
+// one unit per event, not one per leg. A leg with no identity has an empty key
+// and is counted on its own, as before.
+func ExposureUnits(legs []PostLeg) []string {
+	out := make([]string, len(legs))
+	for i := range legs {
+		if u := strings.TrimSpace(legs[i].ExposureUnit); u != "" {
+			out[i] = u
+		}
+	}
+	held := func(l PostLeg) bool { return l.HoldToResolution || l.Basket }
+
+	// Held baskets: all legs of one SPLIT_100 basket carried to resolution in
+	// one event are one unit. The event key is what collapses a 6-rung CPI
+	// ladder that would otherwise trip the >2-leg cap.
+	eventCount := map[string]int{}
+	groupMembers := map[string][]int{}
+	for i, l := range legs {
+		if out[i] != "" || !isPolymarketLeg(l) || !held(l) {
+			continue
+		}
+		if ev := strings.TrimSpace(l.EventID); ev != "" {
+			eventCount["polymarket|event:"+ev]++
+		}
+		if g := strings.TrimSpace(l.GroupID); g != "" {
+			groupMembers[g] = append(groupMembers[g], i)
+		}
+	}
+	groupUnit := map[string]string{}
+	for g, idxs := range groupMembers {
+		if len(idxs) < 2 {
+			continue
+		}
+		ev := strings.TrimSpace(legs[idxs[0]].EventID)
+		same := true
+		for _, i := range idxs[1:] {
+			if strings.TrimSpace(legs[i].EventID) != ev {
+				same = false
+				break
+			}
+		}
+		if !same {
+			continue // a split touching several events is not one basket
+		}
+		if ev != "" {
+			groupUnit[g] = "polymarket|event:" + ev
+		} else {
+			groupUnit[g] = "polymarket|group:" + g
+		}
+	}
+	for i, l := range legs {
+		if out[i] != "" || !isPolymarketLeg(l) || !held(l) {
+			continue
+		}
+		if g := strings.TrimSpace(l.GroupID); g != "" {
+			if u := groupUnit[g]; u != "" {
+				out[i] = u
+				continue
+			}
+		}
+		if ev := strings.TrimSpace(l.EventID); ev != "" && eventCount["polymarket|event:"+ev] >= 2 {
+			out[i] = "polymarket|event:" + ev
+		}
+	}
+
+	// Same market/venue is one underlying exposure even without basket
+	// metadata (YES and NO on one market, duplicate legs, or a hedged pair).
+	for i, l := range legs {
+		if out[i] != "" {
+			continue
+		}
+		venue := strings.ToLower(strings.TrimSpace(l.Venue))
+		if venue == "" {
+			venue = "polymarket"
+		}
+		id := strings.TrimSpace(l.MarketID)
+		if id == "" {
+			id = strings.TrimSpace(l.TokenID)
+		}
+		if id != "" {
+			out[i] = venue + "|market:" + id
+		}
+	}
+	return out
+}
+
 // CheckPost applies both desk rules to every leg of a would-be post, against
 // the open book and against the post's own earlier legs:
 //
@@ -167,6 +261,9 @@ type PostDecision struct {
 //     week), the shape that produced five BTC NOs in one night;
 //   - an unclassifiable underlying is refused with its reason, never counted
 //     as unique.
+//
+// A verified complete-set basket or hedged pair counts as ONE unit per event
+// (see ExposureUnits), so a 6-rung sum-to-one basket is one wager, not six.
 //
 // The first refusal makes the whole post not allowed; every leg still gets a
 // decision, so a caller can see which leg tripped the rule.
@@ -193,9 +290,31 @@ func CheckPost(open []Position, legs []PostLeg) PostDecision {
 		d.Note = fmt.Sprintf("%d open position(s) have no derivable underlying and are not counted", unknown)
 	}
 
-	for _, leg := range legs {
+	type unitState struct {
+		allowed    bool
+		reason     string
+		underlying string
+		family     string
+	}
+	units := ExposureUnits(legs)
+	seenUnits := map[string]unitState{}
+
+	for i, leg := range legs {
 		ld := PostLegDecision{Market: leg.Market, Underlying: leg.Underlying, Allowed: true}
 		ld.ExpiryFamily = ExpiryFamily(leg.Underlying, leg.EndDate)
+		unit := units[i]
+		if unit != "" {
+			if st, ok := seenUnits[unit]; ok {
+				ld.Allowed = st.allowed
+				ld.Underlying = st.underlying
+				ld.ExpiryFamily = st.family
+				if !st.allowed {
+					ld.Reason = st.reason
+				}
+				d.Legs = append(d.Legs, ld)
+				continue
+			}
+		}
 		switch {
 		case leg.Underlying == "":
 			ld.Allowed = false
@@ -212,7 +331,11 @@ func CheckPost(open []Position, legs []PostLeg) PostDecision {
 			if ld.ExpiryFamily != "" {
 				families[ld.ExpiryFamily] = true
 			}
-		} else if d.Allowed {
+		}
+		if unit != "" {
+			seenUnits[unit] = unitState{allowed: ld.Allowed, reason: ld.Reason, underlying: ld.Underlying, family: ld.ExpiryFamily}
+		}
+		if !ld.Allowed && d.Allowed {
 			d.Allowed, d.Reason, d.Underlying, d.ExpiryFamily = false, ld.Reason, leg.Underlying, ld.ExpiryFamily
 			d.Open = counts[leg.Underlying]
 		}
