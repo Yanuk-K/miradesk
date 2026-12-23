@@ -1,6 +1,7 @@
 package account
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -144,5 +145,66 @@ func TestFiveBTCLegsAcrossPosts(t *testing.T) {
 		if d.Allowed || !strings.Contains(d.Reason, "already at 2 open legs") {
 			t.Fatalf("leg %d should be refused: %+v", i+1, d)
 		}
+	}
+}
+
+func sixLegMacroBasket() []PostLeg {
+	end := "2026-12-15T23:59:00Z"
+	out := make([]PostLeg, 0, 6)
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("77%d", 100+i)
+		out = append(out, PostLeg{Market: "Will US CPI YoY be in rung?", MarketID: id, EventID: "900001",
+			GroupID: "g1", Outcome: "YES", TokenID: "y" + id, Venue: "polymarket",
+			Underlying: "CPI", EndDate: end, HoldToResolution: true})
+	}
+	return out
+}
+
+func TestSixLegArbBasketCountsAsOneExposureUnit(t *testing.T) {
+	legs := sixLegMacroBasket()
+	keys := ExposureUnits(legs)
+	for i, k := range keys {
+		if k != "polymarket|event:900001" {
+			t.Fatalf("leg %d unit=%q, want event unit", i, k)
+		}
+	}
+	d := CheckPost(nil, legs)
+	if !d.Allowed {
+		t.Fatalf("6-leg complete-set basket must be allowed as one unit: %+v", d)
+	}
+	if len(d.Legs) != 6 {
+		t.Fatalf("all legs still get a decision: %d", len(d.Legs))
+	}
+
+	// One existing CPI position in another expiry week + the 6-leg unit = 2
+	// units, allowed; counting legs individually would refuse at leg 2/3.
+	open1 := []Position{{Venue: "polymarket", Market: "Old CPI", Underlying: "CPI", Status: "open", EndDate: "2026-11-01T00:00:00Z"}}
+	if d := CheckPost(open1, legs); !d.Allowed {
+		t.Fatalf("one open CPI position + one basket unit must be allowed (cap 2): %+v", d)
+	}
+	// Two existing CPI positions already hit the cap, so the basket is refused.
+	open2 := append(open1, Position{Venue: "polymarket", Market: "Older CPI", Underlying: "CPI", Status: "open", EndDate: "2026-11-08T00:00:00Z"})
+	if d := CheckPost(open2, legs); d.Allowed || !strings.Contains(d.Reason, "already at 2 open legs") {
+		t.Fatalf("basket over the underlying cap must be refused: %+v", d)
+	}
+
+	// Without an event id a held SPLIT_100 group still collapses as one unit.
+	noEv := sixLegMacroBasket()
+	for i := range noEv {
+		noEv[i].EventID = ""
+	}
+	if d := CheckPost(nil, noEv); !d.Allowed {
+		t.Fatalf("group-only basket must still be one unit: %+v", d)
+	}
+
+	// The same six rungs with per-leg exits (directional_multi_rung, not a
+	// held complete-set basket) still trip the >2-leg / same-family block.
+	dir := sixLegMacroBasket()
+	for i := range dir {
+		dir[i].HoldToResolution = false
+		dir[i].GroupID = "g-dir"
+	}
+	if d := CheckPost(nil, dir); d.Allowed || !strings.Contains(d.Reason, "expiry family") {
+		t.Fatalf("directional multi-rung legs must still be refused: %+v", d)
 	}
 }

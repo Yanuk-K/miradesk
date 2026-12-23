@@ -3,6 +3,7 @@ package watchsync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/Yanuk-K/miradesk/internal/thesis"
@@ -93,5 +94,44 @@ func TestAssetsCap(t *testing.T) {
 	}
 	if got := Assets(ts, 0); len(got) != 4 {
 		t.Fatalf("uncapped = %v", got)
+	}
+}
+
+func TestCandidatesComeFirstAndCapAtForty(t *testing.T) {
+	eng := &fakeEngine{ret: 1}
+	// Many old thesis tokens; candidates must take the first slots and the
+	// list must stop at DefaultMaxAssets = 40.
+	var old []string
+	for i := 0; i < 60; i++ {
+		old = append(old, fmt.Sprintf("old-%02d", i))
+	}
+	th := &fakeTheses{list: []thesis.Thesis{{Status: "forecast", TokenIDs: old}}}
+	r := &Runner{Theses: th, Engine: eng}
+	r.SetCandidates([]string{"cand-a", "cand-b", "cand-a", ""})
+	if _, err := r.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(eng.gotIDs) != DefaultMaxAssets || DefaultMaxAssets != 40 {
+		t.Fatalf("watch list len=%d, want %d", len(eng.gotIDs), DefaultMaxAssets)
+	}
+	if eng.gotIDs[0] != "cand-a" || eng.gotIDs[1] != "cand-b" || eng.gotIDs[2] != "old-00" {
+		t.Fatalf("candidates must lead the list, deduped: %v", eng.gotIDs[:4])
+	}
+	// Explicit lower MaxAssets is honoured; 0 falls back to the cap.
+	r2 := &Runner{Theses: th, Engine: &fakeEngine{}, MaxAssets: 3}
+	r2.SetCandidates([]string{"x", "y"})
+	if _, err := r2.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := r2.Engine.(*fakeEngine).gotIDs; len(got) != 3 || got[0] != "x" || got[1] != "y" {
+		t.Fatalf("MaxAssets=3 = %v", got)
+	}
+}
+
+func TestNoCandidatesKeepsThesisOrder(t *testing.T) {
+	ts := []thesis.Thesis{{TokenIDs: []string{"a", "b"}}}
+	got := AssetsWithCandidates(ts, nil, 40)
+	if len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("thesis fallback = %v", got)
 	}
 }

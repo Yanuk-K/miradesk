@@ -55,6 +55,10 @@ type gammaEvent struct {
 		Label string `json:"label"`
 		Slug  string `json:"slug"`
 	} `json:"tags"`
+	Series []struct {
+		Slug  string `json:"slug"`
+		Title string `json:"title"`
+	} `json:"series"`
 }
 
 type gammaMarket struct {
@@ -447,6 +451,7 @@ type Event struct {
 	NegRisk   bool     `json:"neg_risk"`  // markets are mutually exclusive
 	Augmented bool     `json:"augmented"` // …but not exhaustive
 	Tags      []string `json:"tags"`
+	Series    []string `json:"series,omitempty"` // Gamma series slugs/titles (e.g. core-cpi-mom)
 	Volume24h float64  `json:"volume_24h"`
 	Liquidity float64  `json:"liquidity"`
 	Markets   []Market `json:"markets"`
@@ -475,6 +480,14 @@ func (c *Client) Events(ctx context.Context, limit int) ([]Event, error) {
 			for _, t := range ev.Tags {
 				e.Tags = append(e.Tags, t.Slug)
 			}
+			for _, sr := range ev.Series {
+				if sr.Slug != "" {
+					e.Series = append(e.Series, sr.Slug)
+				}
+				if sr.Title != "" {
+					e.Series = append(e.Series, sr.Title)
+				}
+			}
 			for _, m := range ev.Markets {
 				e.Markets = append(e.Markets, normalize(m, ev))
 			}
@@ -482,6 +495,78 @@ func (c *Client) Events(ctx context.Context, limit int) ([]Event, error) {
 		}
 		if len(evs) < 100 {
 			break
+		}
+	}
+	return out, nil
+}
+
+// EventQuery selects a bounded slice of Gamma events without scanning the
+// whole universe: tag-scoped pages filtered by keywords over title, slug, tags
+// and series. Empty TagIDs defaults to economy + finance.
+type EventQuery struct {
+	TagIDs   []int
+	Keywords []string
+	Exclude  []string
+	Limit    int // per tag page, default 100
+}
+
+// TargetedEvents lists open events under the configured tags/series and keeps
+// only those matching at least one keyword (all when Keywords is empty). It is
+// the deterministic edge scanner's entry point: targeted macro ladders, not
+// the whole top-volume board.
+func (c *Client) TargetedEvents(ctx context.Context, q EventQuery) ([]Event, error) {
+	if len(q.TagIDs) == 0 {
+		q.TagIDs = []int{Categories["economy"], Categories["finance"]}
+	}
+	if q.Limit <= 0 || q.Limit > 100 {
+		q.Limit = 100
+	}
+	matchAny := func(hay string, pats []string) bool {
+		hay = strings.ToLower(hay)
+		for _, p := range pats {
+			if p = strings.ToLower(strings.TrimSpace(p)); p != "" && strings.Contains(hay, p) {
+				return true
+			}
+		}
+		return false
+	}
+	seen := map[string]bool{}
+	out := []Event{}
+	for _, tagID := range q.TagIDs {
+		query := url.Values{"active": {"true"}, "closed": {"false"}, "order": {"volume24hr"}, "ascending": {"false"},
+			"limit": {strconv.Itoa(q.Limit)}, "tag_id": {strconv.Itoa(tagID)}}
+		var evs []gammaEvent
+		if err := c.gamma(ctx, "/events", query, 2*time.Minute, &evs); err != nil {
+			return nil, fmt.Errorf("targeted events tag %d: %w", tagID, err)
+		}
+		for i := range evs {
+			ev := &evs[i]
+			if seen[ev.ID] {
+				continue
+			}
+			tags := make([]string, 0, len(ev.Tags))
+			for _, t := range ev.Tags {
+				tags = append(tags, t.Slug)
+			}
+			series := make([]string, 0, len(ev.Series)*2)
+			for _, sr := range ev.Series {
+				series = append(series, sr.Slug, sr.Title)
+			}
+			hay := ev.Title + " " + ev.Slug + " " + strings.Join(tags, " ") + " " + strings.Join(series, " ")
+			if len(q.Keywords) > 0 && !matchAny(hay, q.Keywords) {
+				continue
+			}
+			if len(q.Exclude) > 0 && matchAny(hay, q.Exclude) {
+				continue
+			}
+			seen[ev.ID] = true
+			e := Event{ID: ev.ID, Title: ev.Title, Slug: ev.Slug, EndDate: ev.EndDate, NegRisk: ev.NegRisk, Augmented: ev.Augmented,
+				Volume24h: ev.Volume24.F(), Liquidity: ev.Liquid.F(), URL: "https://polymarket.com/event/" + ev.Slug,
+				Tags: tags, Series: series}
+			for _, m := range ev.Markets {
+				e.Markets = append(e.Markets, normalize(m, ev))
+			}
+			out = append(out, e)
 		}
 	}
 	return out, nil

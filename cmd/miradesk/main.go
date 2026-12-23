@@ -77,6 +77,7 @@ type app struct {
 	fred    *fred.Client
 	sec     *sec.Client
 	rel     *relations.Service
+	watch   *watchsync.Runner
 	agent   *agent.Agent
 }
 
@@ -136,7 +137,8 @@ func build(cfg config.Config) (*app, error) {
 		Widgets: agent.WidgetInfos((&widgets.Server{}).Catalog(), func(e widgets.CatalogEntry) agent.WidgetInfo {
 			return agent.WidgetInfo{ID: e.ID, Name: e.Name, Desc: e.Description, W: e.W, H: e.H, Params: e.Params}
 		})})
-	return &app{cfg: cfg, store: st, llm: lc, markets: mk, res: rh, scorer: scorer, mm: mm, runs: book, acct: acct, theses: theses, monitor: monitor, opps: oppRepo, oppScan: oppScan, cal: cal, kalshi: kc, links: labeler, fred: fc, sec: sc, rel: relSvc, agent: ag}, nil
+	watch := &watchsync.Runner{Theses: theses, Engine: mm, Every: 10 * time.Minute, MaxAssets: watchsync.DefaultMaxAssets}
+	return &app{cfg: cfg, store: st, llm: lc, markets: mk, res: rh, scorer: scorer, mm: mm, runs: book, acct: acct, theses: theses, monitor: monitor, opps: oppRepo, oppScan: oppScan, cal: cal, kalshi: kc, links: labeler, fred: fc, sec: sc, rel: relSvc, watch: watch, agent: ag}, nil
 }
 
 func main() {
@@ -176,6 +178,8 @@ func main() {
 		err = a.relationsCmd(ctx, args)
 	case "xvenue":
 		err = a.xvenueCmd(ctx, args)
+	case "edge":
+		err = a.edgeCmd(ctx, args)
 	case "tools":
 		for _, t := range a.agent.Tools() {
 			fmt.Printf("%-24s %s\n", t.Name, firstSentence(t.Description))
@@ -214,6 +218,12 @@ miradesk — the Miramarket research desk
                                      bound violations after fees (not arbitrage; Kalshi is read-only)
   miradesk mcp                       MCP server on stdio (Claude Desktop/Code, Cursor, …);
                                      over HTTP it is served at /mcp by "miradesk serve"
+  miradesk edge scan [--min-net-usd N] [--min-net-pct P] [--min-apr-pct A]
+                      [--unit-usd U] [--maker] [--target name] [--no-ledger]
+                                     read-only deterministic macro-ladder arb scan (JSON lines)
+  miradesk edge smoke [--live]       offline fixture check, plus live read-only scan with --live
+  miradesk edge report [--json] [--limit N]
+                                     summarise the deterministic edge ledger
   miradesk tools                     list agent tools
 
 Configuration is read from the environment / .env (see .env.example).
@@ -226,10 +236,10 @@ func (a *app) serve(ctx context.Context) error {
 	go (&scanner.Scanner{Store: a.store, Research: a.res, Scorer: a.scorer, Every: a.cfg.WatchInterval}).Run(ctx)
 	go a.monitor.Run(ctx) // theses: resolution scoring, invalidations, catalysts
 	go a.oppScan.Run(ctx) // opportunity inbox
-	// Keep a self-hosted engine subscribed to the markets the open theses
-	// track: otherwise a desk that is only researching leaves its feeds with
-	// nothing to watch and its tick archive empty.
-	go (&watchsync.Runner{Theses: a.theses, Engine: a.mm, Every: 10 * time.Minute}).Run(ctx)
+	// Keep a self-hosted engine subscribed to the active edge candidates and
+	// open theses, capped at watchsync.DefaultMaxAssets so stale tokens do not
+	// crowd out the ladder rungs the edge scanner is watching.
+	go a.watch.Run(ctx)
 	go func() {
 		<-ctx.Done()
 		sh, cancel := context.WithTimeout(context.Background(), 5*time.Second)
