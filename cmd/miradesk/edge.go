@@ -94,6 +94,7 @@ func (a *app) edgeScanCmd(ctx context.Context, args []string) error {
 	var ef edgeFlags
 	ef.bind(fs)
 	noLedger := fs.Bool("no-ledger", false, "do not write the ledger")
+	post := fs.Bool("post", false, "post qualifying baskets through the gated demo path (needs kill_switch false and demo_post_mode autonomous in STATE.md)")
 	_ = fs.Parse(args)
 	if a.markets == nil || a.markets.PM == nil {
 		return errors.New("edge scan: Polymarket client is not configured")
@@ -131,8 +132,39 @@ func (a *app) edgeScanCmd(ctx context.Context, args []string) error {
 		for _, w := range comp.Warnings {
 			fmt.Fprintf(os.Stderr, "edge scan: warning %s: %s\n", opp.ID, w)
 		}
+		action, status, runID := edge.ActionShadow, "open", ""
+		if *post {
+			if why := edgePostingAllowed(); why != "" {
+				fmt.Fprintf(os.Stderr, "edge scan: not posting %s: %s\n", opp.ID, why)
+			} else if a.agent == nil {
+				fmt.Fprintf(os.Stderr, "edge scan: not posting %s: agent not configured\n", opp.ID)
+			} else {
+				raw, merr := json.Marshal(comp.Strategy)
+				if merr != nil {
+					fmt.Fprintf(os.Stderr, "edge scan: not posting %s: %v\n", opp.ID, merr)
+				} else {
+					name := "edge-" + strings.ToLower(opp.Kind) + "-" + opp.EventID
+					env, perr := a.agent.PostGated(ctx, raw, name, nil, true, true)
+					switch {
+					case perr != nil:
+						fmt.Fprintf(os.Stderr, "edge scan: post error %s: %v\n", opp.ID, perr)
+					case env["posted"] == true:
+						action, status = "posted", "running"
+						if sid, ok := env["strategyId"].(string); ok && sid != "" {
+							strategyID = sid
+						}
+						if rid, ok := env["runId"].(string); ok {
+							runID = rid
+						}
+						fmt.Fprintf(os.Stderr, "edge scan: posted %s strategy=%s run=%s\n", opp.ID, strategyID, runID)
+					default:
+						fmt.Fprintf(os.Stderr, "edge scan: post refused %s: gate=%v reason=%v\n", opp.ID, env["gate"], env["reason"])
+					}
+				}
+			}
+		}
 		if ledger != nil {
-			rec := edge.RecordFromOpportunity(opp, now, edge.ActionShadow, strategyID, "", "open")
+			rec := edge.RecordFromOpportunity(opp, now, action, strategyID, runID, status)
 			oppID, lerr := ledger.LogOpportunity(ctx, rec)
 			if lerr != nil {
 				return lerr
@@ -141,7 +173,7 @@ func (a *app) edgeScanCmd(ctx context.Context, args []string) error {
 			if _, lerr = ledger.LogTrade(ctx, edge.TradeRecord{OpportunityID: oppID, TS: now.Unix(), Kind: opp.Kind,
 				EventID: opp.EventID, LegsJSON: legs, Sets: opp.Sets, CostUSD: opp.CostUSD, FeeUSD: opp.TotalFeeUSD,
 				FeeSource: opp.FeeSource, ExpectedPayoutUSD: opp.GrossPayoutUSD, NetEVUSD: opp.NetEVUSD, APR: opp.APR,
-				Action: edge.ActionShadow, StrategyID: strategyID, Status: "open", OpenedAt: now.Unix()}); lerr != nil {
+				Action: action, StrategyID: strategyID, RunID: runID, Status: status, OpenedAt: now.Unix()}); lerr != nil {
 				return lerr
 			}
 		}
@@ -280,4 +312,36 @@ func (a *app) edgeReportCmd(ctx context.Context, args []string) error {
 			r.NetEVUSD, r.APR, r.Action, r.Status)
 	}
 	return nil
+}
+
+// edgePostingAllowed reads the lab's human switches (STATE.md) so the
+// deterministic scanner cannot post while the desk is stopped or supervised.
+// MIRALAB_STATE overrides the path (tests).
+func edgePostingAllowed() string {
+	path := os.Getenv("MIRALAB_STATE")
+	if path == "" {
+		home, _ := os.UserHomeDir()
+		path = home + "/Documents/deepseek-harness/default-workspace/mira-lab/STATE.md"
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "cannot read STATE.md: " + err.Error()
+	}
+	var kill, mode string
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, "kill_switch:"); ok {
+			kill = strings.TrimSpace(strings.SplitN(v, "#", 2)[0])
+		}
+		if v, ok := strings.CutPrefix(line, "demo_post_mode:"); ok {
+			mode = strings.TrimSpace(strings.SplitN(v, "#", 2)[0])
+		}
+	}
+	if kill != "false" {
+		return "kill_switch is " + kill
+	}
+	if mode != "autonomous" {
+		return "demo_post_mode is " + mode
+	}
+	return ""
 }
