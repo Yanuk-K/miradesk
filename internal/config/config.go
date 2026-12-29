@@ -57,6 +57,10 @@ type Config struct {
 	MiramarketSelfHostURL   string
 	MiramarketSelfHostToken string
 
+	// BaseRPCURL is the Base JSON-RPC endpoint used for size-aware Aerodrome
+	// token quotes in the carry desk (public endpoint by default).
+	BaseRPCURL string
+
 	// TypeSafe System One (Jev) for typed intent/argument judgments
 	TypesafeKey   string
 	TypesafeModel string
@@ -116,6 +120,8 @@ func Load() Config {
 
 		MiramarketSelfHostURL:   strings.TrimRight(env("MIRAMARKET_SELFHOST_URL", ""), "/"),
 		MiramarketSelfHostToken: env("MIRAMARKET_SELFHOST_TOKEN", ""),
+
+		BaseRPCURL: env("BASE_RPC_URL", "https://mainnet.base.org"),
 
 		BankrollUSD: envFloat("MMR_BANKROLL_USD", 250),
 
