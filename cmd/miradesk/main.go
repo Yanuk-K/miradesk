@@ -224,6 +224,17 @@ miradesk — the Miramarket research desk
   miradesk edge smoke [--live]       offline fixture check, plus live read-only scan with --live
   miradesk edge report [--json] [--limit N]
                                      summarise the deterministic edge ledger
+  miradesk edge carry snapshot [--symbols NVDA,GOOGL,MU|all] [--notional 500] [--db data/carry_ledger_v2.db]
+                      [--depth-cap-bps 100] [--depth-max-usd 1000000] [--no-depth] [--json]
+                                     measure the Base token round trip + depth on-chain and snapshot it
+  miradesk edge carry report [--db ...] [--hold-days 30] [--json|--csv]
+                                     net-carry report using measured token cost (no 10bps assumption)
+  miradesk edge carry scan [--live] [--db ...] [--symbols ...] [--entry-funding-apr 5] [--json|--csv|--text]
+                                     deterministic entry-rule scanner (no LLM, no live orders)
+  miradesk edge carry post [--dry-run] [--symbols ...] [--notional 500] [--max-posts 1] [--json]
+                                     paper-post eligible pairs through the gated demo path only
+  miradesk edge carry backtest [--symbols NVDA,GOOGL,MU] [--entry-funding-apr 5] ... [--proxy] [--json|--csv]
+                                     historical carry backtest, costs, metrics, stability, capacity
   miradesk tools                     list agent tools
 
 Configuration is read from the environment / .env (see .env.example).

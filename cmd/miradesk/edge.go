@@ -19,7 +19,7 @@ import (
 // the SQLite ledger). It never auto-posts and is not wired into the cron loop.
 func (a *app) edgeCmd(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: miradesk edge scan|smoke|report [flags]")
+		return errors.New("usage: miradesk edge scan|smoke|report|carry [flags]")
 	}
 	switch args[0] {
 	case "scan":
@@ -28,11 +28,13 @@ func (a *app) edgeCmd(ctx context.Context, args []string) error {
 		return a.edgeSmokeCmd(ctx, args[1:])
 	case "report":
 		return a.edgeReportCmd(ctx, args[1:])
+	case "carry":
+		return a.carryCmd(ctx, args[1:])
 	case "help", "-h", "--help":
-		fmt.Println("usage: miradesk edge scan|smoke|report [flags]")
+		fmt.Println("usage: miradesk edge scan|smoke|report|carry [flags]")
 		return nil
 	default:
-		return fmt.Errorf("unknown edge subcommand %q (use scan, smoke or report)", args[0])
+		return fmt.Errorf("unknown edge subcommand %q (use scan, smoke, report or carry)", args[0])
 	}
 }
 

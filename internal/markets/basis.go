@@ -17,24 +17,25 @@ import (
 // listed equity. The perp trades 24/7, so while the exchange is closed its
 // gap to the last close is where the stock is being priced for the open.
 type BasisRow struct {
-	Symbol        string   `json:"symbol"` // the listed ticker (NVDA)
-	Name          string   `json:"name,omitempty"`
-	Token         string   `json:"token,omitempty"` // NVDAc
-	TokenPrice    float64  `json:"token_price,omitempty"`
-	OraclePrice   float64  `json:"oracle_price,omitempty"`
-	OracleAgeH    float64  `json:"oracle_age_h,omitempty"`
-	Perp          string   `json:"perp,omitempty"` // xyz:NVDA
-	PerpMark      float64  `json:"perp_mark,omitempty"`
-	FundingAPR    float64  `json:"perp_funding_apr_pct,omitempty"`
-	PerpVolumeUSD float64  `json:"perp_volume_24h_usd,omitempty"`
-	PerpOIUSD     float64  `json:"perp_open_interest_usd,omitempty"`
-	Equity        float64  `json:"equity_last,omitempty"` // last regular-session price
-	EquityTime    string   `json:"equity_time,omitempty"`
-	Session       string   `json:"session"`                      // open | closed
-	PerpVsEquity  *float64 `json:"perp_vs_equity_pct,omitempty"` // the implied opening gap while closed
-	TokenVsPerp   *float64 `json:"token_vs_perp_bps,omitempty"`
-	TokenVsEquity *float64 `json:"token_vs_equity_pct,omitempty"`
-	Note          string   `json:"note,omitempty"`
+	Symbol         string   `json:"symbol"` // the listed ticker (NVDA)
+	Name           string   `json:"name,omitempty"`
+	Token          string   `json:"token,omitempty"` // NVDAc
+	TokenPrice     float64  `json:"token_price,omitempty"`
+	OraclePrice    float64  `json:"oracle_price,omitempty"`
+	OracleAgeH     float64  `json:"oracle_age_h,omitempty"`
+	PoolPremiumBps float64  `json:"pool_premium_bps,omitempty"`
+	Perp           string   `json:"perp,omitempty"` // xyz:NVDA
+	PerpMark       float64  `json:"perp_mark,omitempty"`
+	FundingAPR     float64  `json:"perp_funding_apr_pct,omitempty"`
+	PerpVolumeUSD  float64  `json:"perp_volume_24h_usd,omitempty"`
+	PerpOIUSD      float64  `json:"perp_open_interest_usd,omitempty"`
+	Equity         float64  `json:"equity_last,omitempty"` // last regular-session price
+	EquityTime     string   `json:"equity_time,omitempty"`
+	Session        string   `json:"session"`                      // open | closed
+	PerpVsEquity   *float64 `json:"perp_vs_equity_pct,omitempty"` // the implied opening gap while closed
+	TokenVsPerp    *float64 `json:"token_vs_perp_bps,omitempty"`
+	TokenVsEquity  *float64 `json:"token_vs_equity_pct,omitempty"`
+	Note           string   `json:"note,omitempty"`
 }
 
 type BasisOptions struct {
@@ -116,6 +117,7 @@ func (h *Hub) StockBasis(ctx context.Context, o BasisOptions, now time.Time) ([]
 			r.Token, r.Name = q.Symbol, q.Name
 			r.TokenPrice, r.OraclePrice = q.TokenPrice, q.OraclePrice
 			r.OracleAgeH = round2(float64(q.OracleAgeSeconds) / 3600)
+			r.PoolPremiumBps = q.PoolPremiumBps
 		}
 		if p, ok := best[r.Symbol]; ok {
 			r.Perp, r.PerpMark, r.FundingAPR = p.Coin, p.MarkPx, p.FundingAPR

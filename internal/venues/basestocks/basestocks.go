@@ -32,23 +32,28 @@ type Token struct {
 	Feed       string `json:"chainlink_feed,omitempty"`
 }
 
-// Catalog mirrors packages/shared/src/basestocks/tokens.ts in the Miramarket repo.
+// Catalog is the tokenized-stock registry. The token addresses and Chainlink
+// feeds mirror packages/shared/src/basestocks/tokens.ts in the Miramarket repo;
+// Pool is the current Aerodrome Slipstream USDC pool from Miramarket's public
+// /api/base-stocks (updated 2026-12-29; the older 0x853F/0x... catalog pools
+// were superseded). Quotes() also overrides Pool with the live API's
+// poolAddress so a pool migration does not require a code change.
 var Catalog = []Token{
-	{"AAPLc", "AAPL", "Apple Inc.", "0xb200000000000000000000C2e324d24d7eEcd1fb", "0xA3b1E3f9747065e2073722Ff4c9027d3eA4994F0", "0x787f13dEa48Db0897CbCDD985de77809D837F988"},
-	{"AMZNc", "AMZN", "Amazon.com Inc.", "0xb200000000000000000000d9192b6B456483C2E8", "0xd03Bc8C7F2FAedCe2aac81bF0444AEA08Ea06E9b", "0x06A8E4b3aBB3B7543d8396FB2B763d22820cB295"},
+	{"AAPLc", "AAPL", "Apple Inc.", "0xb200000000000000000000C2e324d24d7eEcd1fb", "0xF5FCB9CDAFcE67d50AfEf298F88E709d2B946BA6", "0x787f13dEa48Db0897CbCDD985de77809D837F988"},
+	{"AMZNc", "AMZN", "Amazon.com Inc.", "0xb200000000000000000000d9192b6B456483C2E8", "0x532e0F46d1e528507FC9454d5847C231f23bDDf6", "0x06A8E4b3aBB3B7543d8396FB2B763d22820cB295"},
 	{"COINc", "COIN", "Coinbase Global Inc.", "0xb200000000000000000000c85a31389D71F3ecfb", "", "0x408e44f504A7371a345F03a73dDC96A4b48e8aa7"},
 	{"CRCLc", "CRCL", "Circle Internet Group Inc.", "0xB20000000000000000000019f6E7C675b73C2e4D", "", "0x0231cF2635D1E17bB5c2462cc7504Ba1fBd61f33"},
-	{"GOOGLc", "GOOGL", "Alphabet Inc.", "0xb2000000000000000000002D0BA3164cc74f58B7", "0xB1987CAD1682841b4b641d50E520777eC5Ab5542", "0x5bF49E0ffA937CE2FfF033c739aD7C634c4D34F2"},
+	{"GOOGLc", "GOOGL", "Alphabet Inc.", "0xb2000000000000000000002D0BA3164cc74f58B7", "0x16c70F04C3080a127486Cdf5a4C33c066bBF47C3", "0x5bF49E0ffA937CE2FfF033c739aD7C634c4D34F2"},
 	{"INTCc", "INTC", "Intel Corporation", "0xB2000000000000000000004AFF16039bA04bdFBc", "", "0xAB657C39bac0D5886250D70849e2E3E008F2EECB"},
-	{"METAc", "META", "Meta Platforms Inc.", "0xb2000000000000000000008bC8786B856E61707C", "0xEAF57753BC382E0324a1D43F72E7027705a2273E", "0x6526aE6797A76123638b863AeE4dD27Ba4E4b27D"},
-	{"MSFTc", "MSFT", "Microsoft Corporation", "0xB200000000000000000000Ab99cFa739E253872B", "0x7103eB3c9590d1281f7dc03b2A9EE27C39dF5D54", "0xeB10A6c9aa7E537aEd766C08c35Dae35B321b18c"},
-	{"MSTRc", "MSTR", "Strategy Inc.", "0xb2000000000000000000004884b426556b92883d", "0x8b27f626ab668197000BC722A1012022CAeD10E2", "0xB3cE282CD188b35DA0E38D8Bc7d58e33173D202a"},
-	{"MUc", "MU", "Micron Technology Inc.", "0xb200000000000000000000Fd2f87532B90095211", "0x17e1bEB2cD65493Da73ed4BbbC7BEcAAa0F91C73", ""},
-	{"NVDAc", "NVDA", "NVIDIA Corporation", "0xb20000000000000000000078ee7ce2fE4908108C", "0x853F5f1B92b16714Fe6CDA67CAad0856B83C7ab9", "0x04689a41629776563E6822F76f2e57D148d28513"},
-	{"PLTRc", "PLTR", "Palantir Technologies Inc.", "0xb2000000000000000000007d16372840dF4dAbbe", "0x650cc267AA248191978013d5Ae421e5Dc2A6e242", ""},
-	{"SNDKc", "SNDK", "Sandisk Corporation", "0xb200000000000000000000397293Cb8cda9a10c5", "0x5A8236f575471e7BfCA2C8462a200c28f737246E", "0x388b0dC46C0Fb05A74BeE0994fa5b02c6Fcca2eA"},
-	{"SPCXc", "SPCX", "Space Exploration Technologies Corp.", "0xb2000000000000000000007b9fcbd005511aCBd5", "0x0bf58fe0FAc935Ac69595c19B12Ba0d75E3F8c0E", "0x6A634B235903C4ad6376892180d6fF8612e3Fa68"},
-	{"TSLAc", "TSLA", "Tesla Inc.", "0xb2000000000000000000001e800a7f5189430cD0", "0x469337fDcc5E8f38e2E4B670B04F57865D13a7BB", "0xFaf869185383a24F8cb00e27BdA6b63B9905DCb4"},
+	{"METAc", "META", "Meta Platforms Inc.", "0xb2000000000000000000008bC8786B856E61707C", "0xd072410fa13D242e1d53721Bcf7AF02e3455DC96", "0x6526aE6797A76123638b863AeE4dD27Ba4E4b27D"},
+	{"MSFTc", "MSFT", "Microsoft Corporation", "0xB200000000000000000000Ab99cFa739E253872B", "0x2740C0faAb738F6e346e545fDE02aEF9B1A01ee7", "0xeB10A6c9aa7E537aEd766C08c35Dae35B321b18c"},
+	{"MSTRc", "MSTR", "Strategy Inc.", "0xb2000000000000000000004884b426556b92883d", "0x66DCd42E6314B287110922AE36cB2a8bdEECc153", "0xB3cE282CD188b35DA0E38D8Bc7d58e33173D202a"},
+	{"MUc", "MU", "Micron Technology Inc.", "0xb200000000000000000000Fd2f87532B90095211", "0x41e21950362B1014bC629252ecFFF8fcA5F1646C", ""},
+	{"NVDAc", "NVDA", "NVIDIA Corporation", "0xb20000000000000000000078ee7ce2fE4908108C", "0xF668e21993f0ACd7ab00BB1cFbAeD0df28A3C8EC", "0x04689a41629776563E6822F76f2e57D148d28513"},
+	{"PLTRc", "PLTR", "Palantir Technologies Inc.", "0xb2000000000000000000007d16372840dF4dAbbe", "0xA0473ceD0cd1bfB857e3E04B5FA4b6aF18C5e44d", ""},
+	{"SNDKc", "SNDK", "Sandisk Corporation", "0xb200000000000000000000397293Cb8cda9a10c5", "0x2836e062a3fe75943a7F4A552E2365b98E414E75", "0x388b0dC46C0Fb05A74BeE0994fa5b02c6Fcca2eA"},
+	{"SPCXc", "SPCX", "Space Exploration Technologies Corp.", "0xb2000000000000000000007b9fcbd005511aCBd5", "0x880dB7Dda4407D99508574E680d067D1164B3cFE", "0x6A634B235903C4ad6376892180d6fF8612e3Fa68"},
+	{"TSLAc", "TSLA", "Tesla Inc.", "0xb2000000000000000000001e800a7f5189430cD0", "0x7A33000372f3F028f074182CCb9d16cBEEfBF920", "0xFaf869185383a24F8cb00e27BdA6b63B9905DCb4"},
 }
 
 // Lookup resolves "TSLA", "TSLAc", "tesla" or a token address.
@@ -89,6 +94,10 @@ type Quote struct {
 	PoolPremiumBps   float64 `json:"pool_premium_bps"`
 	PriceSource      string  `json:"condition_price_source"`
 	Tradable         bool    `json:"tradable"`
+	// TickSpacing and Liquidity are the live pool's Slipstream fields when the
+	// Miramarket API reports them (Liquidity is the raw uint128 as a string).
+	TickSpacing int    `json:"tick_spacing,omitempty"`
+	Liquidity   string `json:"liquidity,omitempty"`
 }
 
 // Quotes returns live token prices for all tradable tokens.
@@ -101,6 +110,9 @@ func (c *Client) Quotes(ctx context.Context) ([]Quote, error) {
 			OracleAge      int64      `json:"oracleAgeSeconds"`
 			PremiumBps     venues.Num `json:"poolPremiumBps"`
 			Source         string     `json:"conditionPriceSource"`
+			PoolAddress    string     `json:"poolAddress"`
+			TickSpacing    int        `json:"tickSpacing"`
+			Liquidity      string     `json:"liquidity"`
 		} `json:"stocks"`
 	}
 	if err := c.h.JSON(ctx, httpx.Req{URL: c.miramarket + "/api/base-stocks", TTL: 15 * time.Second}, &res); err != nil {
@@ -117,6 +129,11 @@ func (c *Client) Quotes(ctx context.Context) ([]Quote, error) {
 			s := res.Stocks[i]
 			q.TokenPrice, q.OraclePrice, q.OracleAgeSeconds = s.PriceUSD.F(), s.OraclePriceUSD.F(), s.OracleAge
 			q.PoolPremiumBps, q.PriceSource = s.PremiumBps.F(), s.Source
+			if strings.TrimSpace(s.PoolAddress) != "" {
+				q.Pool = strings.TrimSpace(s.PoolAddress)
+			}
+			q.TickSpacing, q.Liquidity = s.TickSpacing, s.Liquidity
+			q.Tradable = q.Pool != ""
 		}
 		out = append(out, q)
 	}
