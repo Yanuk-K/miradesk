@@ -706,7 +706,8 @@ to reproduce this report:
 ## 6. Reproducibility
 
 - Repo: `/home/yanuk-k/src/miradesk`, branch `feat/polymarket-mm-feasibility`,
-  one PR against `Yanuk-K/miradesk` main. Changed files listed in the PR.
+  PR [#19](https://github.com/Yanuk-K/miradesk/pull/19) against
+  `Yanuk-K/miradesk` main. Changed files listed below.
 - Commands used: `pmstudy capture` (all 12 series, lead 15m, grace 20s),
   `pmstudy latency`, `pmstudy normalize`, `pmstudy enrich --wallet 0x5916…`,
   `pmstudy analyze`, `pmstudy sim --holdout 0.35`, `go test ./... -count=1`,
