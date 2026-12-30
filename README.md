@@ -94,6 +94,20 @@ miradesk xvenue scan --market <id>        # check the Kalshi relations as arithm
 miradesk tools                            # list the agent's tools
 ```
 
+Paper-only Polymarket short-duration Up/Down market-making research (capture,
+latency probe, normalize/enrich, analytics, replay simulator; no keys, no
+orders): see [`docs/pmstudy.md`](docs/pmstudy.md) and the Phase 1 report
+[`docs/polymarket-mm-phase1.md`](docs/polymarket-mm-phase1.md).
+
+```bash
+go run ./cmd/pmstudy capture   --out data/pm-mm --series all --lead 15m
+go run ./cmd/pmstudy latency   --out data/pm-mm/reports/latency.json
+go run ./cmd/pmstudy normalize --out data/pm-mm --db data/pm-mm/capture.db
+go run ./cmd/pmstudy enrich    --db data/pm-mm/capture.db
+go run ./cmd/pmstudy analyze   --db data/pm-mm/capture.db --out data/pm-mm/reports
+go run ./cmd/pmstudy sim       --db data/pm-mm/capture.db --out data/pm-mm/reports
+```
+
 ```bash
 ./bin/miradesk ask "What's driving HYPE funding this week and how crowded is the long side?"
 ./bin/miradesk ask -v "Build a strategy: long ETH 3x if Polymarket odds of an ETH ETF staking approval pass 70%, stop at -8%, take half at +10%"
@@ -400,6 +414,8 @@ go test -race ./...
 
 ```
 cmd/miradesk/            entrypoint: serve | ask | mcp | miramarket | scan | tools
+cmd/pmstudy/             paper-only Polymarket Up/Down capture/latency/analyze/sim CLI
+internal/pmstudy/        raw WS capture, SQLite normalization, analytics, replay simulator
 internal/agent/          agent loop, system prompt, tools, chat datasets
 internal/ui/             the desk: embedded static UI and dashboards API
 internal/mcp/            MCP server (Streamable HTTP + stdio) and MCP Apps chart view
