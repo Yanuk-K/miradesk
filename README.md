@@ -108,6 +108,13 @@ go run ./cmd/pmstudy analyze   --db data/pm-mm/capture.db --out data/pm-mm/repor
 go run ./cmd/pmstudy sim       --db data/pm-mm/capture.db --out data/pm-mm/reports
 ```
 
+RSI(7) extreme-fade follow-up (item 10, paper replay of the 5m Up/Down bot
+claim on public data): see
+[`docs/rs7-fade-replay.md`](docs/rs7-fade-replay.md). The standalone stdlib
+replay script is
+[`scripts/rs7_fade_replay.py`](scripts/rs7_fade_replay.py) with unit tests in
+[`scripts/test_rs7_fade_replay.py`](scripts/test_rs7_fade_replay.py).
+
 ```bash
 ./bin/miradesk ask "What's driving HYPE funding this week and how crowded is the long side?"
 ./bin/miradesk ask -v "Build a strategy: long ETH 3x if Polymarket odds of an ETH ETF staking approval pass 70%, stop at -8%, take half at +10%"
